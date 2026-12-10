@@ -41,7 +41,7 @@ export function DuoWaveModal({
   if (!isOpen) return null;
 
   const shareUrl = activeRoom
-    ? `${window.location.origin}/?room=${encodeURIComponent(activeRoom.id)}`
+    ? `https://monq-nine.vercel.app/?room=${encodeURIComponent(activeRoom.id)}`
     : '';
   const telegramShareHref = activeRoom
     ? `https://t.me/share/url?url=${encodeURIComponent(shareUrl)}&text=${encodeURIComponent(

@@ -25,7 +25,11 @@ const BOT_TOKEN = getEnvCaseInsensitive('bottoken', 'bot_token', 'BotToken', 'BO
 const PROMO_SECRET = getEnvCaseInsensitive('promo', 'PROMO', 'promo_code', 'PROMO_CODE');
 const MONQ_PLUS_STARS = 99;
 
-const PUBLIC_APP_URL = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+const PUBLIC_APP_URL = (
+  getEnvCaseInsensitive('BOT_SITE_URL', 'PUBLIC_SITE_URL') || 'https://monq-nine.vercel.app'
+)
+  .trim()
+  .replace(/\/+$/, '');
 const RECEIPT_SECRET =
   BOT_TOKEN || PROMO_SECRET
     ? crypto.createHash('sha256').update(`monq-receipt:${BOT_TOKEN}:${PROMO_SECRET}`).digest()
@@ -37,7 +41,28 @@ if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
 
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '4mb' }));
+
+// Allow frontend hosted on monq-nine.vercel.app to reach API cleanly if needed
+app.use('/api', (req, res, next) => {
+  const origin = req.headers.origin;
+  if (
+    origin &&
+    (origin === 'https://monq-nine.vercel.app' ||
+      /^https:\/\/monq-[a-z0-9-]+\.vercel\.app$/i.test(origin) ||
+      origin.startsWith('http://localhost:') ||
+      origin.startsWith('https://ais-'))
+  ) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+  }
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
 
 // --- Secure File Uploads ---
 const audioExtensions = new Set(['.mp3', '.wav', '.ogg', '.m4a', '.aac', '.flac', '.webm']);
@@ -1800,6 +1825,115 @@ function isOwnerAnswerValid(rawAnswer: string): boolean {
 
 loadTelegramAccountsStore();
 
+interface WorkspaceRecord {
+  uid: string;
+  profile: Record<string, unknown>;
+  userTracks: Array<Record<string, unknown>>;
+  userPlaylists: Array<Record<string, unknown>>;
+  likes: Array<Record<string, unknown>>;
+  donations: Array<Record<string, unknown>>;
+  updatedAt: number;
+}
+
+interface LoginSessionRecord {
+  token: string;
+  status: 'pending' | 'confirmed';
+  createdAt: number;
+  expiresAt: number;
+  user?: {
+    id: number;
+    first_name: string;
+    last_name?: string;
+    username?: string;
+    photo_url?: string;
+  };
+}
+
+const workspacesStorePath = path.join(uploadsDir, 'monq_workspaces.json');
+const workspacesMap = new Map<string, WorkspaceRecord>();
+const publicTracksMap = new Map<string, Record<string, unknown>>();
+const publicPlaylistsMap = new Map<string, Record<string, unknown>>();
+const creatorStatsMap = new Map<string, Record<string, unknown>>();
+const trackCommentsMap = new Map<string, Array<Record<string, unknown>>>();
+const duoRoomsMap = new Map<string, Record<string, unknown>>();
+const tgLoginSessions = new Map<string, LoginSessionRecord>();
+
+function loadWorkspacesStore() {
+  try {
+    if (!fs.existsSync(workspacesStorePath)) return;
+    const raw = fs.readFileSync(workspacesStorePath, 'utf-8');
+    const parsed = JSON.parse(raw) as {
+      workspaces?: Record<string, WorkspaceRecord>;
+      creatorStats?: Record<string, Record<string, unknown>>;
+      comments?: Record<string, Array<Record<string, unknown>>>;
+    };
+    if (parsed.workspaces && typeof parsed.workspaces === 'object') {
+      for (const [uid, ws] of Object.entries(parsed.workspaces)) {
+        if (!ws || typeof ws !== 'object') continue;
+        workspacesMap.set(uid, ws);
+        if (Array.isArray(ws.userTracks)) {
+          for (const t of ws.userTracks) {
+            if (t && t.isPublic && typeof t.id === 'string') {
+              publicTracksMap.set(t.id, t);
+            }
+          }
+        }
+        if (Array.isArray(ws.userPlaylists)) {
+          for (const p of ws.userPlaylists) {
+            if (p && p.isPublic && typeof p.id === 'string') {
+              publicPlaylistsMap.set(p.id, p);
+            }
+          }
+        }
+      }
+    }
+    if (parsed.creatorStats && typeof parsed.creatorStats === 'object') {
+      for (const [k, s] of Object.entries(parsed.creatorStats)) {
+        if (s && typeof s === 'object') creatorStatsMap.set(k, s);
+      }
+    }
+    if (parsed.comments && typeof parsed.comments === 'object') {
+      for (const [trackId, list] of Object.entries(parsed.comments)) {
+        if (Array.isArray(list)) trackCommentsMap.set(trackId, list.slice(-60));
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+let workspacesFlushTimer: ReturnType<typeof setTimeout> | null = null;
+function scheduleSaveWorkspacesStore() {
+  if (workspacesFlushTimer) return;
+  workspacesFlushTimer = setTimeout(() => {
+    workspacesFlushTimer = null;
+    try {
+      if (!workspacesStorePath.startsWith(uploadsDir + path.sep)) return;
+      const workspacesObj: Record<string, WorkspaceRecord> = {};
+      workspacesMap.forEach((v, k) => {
+        workspacesObj[k] = v;
+      });
+      const statsObj: Record<string, Record<string, unknown>> = {};
+      creatorStatsMap.forEach((v, k) => {
+        statsObj[k] = v;
+      });
+      const commentsObj: Record<string, Array<Record<string, unknown>>> = {};
+      trackCommentsMap.forEach((v, k) => {
+        commentsObj[k] = v;
+      });
+      fs.writeFileSync(
+        workspacesStorePath,
+        JSON.stringify({ workspaces: workspacesObj, creatorStats: statsObj, comments: commentsObj }),
+        'utf-8'
+      );
+    } catch {
+      // Non-fatal
+    }
+  }, 150);
+}
+
+loadWorkspacesStore();
+
 async function tgApiRequest<T = unknown>(
   method: string,
   payload?: Record<string, unknown>
@@ -2076,11 +2210,38 @@ async function handleBotUpdate(update: {
   const openAppButtons = PUBLIC_APP_URL.startsWith('https://')
     ? [
         [{ text: '🎧 Открыть Monq', web_app: { url: PUBLIC_APP_URL } }],
-        [{ text: `Monq Plus · ${MONQ_PLUS_STARS} звёзд`, web_app: { url: `${PUBLIC_APP_URL}?plus=1` } }],
+        [{ text: `Monq Plus · ${MONQ_PLUS_STARS} звёзд`, web_app: { url: `${PUBLIC_APP_URL}/?plus=1` } }],
       ]
     : [];
 
   if (cmd === '/start') {
+    const startArg = text.split(/\s+/)[1]?.trim() || '';
+    if (startArg.startsWith('login_') && msg.from?.id) {
+      const loginToken = startArg.slice(6);
+      const sess = tgLoginSessions.get(loginToken);
+      if (sess && Date.now() <= sess.expiresAt) {
+        sess.status = 'confirmed';
+        sess.user = {
+          id: msg.from.id,
+          first_name: msg.from.first_name || 'Слушатель Monq',
+          ...(msg.from.username ? { username: msg.from.username } : {}),
+        };
+        upsertTelegramAccount({
+          telegramId: msg.from.id,
+          username: msg.from.username,
+          firstName: msg.from.first_name,
+        });
+        await tgApiRequest('sendMessage', {
+          chat_id: msg.chat.id,
+          text:
+            `Вход в Monq подтверждён для ${msg.from.username ? `@${msg.from.username}` : msg.from.first_name}!\n\n` +
+            `Вернитесь в браузер — ваш профиль, треки, плейлисты и подписка уже загружаются.`,
+          ...(openAppButtons.length > 0 ? { reply_markup: { inline_keyboard: openAppButtons } } : {}),
+        });
+        return;
+      }
+    }
+
     const firstName = msg.from?.first_name || 'слушатель';
     await tgApiRequest('sendMessage', {
       chat_id: msg.chat.id,
@@ -2239,6 +2400,7 @@ app.get('/api/telegram/config', (_req, res) => {
     botUsername,
     botFirstName,
     miniAppUrl: botUsername ? `https://t.me/${botUsername}?startapp=monq` : '',
+    siteUrl: PUBLIC_APP_URL,
     starsCurrency: 'XTR',
     subscriptionStars: MONQ_PLUS_STARS,
   });
@@ -2639,6 +2801,204 @@ function handleCheckStarsInvoice(req: express.Request, res: express.Response) {
 
 app.get('/api/payment/check/:invoiceId', handleCheckStarsInvoice);
 app.get('/api/donation/check/:invoiceId', handleCheckStarsInvoice);
+
+// --- Fast Telegram Account Login & Workspace Sync (No Google Required) ---
+app.post('/api/telegram/login-session', (_req, res) => {
+  const token = crypto.randomBytes(6).toString('hex');
+  const now = Date.now();
+  if (tgLoginSessions.size > 300) {
+    const firstKey = tgLoginSessions.keys().next().value;
+    if (firstKey) tgLoginSessions.delete(firstKey);
+  }
+  tgLoginSessions.set(token, {
+    token,
+    status: 'pending',
+    createdAt: now,
+    expiresAt: now + 5 * 60 * 1000,
+  });
+  res.json({
+    token,
+    botDeepLink: botUsername ? `https://t.me/${botUsername}?start=login_${token}` : '',
+    botUsername,
+    expiresAt: now + 5 * 60 * 1000,
+  });
+});
+
+app.get('/api/telegram/login-status/:token', (req, res) => {
+  const token = String(req.params.token || '').trim();
+  if (!/^[a-f0-9]{8,24}$/.test(token)) {
+    res.status(400).json({ status: 'invalid' });
+    return;
+  }
+  const sess = tgLoginSessions.get(token);
+  if (!sess) {
+    res.status(404).json({ status: 'expired' });
+    return;
+  }
+  if (sess.status === 'confirmed' && sess.user) {
+    const acc = tgAccountsMap.get(String(sess.user.id));
+    res.json({
+      status: 'confirmed',
+      confirmed: true,
+      user: sess.user,
+      firstSeenAt: acc?.firstSeenAt ?? Date.now(),
+      subscriptionActive: Boolean(acc?.subscriptionActive),
+    });
+    return;
+  }
+  if (Date.now() > sess.expiresAt) {
+    tgLoginSessions.delete(token);
+    res.json({ status: 'expired', confirmed: false });
+    return;
+  }
+  res.json({ status: 'pending', confirmed: false });
+});
+
+app.get('/api/account/workspace', (req, res) => {
+  const uid = typeof req.query.uid === 'string' ? req.query.uid.trim() : '';
+  if (!uid || !/^[a-zA-Z0-9_-]{3,128}$/.test(uid)) {
+    res.status(400).json({ error: 'Invalid uid' });
+    return;
+  }
+  const ws = workspacesMap.get(uid) || null;
+  let subscriptionActive = Boolean(ws?.profile && (ws.profile as { subscriptionActive?: boolean }).subscriptionActive);
+  let firstSeenAt: number | null = null;
+  if (uid.startsWith('tg_')) {
+    const tgId = uid.slice(3);
+    const acc = tgAccountsMap.get(tgId);
+    if (acc) {
+      subscriptionActive = subscriptionActive || Boolean(acc.subscriptionActive);
+      firstSeenAt = acc.firstSeenAt;
+    }
+  }
+  res.json({
+    found: Boolean(ws),
+    workspace: ws,
+    subscriptionActive,
+    firstSeenAt,
+  });
+});
+
+app.put('/api/account/workspace', (req, res) => {
+  const uid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+  if (!uid || !/^[a-zA-Z0-9_-]{3,128}$/.test(uid)) {
+    res.status(400).json({ error: 'Invalid uid' });
+    return;
+  }
+
+  const prev = workspacesMap.get(uid);
+  const incomingProfile =
+    req.body?.profile && typeof req.body.profile === 'object' ? req.body.profile : prev?.profile || { uid };
+  const userTracks = Array.isArray(req.body?.userTracks)
+    ? req.body.userTracks.slice(0, 200)
+    : prev?.userTracks || [];
+  const userPlaylists = Array.isArray(req.body?.userPlaylists)
+    ? req.body.userPlaylists.slice(0, 60)
+    : prev?.userPlaylists || [];
+  const likes = Array.isArray(req.body?.likes) ? req.body.likes.slice(0, 300) : prev?.likes || [];
+  const donations = Array.isArray(req.body?.donations)
+    ? req.body.donations.slice(0, 100)
+    : prev?.donations || [];
+
+  // Reconcile public catalog entries for this uid
+  for (const [id, trk] of publicTracksMap.entries()) {
+    if (trk.ownerUid === uid) publicTracksMap.delete(id);
+  }
+  for (const t of userTracks) {
+    if (t && t.isPublic && typeof t.id === 'string') {
+      publicTracksMap.set(t.id, t);
+    }
+  }
+
+  for (const [id, pl] of publicPlaylistsMap.entries()) {
+    if (pl.ownerUid === uid) publicPlaylistsMap.delete(id);
+  }
+  for (const p of userPlaylists) {
+    if (p && p.isPublic && typeof p.id === 'string') {
+      publicPlaylistsMap.set(p.id, p);
+    }
+  }
+
+  if (req.body?.creatorStat && typeof req.body.creatorStat === 'object' && typeof req.body.creatorStat.key === 'string') {
+    creatorStatsMap.set(req.body.creatorStat.key, req.body.creatorStat);
+  }
+
+  const next: WorkspaceRecord = {
+    uid,
+    profile: incomingProfile,
+    userTracks,
+    userPlaylists,
+    likes,
+    donations,
+    updatedAt: Date.now(),
+  };
+  workspacesMap.set(uid, next);
+  scheduleSaveWorkspacesStore();
+  res.json({ ok: true, updatedAt: next.updatedAt });
+});
+
+app.get('/api/catalog/public', (_req, res) => {
+  res.json({
+    tracks: Array.from(publicTracksMap.values()).slice(0, 150),
+    playlists: Array.from(publicPlaylistsMap.values()).slice(0, 60),
+    creatorStats: Array.from(creatorStatsMap.values()).slice(0, 40),
+  });
+});
+
+app.get('/api/catalog/comments/:trackId', (req, res) => {
+  const trackId = String(req.params.trackId || '').trim();
+  res.json({ comments: trackCommentsMap.get(trackId) || [] });
+});
+
+app.post('/api/catalog/comment', (req, res) => {
+  const comment = req.body?.comment;
+  if (!comment || typeof comment.trackId !== 'string' || typeof comment.text !== 'string') {
+    res.status(400).json({ error: 'Invalid comment' });
+    return;
+  }
+  const existing = trackCommentsMap.get(comment.trackId) || [];
+  const next = [...existing, comment].slice(-60);
+  trackCommentsMap.set(comment.trackId, next);
+  scheduleSaveWorkspacesStore();
+  res.json({ ok: true });
+});
+
+app.post('/api/rooms/create', (req, res) => {
+  const room = req.body?.room;
+  if (!room || typeof room.id !== 'string' || !/^[a-zA-Z0-9_-]{3,64}$/.test(room.id)) {
+    res.status(400).json({ error: 'Invalid room' });
+    return;
+  }
+  if (duoRoomsMap.size > 200) {
+    const oldest = duoRoomsMap.keys().next().value;
+    if (oldest) duoRoomsMap.delete(oldest);
+  }
+  duoRoomsMap.set(room.id, { ...room, updatedAt: Date.now() });
+  res.json({ ok: true, room: duoRoomsMap.get(room.id) });
+});
+
+app.get('/api/rooms/:roomId', (req, res) => {
+  const roomId = String(req.params.roomId || '').trim();
+  const room = duoRoomsMap.get(roomId);
+  if (!room) {
+    res.status(404).json({ error: 'Room not found' });
+    return;
+  }
+  res.json({ room });
+});
+
+app.post('/api/rooms/:roomId/sync', (req, res) => {
+  const roomId = String(req.params.roomId || '').trim();
+  const room = duoRoomsMap.get(roomId);
+  if (!room) {
+    res.status(404).json({ error: 'Room not found' });
+    return;
+  }
+  const patch = req.body && typeof req.body === 'object' ? req.body : {};
+  const next = { ...room, ...patch, id: roomId, updatedAt: Date.now() };
+  duoRoomsMap.set(roomId, next);
+  res.json({ ok: true, room: next });
+});
 
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {

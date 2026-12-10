@@ -3,14 +3,12 @@ import type React from 'react';
 import {
   User as FirebaseUser,
   onAuthStateChanged,
-  signInWithPopup,
   signOut,
 } from 'firebase/auth';
 import {
   collection,
   deleteDoc,
   doc,
-  getDoc,
   getDocs,
   limit,
   onSnapshot,
@@ -19,7 +17,6 @@ import {
   setDoc,
   updateDoc,
   where,
-  writeBatch,
 } from 'firebase/firestore';
 import { AnimatePresence, motion } from 'motion/react';
 import {
@@ -73,7 +70,7 @@ import { TelegramLinkModal } from './components/TelegramLinkModal';
 import { TrialDisclaimerModal } from './components/TrialDisclaimerModal';
 import { WaveStage } from './components/WaveStage';
 import { STARTER_TRACKS } from './data/catalog';
-import { auth, db, googleProvider, handleFirestoreError, OperationType } from './firebase';
+import { auth, db } from './firebase';
 import {
   ACCENT_THEMES,
   AccentPreset,
@@ -90,6 +87,21 @@ import {
   WALLPAPER_PRESETS,
   WaveSettings,
 } from './types';
+import {
+  AccountWorkspace,
+  clearTgSessionLocal,
+  ManualTelegramSession,
+  readAccountWorkspaceLocal,
+  readPublicCatalogLocal,
+  readTgSessionLocal,
+  readTrackCommentsLocal,
+  sanitizeForStorage,
+  withTimeout,
+  writeAccountWorkspaceLocal,
+  writePublicCatalogLocal,
+  writeTgSessionLocal,
+  writeTrackCommentsLocal,
+} from './utils/accountStore';
 import { checkCommentAntiSpam } from './utils/antiSpam';
 import {
   CrossfadeSec,
@@ -149,7 +161,12 @@ function MonqWorkspace() {
   const [authUser, setAuthUser] = useState<FirebaseUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [detectedTgUser, setDetectedTgUser] = useState<TelegramWebAppUser | null>(null);
+  const [manualTgSession, setManualTgSession] = useState<ManualTelegramSession | null>(() =>
+    readTgSessionLocal()
+  );
+  const [detectedTgUser, setDetectedTgUser] = useState<TelegramWebAppUser | null>(
+    () => manualTgSession?.user ?? null
+  );
   const [botUsername, setBotUsername] = useState<string>('');
 
   // Content Data
@@ -375,250 +392,303 @@ function MonqWorkspace() {
     return unsub;
   }, []);
 
+  const activeUid = useMemo(() => {
+    if (detectedTgUser?.id) return `tg_${detectedTgUser.id}`;
+    if (manualTgSession?.uid) return manualTgSession.uid;
+    if (authUser?.uid) return authUser.uid;
+    return '';
+  }, [detectedTgUser?.id, manualTgSession?.uid, authUser?.uid]);
+
+  const activeUidRef = useRef(activeUid);
+  activeUidRef.current = activeUid;
+
+  const pushWorkspaceSync = (
+    uid: string,
+    ws: AccountWorkspace,
+    creatorStat?: CreatorStat
+  ) => {
+    if (!uid) return;
+    writeAccountWorkspaceLocal(uid, ws);
+    const body = sanitizeForStorage({
+      uid,
+      profile: ws.profile,
+      userTracks: ws.userTracks,
+      userPlaylists: ws.userPlaylists,
+      likes: ws.likes,
+      donations: ws.donations,
+      ...(creatorStat ? { creatorStat } : {}),
+    });
+    fetch('/api/account/workspace', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }).catch(() => {});
+  };
+
   const loadPublicData = async () => {
+    const localCat = readPublicCatalogLocal();
+    if (localCat.tracks.length > 0) setPublicTracks(localCat.tracks);
+    if (localCat.playlists.length > 0) setPublicPlaylists(localCat.playlists);
+    if (localCat.creatorStats.length > 0) setCreatorStats(localCat.creatorStats);
+
+    let nextTracks = localCat.tracks;
+    let nextPlaylists = localCat.playlists;
+    let nextStats = localCat.creatorStats;
+
     try {
-      const tracksQ = query(collection(db, 'tracks'), where('isPublic', '==', true), limit(100));
-      const tracksSnap = await getDocs(tracksQ);
-      setPublicTracks(tracksSnap.docs.map((d) => d.data() as Track));
+      const res = await fetch('/api/catalog/public');
+      if (res.ok) {
+        const data = (await res.json()) as {
+          tracks?: Track[];
+          playlists?: Playlist[];
+          creatorStats?: CreatorStat[];
+        };
+        if (Array.isArray(data.tracks) && data.tracks.length > 0) {
+          nextTracks = data.tracks;
+          setPublicTracks(nextTracks);
+        }
+        if (Array.isArray(data.playlists) && data.playlists.length > 0) {
+          nextPlaylists = data.playlists;
+          setPublicPlaylists(nextPlaylists);
+        }
+        if (Array.isArray(data.creatorStats) && data.creatorStats.length > 0) {
+          nextStats = data.creatorStats;
+          setCreatorStats(nextStats);
+        }
+        writePublicCatalogLocal({
+          tracks: nextTracks,
+          playlists: nextPlaylists,
+          creatorStats: nextStats,
+          updatedAt: Date.now(),
+        });
+      }
     } catch {
-      // ignore
+      // keep local catalog
     }
+
+    // Non-blocking optional Firestore merge with strict 2s timeout
     try {
-      const plQ = query(collection(db, 'playlists'), where('isPublic', '==', true), limit(30));
-      const plSnap = await getDocs(plQ);
-      setPublicPlaylists(plSnap.docs.map((d) => d.data() as Playlist));
+      const [tracksSnap, plSnap, statsSnap] = await withTimeout(
+        Promise.all([
+          getDocs(query(collection(db, 'tracks'), where('isPublic', '==', true), limit(80))),
+          getDocs(query(collection(db, 'playlists'), where('isPublic', '==', true), limit(30))),
+          getDocs(query(collection(db, 'creator_stats'), limit(30))),
+        ]),
+        2200
+      );
+
+      const tMap = new Map<string, Track>();
+      nextTracks.forEach((t) => tMap.set(t.id, t));
+      tracksSnap.docs.forEach((d) => {
+        const t = d.data() as Track;
+        tMap.set(t.id, t);
+      });
+      nextTracks = Array.from(tMap.values());
+
+      const pMap = new Map<string, Playlist>();
+      nextPlaylists.forEach((p) => pMap.set(p.id, p));
+      plSnap.docs.forEach((d) => {
+        const p = d.data() as Playlist;
+        pMap.set(p.id, p);
+      });
+      nextPlaylists = Array.from(pMap.values());
+
+      const sMap = new Map<string, CreatorStat>();
+      nextStats.forEach((s) => sMap.set(s.key, s));
+      statsSnap.docs.forEach((d) => {
+        const s = d.data() as CreatorStat;
+        sMap.set(s.key, s);
+      });
+      nextStats = Array.from(sMap.values());
+
+      setPublicTracks(nextTracks);
+      setPublicPlaylists(nextPlaylists);
+      setCreatorStats(nextStats);
+      writePublicCatalogLocal({
+        tracks: nextTracks,
+        playlists: nextPlaylists,
+        creatorStats: nextStats,
+        updatedAt: Date.now(),
+      });
     } catch {
-      // ignore
-    }
-    try {
-      const statsQ = query(collection(db, 'creator_stats'), limit(30));
-      const statsSnap = await getDocs(statsQ);
-      setCreatorStats(statsSnap.docs.map((d) => d.data() as CreatorStat));
-    } catch {
-      // ignore
+      // Fast local/API catalog already rendered; ignore slow/offline Firestore
     }
   };
 
   useEffect(() => {
-    loadPublicData();
+    void loadPublicData();
   }, []);
 
   useEffect(() => {
-    if (!authReady) return;
-    if (!authUser) {
-      setProfile(null);
-      setUserTracks([]);
-      setUserPlaylists([]);
-      setLikes([]);
-      setDonations([]);
+    if (!activeUid) {
+      if (authReady && !authUser) {
+        setProfile(null);
+        setUserTracks([]);
+        setUserPlaylists([]);
+        setLikes([]);
+        setDonations([]);
+      }
       return;
     }
 
-    const loadUserWorkspace = async () => {
-      const uid = authUser.uid;
-      const userRef = doc(db, 'users', uid);
+    const uid = activeUid;
+    let cancelled = false;
 
-      try {
-        const userSnap = await getDoc(userRef);
-        if (userSnap.exists()) {
-          let loadedProfile = userSnap.data() as UserProfile;
-          // Automatically and permanently bind Telegram identity when launched inside Telegram Mini App
-          if (detectedTgUser?.id) {
-            const tgIdStr = String(detectedTgUser.id);
-            if (loadedProfile.telegramId && loadedProfile.telegramId !== tgIdStr) {
-              showToast('К этому профилю уже навсегда привязан другой Telegram-аккаунт');
-            } else {
-              const rawInitData = window.Telegram?.WebApp?.initData || '';
-              if (rawInitData) {
-                fetch('/api/telegram/link-uid', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ initData: rawInitData, uid }),
-                })
-                  .then(async (r) => {
-                    if (r.status === 409) {
-                      const errBody = (await r.json().catch(() => null)) as { error?: string } | null;
-                      if (errBody?.error) showToast(errBody.error);
-                    }
-                  })
-                  .catch(() => {});
-              }
+    const buildProfileFromIdentity = (): UserProfile => {
+      const tgUser = detectedTgUser || manualTgSession?.user || null;
+      const rawUsername =
+        tgUser?.username || (tgUser?.id ? `tg_${tgUser.id}` : `monq_${uid.slice(0, 6)}`);
+      const cleanUsername =
+        rawUsername.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 28) || `monq_${uid.slice(0, 5)}`;
+      const paddedUsername = cleanUsername.length < 3 ? `${cleanUsername}_tg` : cleanUsername;
+      const tgHandle = `@${paddedUsername}`;
+      const displayName = (
+        tgUser?.first_name
+          ? `${tgUser.first_name}${tgUser.last_name ? ' ' + tgUser.last_name : ''}`
+          : authUser?.displayName || 'Слушатель Monq'
+      ).slice(0, VALIDATION_LIMITS.DISPLAY_NAME_MAX);
+      const avatarUrl = tgUser?.photo_url || authUser?.photoURL || '';
 
-              const rawTgUser = detectedTgUser.username || `tg_${tgIdStr}`;
-              const cleanTgUser =
-                rawTgUser.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 28) || `tg_${tgIdStr}`;
-              const paddedTgUser = cleanTgUser.length < 3 ? `${cleanTgUser}_tg` : cleanTgUser;
-              const autoHandle = `@${paddedTgUser}`;
-              const tgDisplayName = (
-                detectedTgUser.first_name
-                  ? `${detectedTgUser.first_name}${detectedTgUser.last_name ? ' ' + detectedTgUser.last_name : ''}`
-                  : loadedProfile.displayName
-              ).slice(0, VALIDATION_LIMITS.DISPLAY_NAME_MAX);
-              const tgAvatar = detectedTgUser.photo_url || loadedProfile.avatarUrl || '';
-              const needsSync =
-                !loadedProfile.telegramId ||
-                (Boolean(detectedTgUser.username) &&
-                  loadedProfile.telegramHandle.startsWith('@monq_') &&
-                  loadedProfile.telegramHandle !== autoHandle);
-
-              if (needsSync) {
-                const handleKey = paddedTgUser.toLowerCase();
-                const linkRef = doc(db, 'telegram_links', handleKey);
-                const existingLink = await getDoc(linkRef);
-                const canClaimHandle = !existingLink.exists() || existingLink.data()?.ownerUid === uid;
-                const nextHandle =
-                  canClaimHandle && loadedProfile.telegramHandle.startsWith('@monq_')
-                    ? autoHandle
-                    : loadedProfile.telegramHandle;
-                if (canClaimHandle && nextHandle === autoHandle) {
-                  await setDoc(linkRef, {
-                    telegramHandle: autoHandle,
-                    telegramId: tgIdStr,
-                    ownerUid: uid,
-                    displayName: tgDisplayName,
-                    linkedAt: serverTimestamp(),
-                  });
-                }
-                await updateDoc(userRef, {
-                  telegramId: tgIdStr,
-                  telegramHandle: nextHandle,
-                  displayName: tgDisplayName,
-                  ...(tgAvatar ? { avatarUrl: tgAvatar } : {}),
-                  updatedAt: serverTimestamp(),
-                });
-                await updateDoc(doc(db, 'users_public', uid), {
-                  telegramHandle: nextHandle,
-                  displayName: tgDisplayName,
-                  ...(tgAvatar ? { avatarUrl: tgAvatar } : {}),
-                  updatedAt: serverTimestamp(),
-                }).catch(() => {});
-                loadedProfile = {
-                  ...loadedProfile,
-                  telegramId: tgIdStr,
-                  telegramHandle: nextHandle,
-                  displayName: tgDisplayName,
-                  ...(tgAvatar ? { avatarUrl: tgAvatar } : {}),
-                };
-              }
-            }
-          }
-          setProfile(loadedProfile);
-        } else {
-          const rawUsername =
-            detectedTgUser?.username ||
-            (detectedTgUser?.id ? `tg_${detectedTgUser.id}` : `monq_${uid.slice(0, 6)}`);
-          const cleanUsername =
-            rawUsername.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 28) || `monq_${uid.slice(0, 5)}`;
-          const paddedUsername = cleanUsername.length < 3 ? `${cleanUsername}_tg` : cleanUsername;
-          const tgHandle = `@${paddedUsername}`;
-          const displayName = (
-            detectedTgUser?.first_name
-              ? `${detectedTgUser.first_name}${detectedTgUser.last_name ? ' ' + detectedTgUser.last_name : ''}`
-              : authUser.displayName || 'Слушатель Monq'
-          ).slice(0, VALIDATION_LIMITS.DISPLAY_NAME_MAX);
-
-          const avatar = detectedTgUser?.photo_url || authUser.photoURL || '';
-          const newProfile: UserProfile = {
-            uid,
-            ...(authUser.email ? { email: authUser.email } : {}),
-            ...(detectedTgUser?.id ? { telegramId: String(detectedTgUser.id) } : {}),
-            telegramHandle: tgHandle,
-            displayName,
-            ...(avatar ? { avatarUrl: avatar } : {}),
-            starsBalance: 0,
-            subscriptionActive: false,
-            subscriptionPlanStars: 99,
-            customWallpaperUrl: '',
-            wallpaperBlur: 8,
-            wallpaperDim: 74,
-            accentPreset: 'cyan',
-            likedGenres: [],
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          };
-
-          await setDoc(userRef, newProfile);
-          await setDoc(doc(db, 'users_public', uid), {
-            uid,
-            telegramHandle: tgHandle,
-            displayName,
-            ...(avatar ? { avatarUrl: avatar } : {}),
-            bio: 'Участник Monq',
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-
-          if (detectedTgUser?.id) {
-            const handleKey = paddedUsername.toLowerCase();
-            const linkRef = doc(db, 'telegram_links', handleKey);
-            const existingLink = await getDoc(linkRef);
-            if (!existingLink.exists()) {
-              await setDoc(linkRef, {
-                telegramHandle: tgHandle,
-                telegramId: String(detectedTgUser.id),
-                ownerUid: uid,
-                displayName,
-                linkedAt: serverTimestamp(),
-              });
-            }
-            const rawInitData = window.Telegram?.WebApp?.initData || '';
-            if (rawInitData) {
-              fetch('/api/telegram/link-uid', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ initData: rawInitData, uid }),
-              }).catch(() => {});
-            }
-          }
-
-          const createdSnap = await getDoc(userRef);
-          if (createdSnap.exists()) {
-            setProfile(createdSnap.data() as UserProfile);
-          }
-        }
-      } catch (err) {
-        handleFirestoreError(err, OperationType.GET, `users/${uid}`);
-      }
-
-      try {
-        const myTracksQ = query(collection(db, 'tracks'), where('ownerUid', '==', uid), limit(150));
-        const myTracksSnap = await getDocs(myTracksQ);
-        setUserTracks(myTracksSnap.docs.map((d) => d.data() as Track));
-      } catch (err) {
-        handleFirestoreError(err, OperationType.LIST, 'tracks');
-      }
-
-      try {
-        const myPlQ = query(collection(db, 'playlists'), where('ownerUid', '==', uid), limit(30));
-        const myPlSnap = await getDocs(myPlQ);
-        setUserPlaylists(myPlSnap.docs.map((d) => d.data() as Playlist));
-      } catch (err) {
-        handleFirestoreError(err, OperationType.LIST, 'playlists');
-      }
-
-      try {
-        const likesQ = query(collection(db, 'users', uid, 'likes'), limit(100));
-        const likesSnap = await getDocs(likesQ);
-        setLikes(likesSnap.docs.map((d) => d.data() as TrackLike));
-      } catch (err) {
-        handleFirestoreError(err, OperationType.LIST, `users/${uid}/likes`);
-      }
-
-      try {
-        const sentQ = query(collection(db, 'donations'), where('fromUid', '==', uid), limit(30));
-        const recQ = query(collection(db, 'donations'), where('toUid', '==', uid), limit(30));
-        const [sentSnap, recSnap] = await Promise.all([getDocs(sentQ), getDocs(recQ)]);
-        const merged = new Map<string, Donation>();
-        sentSnap.docs.forEach((d) => merged.set(d.id, d.data() as Donation));
-        recSnap.docs.forEach((d) => merged.set(d.id, d.data() as Donation));
-        setDonations(Array.from(merged.values()));
-      } catch (err) {
-        handleFirestoreError(err, OperationType.LIST, 'donations');
-      }
+      return {
+        uid,
+        ...(tgUser?.id ? { telegramId: String(tgUser.id) } : {}),
+        telegramHandle: tgHandle,
+        displayName,
+        ...(avatarUrl ? { avatarUrl } : {}),
+        starsBalance: 0,
+        subscriptionActive: Boolean(tgSubscriptionActive || promoLifetimeReceipt),
+        subscriptionPlanStars: 99,
+        customWallpaperUrl: guestWallpaper || '',
+        savedWallpapers: guestSavedWallpapers,
+        wallpaperBlur: guestBlur,
+        wallpaperDim: guestDim,
+        accentPreset: guestAccent,
+        likedGenres: [],
+        createdAt: tgTrialStartedAt || localFirstSeenAt || Date.now(),
+        updatedAt: Date.now(),
+      };
     };
 
-    loadUserWorkspace();
-  }, [authReady, authUser, detectedTgUser]);
+    // 1. Instant 0ms load from local account store
+    const localWs = readAccountWorkspaceLocal(uid);
+    let workingProfile: UserProfile = localWs?.profile
+      ? {
+          ...localWs.profile,
+          uid,
+          ...(detectedTgUser?.id ? { telegramId: String(detectedTgUser.id) } : {}),
+          ...(detectedTgUser?.username && localWs.profile.telegramHandle.startsWith('@monq_')
+            ? { telegramHandle: `@${detectedTgUser.username}` }
+            : {}),
+          ...(detectedTgUser?.photo_url && !localWs.profile.avatarUrl
+            ? { avatarUrl: detectedTgUser.photo_url }
+            : {}),
+          ...(tgSubscriptionActive || promoLifetimeReceipt ? { subscriptionActive: true } : {}),
+        }
+      : buildProfileFromIdentity();
+
+    const localTracks = localWs?.userTracks || [];
+    const localPlaylists = localWs?.userPlaylists || [];
+    const localLikes = localWs?.likes || [];
+    const localDonations = localWs?.donations || [];
+
+    setProfile(workingProfile);
+    setUserTracks(localTracks);
+    setUserPlaylists(localPlaylists);
+    setLikes(localLikes);
+    setDonations(localDonations);
+
+    if (!localWs) {
+      writeAccountWorkspaceLocal(uid, {
+        profile: workingProfile,
+        userTracks: [],
+        userPlaylists: [],
+        likes: [],
+        donations: [],
+        updatedAt: Date.now(),
+      });
+    }
+
+    // 2. Fast background sync from Monq account server (/api/account/workspace)
+    fetch(`/api/account/workspace?uid=${encodeURIComponent(uid)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (cancelled || activeUidRef.current !== uid) return;
+        if (data?.subscriptionActive) {
+          setTgSubscriptionActive(true);
+        }
+        if (typeof data?.firstSeenAt === 'number' && data.firstSeenAt > 0) {
+          setTgTrialStartedAt((prev) =>
+            prev ? Math.min(prev, data.firstSeenAt) : data.firstSeenAt
+          );
+        }
+
+        const remote = data?.workspace as AccountWorkspace | null;
+        if (remote?.profile) {
+          const mergedSub = Boolean(
+            workingProfile.subscriptionActive ||
+              remote.profile.subscriptionActive ||
+              data?.subscriptionActive ||
+              promoLifetimeReceipt
+          );
+
+          const mergeById = <T extends { id: string }>(a: T[], b: T[]): T[] => {
+            const m = new Map<string, T>();
+            b.forEach((x) => m.set(x.id, x));
+            a.forEach((x) => m.set(x.id, x));
+            return Array.from(m.values());
+          };
+
+          const mergedTracks = mergeById(localTracks, remote.userTracks || []);
+          const mergedPlaylists = mergeById(localPlaylists, remote.userPlaylists || []);
+          const mergedDonations = mergeById(localDonations, remote.donations || []);
+
+          const likesMap = new Map<string, TrackLike>();
+          (remote.likes || []).forEach((l) => likesMap.set(l.trackId, l));
+          localLikes.forEach((l) => likesMap.set(l.trackId, l));
+          const mergedLikes = Array.from(likesMap.values());
+
+          const preferRemote = remote.updatedAt > (localWs?.updatedAt || 0);
+          const mergedProfile: UserProfile = {
+            ...(preferRemote ? remote.profile : workingProfile),
+            uid,
+            subscriptionActive: mergedSub,
+            ...(detectedTgUser?.id ? { telegramId: String(detectedTgUser.id) } : {}),
+            ...(detectedTgUser?.photo_url && !(preferRemote ? remote.profile.avatarUrl : workingProfile.avatarUrl)
+              ? { avatarUrl: detectedTgUser.photo_url }
+              : {}),
+          };
+
+          setProfile(mergedProfile);
+          setUserTracks(mergedTracks);
+          setUserPlaylists(mergedPlaylists);
+          setLikes(mergedLikes);
+          setDonations(mergedDonations);
+          writeAccountWorkspaceLocal(uid, {
+            profile: mergedProfile,
+            userTracks: mergedTracks,
+            userPlaylists: mergedPlaylists,
+            likes: mergedLikes,
+            donations: mergedDonations,
+            updatedAt: Math.max(remote.updatedAt || 0, localWs?.updatedAt || 0, Date.now()),
+          });
+        } else {
+          // Seed server with local workspace if server has no record yet
+          pushWorkspaceSync(uid, {
+            profile: workingProfile,
+            userTracks: localTracks,
+            userPlaylists: localPlaylists,
+            likes: localLikes,
+            donations: localDonations,
+            updatedAt: Date.now(),
+          });
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeUid, authReady, authUser, detectedTgUser?.id, detectedTgUser?.username, detectedTgUser?.photo_url]);
 
   const allTracks = useMemo(() => {
     const map = new Map<string, Track>();
@@ -741,25 +811,46 @@ function MonqWorkspace() {
     return { beforeTracks: prevList, afterTracks: nextList };
   }, [queue, waveRecommendations, currentTrack, recentHistory]);
 
-  // Real-time Track Comments Listener
+  // Track Comments Loader (Fast local + API + optional non-blocking Firestore)
   useEffect(() => {
     const trackId = currentTrack?.id;
     if (!trackId) {
       setTrackComments([]);
       return;
     }
+    const localCmts = readTrackCommentsLocal(trackId);
+    setTrackComments(localCmts);
+
+    fetch(`/api/catalog/comments/${encodeURIComponent(trackId)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (Array.isArray(data?.comments) && data.comments.length > 0) {
+          const m = new Map<string, TrackComment>();
+          localCmts.forEach((c) => m.set(c.id, c));
+          (data.comments as TrackComment[]).forEach((c) => m.set(c.id, c));
+          const merged = Array.from(m.values()).sort((a, b) => a.timestampSec - b.timestampSec);
+          setTrackComments(merged);
+          writeTrackCommentsLocal(trackId, merged);
+        }
+      })
+      .catch(() => {});
+
     const q = query(collection(db, 'track_comments'), where('trackId', '==', trackId), limit(40));
     const unsub = onSnapshot(
       q,
       (snap) => {
+        if (snap.empty) return;
         const list = snap.docs
           .map((d) => d.data() as TrackComment)
           .sort((a, b) => a.timestampSec - b.timestampSec);
-        setTrackComments(list);
+        setTrackComments((prev) => {
+          const m = new Map<string, TrackComment>();
+          prev.forEach((c) => m.set(c.id, c));
+          list.forEach((c) => m.set(c.id, c));
+          return Array.from(m.values()).sort((a, b) => a.timestampSec - b.timestampSec);
+        });
       },
-      () => {
-        setTrackComments([]);
-      }
+      () => {}
     );
     return unsub;
   }, [currentTrack?.id]);
@@ -776,60 +867,78 @@ function MonqWorkspace() {
     }
   }, [allTracks]);
 
-  // Real-time "Волна на двоих" Room Listener
+  // Real-time "Волна на двоих" Room Listener (Fast API Polling + Optional Firestore)
   useEffect(() => {
     if (!activeRoomId) {
       setActiveRoom(null);
       return;
     }
+
+    const applyRoomState = (room: ListeningRoom) => {
+      setActiveRoom(room);
+      if (activeUid && profile && room.hostUid !== activeUid && room.guestUid !== activeUid) {
+        fetch(`/api/rooms/${encodeURIComponent(activeRoomId)}/sync`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            guestUid: activeUid,
+            guestTelegram: profile.telegramHandle,
+          }),
+        }).catch(() => {});
+      }
+
+      if (!activeUid || room.hostUid !== activeUid) {
+        isRemoteRoomSyncRef.current = true;
+        const targetTrack = allTracks.find((t) => t.id === room.trackId);
+        if (targetTrack && currentTrack?.id !== targetTrack.id) {
+          setCurrentTrack(targetTrack);
+        }
+        setIsPlaying(room.isPlaying);
+        const activeAudio = getActiveAudio();
+        if (activeAudio && Math.abs(activeAudio.currentTime - room.positionSec) > 2.5) {
+          activeAudio.currentTime = room.positionSec;
+          setCurrentTime(room.positionSec);
+        }
+        setTimeout(() => {
+          isRemoteRoomSyncRef.current = false;
+        }, 250);
+      }
+    };
+
+    const pollRoom = () => {
+      fetch(`/api/rooms/${encodeURIComponent(activeRoomId)}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data?.room) applyRoomState(data.room as ListeningRoom);
+        })
+        .catch(() => {});
+    };
+
+    pollRoom();
+    const pollTimer = setInterval(pollRoom, 2500);
+
     const roomRef = doc(db, 'listening_rooms', activeRoomId);
     const unsub = onSnapshot(
       roomRef,
       (snap) => {
         if (!snap.exists()) return;
-        const room = snap.data() as ListeningRoom;
-        setActiveRoom(room);
-
-        if (authUser && profile && room.hostUid !== authUser.uid && room.guestUid !== authUser.uid) {
-          updateDoc(roomRef, {
-            guestUid: authUser.uid,
-            guestTelegram: profile.telegramHandle,
-            updatedAt: serverTimestamp(),
-          }).catch(() => {});
-        }
-
-        if (!authUser || room.hostUid !== authUser.uid) {
-          isRemoteRoomSyncRef.current = true;
-          const targetTrack = allTracks.find((t) => t.id === room.trackId);
-          if (targetTrack && currentTrack?.id !== targetTrack.id) {
-            setCurrentTrack(targetTrack);
-          }
-          setIsPlaying(room.isPlaying);
-          const activeAudio = getActiveAudio();
-          if (
-            activeAudio &&
-            Math.abs(activeAudio.currentTime - room.positionSec) > 2.5
-          ) {
-            activeAudio.currentTime = room.positionSec;
-            setCurrentTime(room.positionSec);
-          }
-          setTimeout(() => {
-            isRemoteRoomSyncRef.current = false;
-          }, 250);
-        }
+        applyRoomState(snap.data() as ListeningRoom);
       },
       () => {}
     );
-    return unsub;
-  }, [activeRoomId, authUser, profile, allTracks]);
+    return () => {
+      clearInterval(pollTimer);
+      unsub();
+    };
+  }, [activeRoomId, activeUid, profile, allTracks]);
 
   // Host pushes track/play changes to active Duo Wave room
   useEffect(() => {
     if (
       !activeRoomId ||
       !activeRoom ||
-      !authUser ||
-      activeRoom.hostUid !== authUser.uid ||
+      !activeUid ||
+      activeRoom.hostUid !== activeUid ||
       !currentTrack ||
       isRemoteRoomSyncRef.current
     ) {
@@ -838,13 +947,23 @@ function MonqWorkspace() {
     if (activeRoom.trackId === currentTrack.id && activeRoom.isPlaying === isPlaying) {
       return;
     }
-    updateDoc(doc(db, 'listening_rooms', activeRoomId), {
+    const payload = {
       trackId: currentTrack.id,
       isPlaying,
       positionSec: Math.floor(getActiveAudio()?.currentTime || 0),
-      updatedAt: serverTimestamp(),
+    };
+    fetch(`/api/rooms/${encodeURIComponent(activeRoomId)}/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
     }).catch(() => {});
-  }, [activeRoomId, activeRoom, authUser, currentTrack?.id, isPlaying]);
+    if (authUser) {
+      updateDoc(doc(db, 'listening_rooms', activeRoomId), {
+        ...payload,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+  }, [activeRoomId, activeRoom, activeUid, authUser, currentTrack?.id, isPlaying]);
 
   useEffect(() => {
     if (activeRoom) {
@@ -1145,104 +1264,149 @@ function MonqWorkspace() {
     handleNext();
   };
 
-  const handleGoogleSignIn = async () => {
-    await signInWithPopup(auth, googleProvider);
-    showToast('Аккаунт подключён и сохранён в базе Monq');
+  const handleTelegramSessionLogin = (
+    user: TelegramWebAppUser,
+    meta?: { firstSeenAt?: number | null; subscriptionActive?: boolean }
+  ) => {
+    const uid = `tg_${user.id}`;
+    const sess: ManualTelegramSession = {
+      uid,
+      user,
+      linkedAt: Date.now(),
+    };
+    writeTgSessionLocal(sess);
+    setManualTgSession(sess);
+    setDetectedTgUser(user);
+    if (typeof meta?.firstSeenAt === 'number' && meta.firstSeenAt > 0) {
+      setTgTrialStartedAt(meta.firstSeenAt);
+    }
+    if (meta?.subscriptionActive) {
+      setTgSubscriptionActive(true);
+    }
+    showToast(
+      `Профиль ${user.username ? `@${user.username}` : user.first_name} подключён`
+    );
   };
 
   const isTelegramPermanentlyLinked = Boolean(
-    profile?.telegramId || (profile && !profile.telegramHandle.startsWith('@monq_'))
+    profile?.telegramId ||
+      detectedTgUser?.id ||
+      manualTgSession?.uid ||
+      (profile && !profile.telegramHandle.startsWith('@monq_'))
   );
 
   const handleBindTelegram = async (handle: string, telegramId?: string) => {
-    if (!authUser || !profile) return;
     if (isTelegramPermanentlyLinked) {
       throw new Error('Telegram уже привязан к этому аккаунту раз и навсегда');
     }
     const handleKey = handle.replace(/^@/, '').toLowerCase();
-    const linkRef = doc(db, 'telegram_links', handleKey);
-    const existing = await getDoc(linkRef);
-    if (existing.exists() && existing.data()?.ownerUid !== authUser.uid) {
-      throw new Error(`Юзернейм ${handle} уже привязан к другому аккаунту Monq`);
-    }
+    const cleanId = telegramId?.trim();
+    const uid = cleanId && /^\d{3,32}$/.test(cleanId) ? `tg_${cleanId}` : `tg_handle_${handleKey}`;
+    const tgUserObj: TelegramWebAppUser = {
+      id: cleanId && /^\d{3,32}$/.test(cleanId) ? Number(cleanId) : Date.now(),
+      first_name: profile?.displayName || handle.replace(/^@/, ''),
+      username: handle.replace(/^@/, ''),
+    };
+    const sess: ManualTelegramSession = {
+      uid,
+      user: tgUserObj,
+      linkedAt: Date.now(),
+    };
+    writeTgSessionLocal(sess);
+    setManualTgSession(sess);
+    setDetectedTgUser(tgUserObj);
 
-    try {
-      const permanentId = telegramId?.trim() || `handle_${handleKey}`;
-      await setDoc(linkRef, {
+    const nextProfile: UserProfile = {
+      ...(profile || {
+        uid,
         telegramHandle: handle,
-        telegramId: permanentId,
-        ownerUid: authUser.uid,
-        displayName: profile.displayName,
-        linkedAt: serverTimestamp(),
-      });
-
-      const tgAvatar = detectedTgUser?.photo_url || authUser.photoURL || profile.avatarUrl || '';
-      await updateDoc(doc(db, 'users', authUser.uid), {
-        telegramHandle: handle,
-        telegramId: permanentId,
-        ...(tgAvatar ? { avatarUrl: tgAvatar } : {}),
-        updatedAt: serverTimestamp(),
-      });
-
-      await updateDoc(doc(db, 'users_public', authUser.uid), {
-        telegramHandle: handle,
-        ...(tgAvatar ? { avatarUrl: tgAvatar } : {}),
-        updatedAt: serverTimestamp(),
-      });
-
-      setProfile((prev) =>
-        prev
-          ? {
-              ...prev,
-              telegramHandle: handle,
-              telegramId: permanentId,
-              ...(tgAvatar ? { avatarUrl: tgAvatar } : {}),
-            }
-          : prev
-      );
-      showToast(`Telegram ${handle} закреплён раз и навсегда`);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `telegram_links/${handleKey}`);
-    }
+        displayName: tgUserObj.first_name,
+        starsBalance: 0,
+        subscriptionActive: Boolean(tgSubscriptionActive || promoLifetimeReceipt),
+        subscriptionPlanStars: 99,
+        customWallpaperUrl: guestWallpaper,
+        savedWallpapers: guestSavedWallpapers,
+        wallpaperBlur: guestBlur,
+        wallpaperDim: guestDim,
+        accentPreset: guestAccent,
+        likedGenres: [],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }),
+      uid,
+      telegramHandle: handle,
+      telegramId: cleanId || `handle_${handleKey}`,
+      updatedAt: Date.now(),
+    };
+    setProfile(nextProfile);
+    pushWorkspaceSync(uid, {
+      profile: nextProfile,
+      userTracks,
+      userPlaylists,
+      likes,
+      donations,
+      updatedAt: Date.now(),
+    });
+    showToast(`Telegram ${handle} закреплён за вашим профилем`);
   };
 
   const handleToggleLike = async (track: Track) => {
-    if (!authUser) {
+    if (!activeUid) {
       setTelegramModalOpen(true);
       return;
     }
-    const uid = authUser.uid;
+    const uid = activeUid;
     const already = likes.some((l) => l.trackId === track.id);
-    const likeRef = doc(db, 'users', uid, 'likes', track.id);
+    let nextLikes: TrackLike[];
+    let nextProfile = profile;
 
-    try {
+    if (already) {
+      nextLikes = likes.filter((l) => l.trackId !== track.id);
+      setLikes(nextLikes);
+      showToast('Убрано из Любимого');
+    } else {
+      const newLike: TrackLike = {
+        trackId: track.id,
+        genre: track.genre,
+        mood: track.mood,
+        artist: track.artist,
+        createdAt: Date.now(),
+      };
+      nextLikes = [...likes, newLike];
+      setLikes(nextLikes);
+
+      if (profile && !profile.likedGenres.includes(track.genre)) {
+        const nextGenres = [...profile.likedGenres, track.genre].slice(0, 20);
+        nextProfile = { ...profile, likedGenres: nextGenres, updatedAt: Date.now() };
+        setProfile(nextProfile);
+      }
+      showToast('Добавлено в Любимое — волна обновилась');
+    }
+
+    if (nextProfile) {
+      pushWorkspaceSync(uid, {
+        profile: nextProfile,
+        userTracks,
+        userPlaylists,
+        likes: nextLikes,
+        donations,
+        updatedAt: Date.now(),
+      });
+    }
+
+    if (authUser) {
+      const likeRef = doc(db, 'users', authUser.uid, 'likes', track.id);
       if (already) {
-        await deleteDoc(likeRef);
-        setLikes((prev) => prev.filter((l) => l.trackId !== track.id));
-        showToast('Убрано из Любимого');
+        deleteDoc(likeRef).catch(() => {});
       } else {
-        const newLike: TrackLike = {
+        setDoc(likeRef, {
           trackId: track.id,
           genre: track.genre,
           mood: track.mood,
           artist: track.artist,
           createdAt: serverTimestamp(),
-        };
-        await setDoc(likeRef, newLike);
-        setLikes((prev) => [...prev, newLike]);
-
-        if (profile && !profile.likedGenres.includes(track.genre)) {
-          const nextGenres = [...profile.likedGenres, track.genre].slice(0, 20);
-          await updateDoc(doc(db, 'users', uid), {
-            likedGenres: nextGenres,
-            updatedAt: serverTimestamp(),
-          });
-          setProfile((prev) => (prev ? { ...prev, likedGenres: nextGenres } : prev));
-        }
-        showToast('Добавлено в Любимое — волна обновилась');
+        }).catch(() => {});
       }
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `users/${uid}/likes/${track.id}`);
     }
   };
 
@@ -1250,74 +1414,94 @@ function MonqWorkspace() {
     trackInput: Omit<Track, 'id' | 'ownerUid' | 'creatorTelegram' | 'playsCount' | 'createdAt' | 'updatedAt'>,
     targetPlaylistId: string
   ) => {
-    if (!authUser || !profile) return;
+    if (!activeUid || !profile) {
+      setTelegramModalOpen(true);
+      return;
+    }
     const trackId = `trk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const newTrack: Track = {
       ...trackInput,
       id: trackId,
-      ownerUid: authUser.uid,
+      ownerUid: activeUid,
       creatorTelegram: profile.telegramHandle,
       playsCount: 0,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
     };
 
-    try {
-      await setDoc(doc(db, 'tracks', trackId), newTrack);
-      setUserTracks((prev) => [newTrack, ...prev]);
-      if (newTrack.isPublic) {
-        setPublicTracks((prev) => [newTrack, ...prev]);
-      }
-
-      if (targetPlaylistId) {
-        const targetPl = userPlaylists.find((p) => p.id === targetPlaylistId);
-        if (targetPl) {
-          const nextIds = Array.from(new Set([...targetPl.trackIds, trackId])).slice(0, 100);
-          await updateDoc(doc(db, 'playlists', targetPl.id), {
-            trackIds: nextIds,
-            updatedAt: serverTimestamp(),
-          });
-          setUserPlaylists((prev) =>
-            prev.map((p) => (p.id === targetPl.id ? { ...p, trackIds: nextIds } : p))
-          );
-        }
-      }
-      playTrack(newTrack);
-      showToast(`Трек «${newTrack.title}» добавлен в Monq`);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `tracks/${trackId}`);
+    const nextUserTracks = [newTrack, ...userTracks];
+    setUserTracks(nextUserTracks);
+    if (newTrack.isPublic) {
+      const nextPub = [newTrack, ...publicTracks];
+      setPublicTracks(nextPub);
+      writePublicCatalogLocal({
+        tracks: nextPub,
+        playlists: publicPlaylists,
+        creatorStats,
+        updatedAt: Date.now(),
+      });
     }
+
+    let nextUserPlaylists = userPlaylists;
+    if (targetPlaylistId) {
+      const targetPl = userPlaylists.find((p) => p.id === targetPlaylistId);
+      if (targetPl) {
+        const nextIds = Array.from(new Set([...targetPl.trackIds, trackId])).slice(0, 100);
+        nextUserPlaylists = userPlaylists.map((p) =>
+          p.id === targetPl.id ? { ...p, trackIds: nextIds, updatedAt: Date.now() } : p
+        );
+        setUserPlaylists(nextUserPlaylists);
+      }
+    }
+
+    pushWorkspaceSync(activeUid, {
+      profile,
+      userTracks: nextUserTracks,
+      userPlaylists: nextUserPlaylists,
+      likes,
+      donations,
+      updatedAt: Date.now(),
+    });
+
+    if (authUser) {
+      setDoc(doc(db, 'tracks', trackId), {
+        ...newTrack,
+        ownerUid: authUser.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+
+    playTrack(newTrack);
+    showToast(`Трек «${newTrack.title}» добавлен в Monq`);
   };
 
   const handleBulkImportTracks = async (
     tracksInput: TrackCreateInput[],
     options: BulkImportOptions
   ): Promise<{ importedCount: number; playlistTitle?: string }> => {
-    if (!authUser || !profile) {
-      throw new Error('Требуется вход в профиль');
+    if (!activeUid || !profile) {
+      throw new Error('Подключите профиль Telegram');
     }
     const itemsToSave = tracksInput.slice(0, 50);
     if (itemsToSave.length === 0) {
       throw new Error('Нет треков с готовым аудиопотоком');
     }
 
-    const batch = writeBatch(db);
     const createdTracks: Track[] = [];
     const tsPrefix = Date.now();
 
     itemsToSave.forEach((input, idx) => {
       const trackId = `trk_${tsPrefix}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
-      const newTrack: Track = {
+      createdTracks.push({
         ...input,
         id: trackId,
-        ownerUid: authUser.uid,
+        ownerUid: activeUid,
         creatorTelegram: profile.telegramHandle,
         playsCount: 0,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
-      batch.set(doc(db, 'tracks', trackId), newTrack);
-      createdTracks.push(newTrack);
+        createdAt: tsPrefix,
+        updatedAt: tsPrefix,
+      });
     });
 
     const newIds = createdTracks.map((t) => t.id);
@@ -1329,11 +1513,7 @@ function MonqWorkspace() {
       const existingPl = userPlaylists.find((p) => p.id === options.targetPlaylistId);
       if (existingPl) {
         const mergedIds = Array.from(new Set([...existingPl.trackIds, ...newIds])).slice(0, 100);
-        batch.update(doc(db, 'playlists', existingPl.id), {
-          trackIds: mergedIds,
-          updatedAt: serverTimestamp(),
-        });
-        updatedPlaylist = { ...existingPl, trackIds: mergedIds };
+        updatedPlaylist = { ...existingPl, trackIds: mergedIds, updatedAt: tsPrefix };
         finalPlaylistTitle = existingPl.title;
       }
     }
@@ -1351,7 +1531,7 @@ function MonqWorkspace() {
 
       createdPlaylist = {
         id: plId,
-        ownerUid: authUser.uid,
+        ownerUid: activeUid,
         ownerName: profile.displayName,
         ownerTelegram: profile.telegramHandle,
         title: titleClean,
@@ -1361,45 +1541,48 @@ function MonqWorkspace() {
         isPublic: options.isPublic,
         trackIds: newIds.slice(0, 100),
         totalDonatedStars: 0,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+        createdAt: tsPrefix,
+        updatedAt: tsPrefix,
       };
-      batch.set(doc(db, 'playlists', plId), createdPlaylist);
     }
 
-    try {
-      await batch.commit();
+    const nextUserTracks = [...createdTracks, ...userTracks];
+    setUserTracks(nextUserTracks);
+    if (options.isPublic) {
+      setPublicTracks((prev) => [...createdTracks, ...prev]);
+    }
 
-      setUserTracks((prev) => [...createdTracks, ...prev]);
-      if (options.isPublic) {
-        setPublicTracks((prev) => [...createdTracks, ...prev]);
-      }
-
-      if (updatedPlaylist) {
-        setUserPlaylists((prev) =>
-          prev.map((p) => (p.id === updatedPlaylist!.id ? updatedPlaylist! : p))
-        );
-        if (selectedPlaylist?.id === updatedPlaylist.id) {
-          setSelectedPlaylist(updatedPlaylist);
-        }
-      } else if (createdPlaylist) {
-        setUserPlaylists((prev) => [createdPlaylist!, ...prev]);
-        if (createdPlaylist.isPublic) {
-          setPublicPlaylists((prev) => [createdPlaylist!, ...prev]);
-        }
-      }
-
-      if (createdTracks[0]) {
-        playTrack(createdTracks[0], createdTracks);
-      }
-      showToast(
-        `Импортировано ${createdTracks.length} трек(ов) в «${finalPlaylistTitle}»`
+    let nextUserPlaylists = userPlaylists;
+    if (updatedPlaylist) {
+      nextUserPlaylists = userPlaylists.map((p) =>
+        p.id === updatedPlaylist!.id ? updatedPlaylist! : p
       );
-      return { importedCount: createdTracks.length, playlistTitle: finalPlaylistTitle };
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'tracks/bulk-import');
-      return { importedCount: 0 };
+      setUserPlaylists(nextUserPlaylists);
+      if (selectedPlaylist?.id === updatedPlaylist.id) {
+        setSelectedPlaylist(updatedPlaylist);
+      }
+    } else if (createdPlaylist) {
+      nextUserPlaylists = [createdPlaylist, ...userPlaylists];
+      setUserPlaylists(nextUserPlaylists);
+      if (createdPlaylist.isPublic) {
+        setPublicPlaylists((prev) => [createdPlaylist!, ...prev]);
+      }
     }
+
+    pushWorkspaceSync(activeUid, {
+      profile,
+      userTracks: nextUserTracks,
+      userPlaylists: nextUserPlaylists,
+      likes,
+      donations,
+      updatedAt: Date.now(),
+    });
+
+    if (createdTracks[0]) {
+      playTrack(createdTracks[0], createdTracks);
+    }
+    showToast(`Импортировано ${createdTracks.length} трек(ов) в «${finalPlaylistTitle}»`);
+    return { importedCount: createdTracks.length, playlistTitle: finalPlaylistTitle };
   };
 
   const handleSavePlaylist = async (
@@ -1413,106 +1596,136 @@ function MonqWorkspace() {
     },
     existingId?: string
   ) => {
-    if (!authUser || !profile) return;
-
-    if (existingId) {
-      try {
-        await updateDoc(doc(db, 'playlists', existingId), {
-          ...data,
-          ownerName: profile.displayName,
-          ownerTelegram: profile.telegramHandle,
-          updatedAt: serverTimestamp(),
-        });
-        setUserPlaylists((prev) =>
-          prev.map((p) => (p.id === existingId ? { ...p, ...data } : p))
-        );
-        if (selectedPlaylist?.id === existingId) {
-          setSelectedPlaylist((prev) => (prev ? { ...prev, ...data } : prev));
-        }
-        await loadPublicData();
-        showToast(data.isPublic ? 'Плейлист опубликован в общий доступ' : 'Плейлист обновлён');
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, `playlists/${existingId}`);
-      }
+    if (!activeUid || !profile) {
+      setTelegramModalOpen(true);
       return;
     }
 
-    const plId = `pl_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const newPl: Playlist = {
-      id: plId,
-      ownerUid: authUser.uid,
-      ownerName: profile.displayName,
-      ownerTelegram: profile.telegramHandle,
-      ...data,
-      totalDonatedStars: 0,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-
-    try {
-      await setDoc(doc(db, 'playlists', plId), newPl);
-      setUserPlaylists((prev) => [newPl, ...prev]);
+    let nextUserPlaylists: Playlist[];
+    if (existingId) {
+      nextUserPlaylists = userPlaylists.map((p) =>
+        p.id === existingId
+          ? {
+              ...p,
+              ...data,
+              ownerName: profile.displayName,
+              ownerTelegram: profile.telegramHandle,
+              updatedAt: Date.now(),
+            }
+          : p
+      );
+      setUserPlaylists(nextUserPlaylists);
+      if (selectedPlaylist?.id === existingId) {
+        setSelectedPlaylist((prev) => (prev ? { ...prev, ...data } : prev));
+      }
+      if (data.isPublic) {
+        const updatedItem = nextUserPlaylists.find((p) => p.id === existingId);
+        if (updatedItem) {
+          setPublicPlaylists((prev) => [
+            updatedItem,
+            ...prev.filter((p) => p.id !== existingId),
+          ]);
+        }
+      } else {
+        setPublicPlaylists((prev) => prev.filter((p) => p.id !== existingId));
+      }
+      showToast(data.isPublic ? 'Плейлист опубликован в общий доступ' : 'Плейлист обновлён');
+    } else {
+      const plId = `pl_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const newPl: Playlist = {
+        id: plId,
+        ownerUid: activeUid,
+        ownerName: profile.displayName,
+        ownerTelegram: profile.telegramHandle,
+        ...data,
+        totalDonatedStars: 0,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      nextUserPlaylists = [newPl, ...userPlaylists];
+      setUserPlaylists(nextUserPlaylists);
       if (newPl.isPublic) {
         setPublicPlaylists((prev) => [newPl, ...prev]);
       }
       showToast(newPl.isPublic ? 'Плейлист опубликован для всех' : 'Плейлист создан');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `playlists/${plId}`);
     }
+
+    pushWorkspaceSync(activeUid, {
+      profile,
+      userTracks,
+      userPlaylists: nextUserPlaylists,
+      likes,
+      donations,
+      updatedAt: Date.now(),
+    });
   };
 
   const handleTogglePlaylistPublic = async (pl: Playlist) => {
-    if (!authUser || pl.ownerUid !== authUser.uid) return;
+    if (!activeUid || pl.ownerUid !== activeUid || !profile) return;
     const nextPublic = !pl.isPublic;
-    try {
-      await updateDoc(doc(db, 'playlists', pl.id), {
-        isPublic: nextPublic,
-        updatedAt: serverTimestamp(),
-      });
-      setUserPlaylists((prev) =>
-        prev.map((p) => (p.id === pl.id ? { ...p, isPublic: nextPublic } : p))
-      );
-      if (selectedPlaylist?.id === pl.id) {
-        setSelectedPlaylist((prev) => (prev ? { ...prev, isPublic: nextPublic } : prev));
-      }
-      await loadPublicData();
-      showToast(nextPublic ? 'Плейлист открыт в общий доступ' : 'Плейлист скрыт');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `playlists/${pl.id}`);
+    const nextUserPlaylists = userPlaylists.map((p) =>
+      p.id === pl.id ? { ...p, isPublic: nextPublic, updatedAt: Date.now() } : p
+    );
+    setUserPlaylists(nextUserPlaylists);
+    if (selectedPlaylist?.id === pl.id) {
+      setSelectedPlaylist((prev) => (prev ? { ...prev, isPublic: nextPublic } : prev));
     }
+    if (nextPublic) {
+      const updated = { ...pl, isPublic: true };
+      setPublicPlaylists((prev) => [updated, ...prev.filter((p) => p.id !== pl.id)]);
+    } else {
+      setPublicPlaylists((prev) => prev.filter((p) => p.id !== pl.id));
+    }
+    pushWorkspaceSync(activeUid, {
+      profile,
+      userTracks,
+      userPlaylists: nextUserPlaylists,
+      likes,
+      donations,
+      updatedAt: Date.now(),
+    });
+    showToast(nextPublic ? 'Плейлист открыт в общий доступ' : 'Плейлист скрыт');
   };
 
   const handleDeletePlaylist = async (pl: Playlist) => {
-    if (!authUser || pl.ownerUid !== authUser.uid) return;
-    try {
-      await deleteDoc(doc(db, 'playlists', pl.id));
-      setUserPlaylists((prev) => prev.filter((p) => p.id !== pl.id));
-      setPublicPlaylists((prev) => prev.filter((p) => p.id !== pl.id));
-      if (selectedPlaylist?.id === pl.id) setSelectedPlaylist(null);
-      showToast('Плейлист удалён');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `playlists/${pl.id}`);
+    if (!activeUid || pl.ownerUid !== activeUid || !profile) return;
+    const nextUserPlaylists = userPlaylists.filter((p) => p.id !== pl.id);
+    setUserPlaylists(nextUserPlaylists);
+    setPublicPlaylists((prev) => prev.filter((p) => p.id !== pl.id));
+    if (selectedPlaylist?.id === pl.id) setSelectedPlaylist(null);
+    pushWorkspaceSync(activeUid, {
+      profile,
+      userTracks,
+      userPlaylists: nextUserPlaylists,
+      likes,
+      donations,
+      updatedAt: Date.now(),
+    });
+    if (authUser) {
+      deleteDoc(doc(db, 'playlists', pl.id)).catch(() => {});
     }
+    showToast('Плейлист удалён');
   };
 
   const handleToggleTrackInPlaylist = async (pl: Playlist, trackId: string) => {
-    if (!authUser) return;
+    if (!activeUid || !profile) return;
     const exists = pl.trackIds.includes(trackId);
     const nextIds = exists
       ? pl.trackIds.filter((id) => id !== trackId)
       : [...pl.trackIds, trackId].slice(0, 100);
-    try {
-      await updateDoc(doc(db, 'playlists', pl.id), {
-        trackIds: nextIds,
-        updatedAt: serverTimestamp(),
-      });
-      setUserPlaylists((prev) =>
-        prev.map((p) => (p.id === pl.id ? { ...p, trackIds: nextIds } : p))
-      );
-      showToast(exists ? 'Убрано из плейлиста' : 'Добавлено в плейлист');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `playlists/${pl.id}`);
-    }
+    const nextUserPlaylists = userPlaylists.map((p) =>
+      p.id === pl.id ? { ...p, trackIds: nextIds, updatedAt: Date.now() } : p
+    );
+    setUserPlaylists(nextUserPlaylists);
+    pushWorkspaceSync(activeUid, {
+      profile,
+      userTracks,
+      userPlaylists: nextUserPlaylists,
+      likes,
+      donations,
+      updatedAt: Date.now(),
+    });
+    showToast(exists ? 'Убрано из плейлиста' : 'Добавлено в плейлист');
   };
 
   const handleActivateSubscription = async (verifiedTxHash: string) => {
@@ -1520,13 +1733,26 @@ function MonqWorkspace() {
     if (cleanTx.length < 8) {
       throw new Error('Недействительное подтверждение транзакции');
     }
-    if (!authUser || !profile) {
-      setTgSubscriptionActive(true);
-      showToast('Оплата подтверждена! Подписка Monq Plus активирована');
-      return;
+    setTgSubscriptionActive(true);
+    if (activeUid && profile) {
+      const nextProfile: UserProfile = {
+        ...profile,
+        subscriptionActive: true,
+        subscriptionPlanStars: 99,
+        updatedAt: Date.now(),
+      };
+      setProfile(nextProfile);
+      pushWorkspaceSync(activeUid, {
+        profile: nextProfile,
+        userTracks,
+        userPlaylists,
+        likes,
+        donations,
+        updatedAt: Date.now(),
+      });
     }
-    try {
-      await setDoc(doc(db, 'subscriptions', authUser.uid), {
+    if (authUser && profile) {
+      setDoc(doc(db, 'subscriptions', authUser.uid), {
         userId: authUser.uid,
         telegramHandle: profile.telegramHandle,
         amountStars: 99,
@@ -1534,27 +1760,21 @@ function MonqWorkspace() {
         txHash: cleanTx,
         status: 'active',
         purchasedAt: serverTimestamp(),
-      });
-      await updateDoc(doc(db, 'users', authUser.uid), {
+      }).catch(() => {});
+      updateDoc(doc(db, 'users', authUser.uid), {
         subscriptionActive: true,
         subscriptionPlanStars: 99,
         updatedAt: serverTimestamp(),
-      });
-      setTgSubscriptionActive(true);
-      setProfile((prev) =>
-        prev ? { ...prev, subscriptionActive: true, subscriptionPlanStars: 99 } : prev
-      );
-      showToast('Подписка Monq Plus (99 звёзд) активирована!');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `subscriptions/${authUser.uid}`);
+      }).catch(() => {});
     }
+    showToast('Подписка Monq Plus (99 звёзд) активирована!');
   };
 
   useEffect(() => {
-    if (promoLifetimeReceipt && authUser && profile && !profile.subscriptionActive) {
+    if (promoLifetimeReceipt && activeUid && profile && !profile.subscriptionActive) {
       void handleActivateSubscription(promoLifetimeReceipt).catch(() => {});
     }
-  }, [promoLifetimeReceipt, authUser, profile?.uid, profile?.subscriptionActive]);
+  }, [promoLifetimeReceipt, activeUid, profile?.uid, profile?.subscriptionActive]);
 
   const handleCheckPromoCode = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1603,7 +1823,7 @@ function MonqWorkspace() {
           code: promoCodeInput.trim(),
           answer,
           initData: window.Telegram?.WebApp?.initData || '',
-          uid: authUser?.uid || '',
+          uid: activeUid || '',
         }),
       });
       const data = (await res.json()) as {
@@ -1660,10 +1880,8 @@ function MonqWorkspace() {
     const playlist = target.playlist;
     if (!track && !playlist) return;
 
-    if (!authUser || !profile) {
-      showToast(
-        `Донат ${amountStars} зв. зачислен на аккаунт автора!`
-      );
+    if (!activeUid || !profile) {
+      showToast(`Донат ${amountStars} зв. зачислен на аккаунт автора!`);
       return;
     }
 
@@ -1671,7 +1889,7 @@ function MonqWorkspace() {
       if (!playlist.isPublic) {
         throw new Error('Донаты доступны только для публичных плейлистов');
       }
-      if (playlist.ownerUid === authUser.uid) {
+      if (playlist.ownerUid === activeUid) {
         throw new Error('Вы автор плейлиста — донаты на него принимаются от других слушателей');
       }
     }
@@ -1688,7 +1906,7 @@ function MonqWorkspace() {
 
     const donation: Donation = {
       id: donationId,
-      fromUid: authUser.uid,
+      fromUid: activeUid,
       fromTelegram: profile.telegramHandle,
       toUid,
       toTelegram,
@@ -1698,90 +1916,69 @@ function MonqWorkspace() {
       amountStars,
       ...(message ? { message } : {}),
       txHash,
-      createdAt: serverTimestamp(),
+      createdAt: Date.now(),
     };
 
-    try {
-      await setDoc(doc(db, 'donations', donationId), donation);
-      const prevDonated = profile.totalDonatedStars ?? profile.totalDonatedGram ?? 0;
-      const nextDonatedTotal = Math.round(prevDonated + amountStars);
-      await updateDoc(doc(db, 'users', authUser.uid), {
-        isSupporter: true,
-        totalDonatedStars: nextDonatedTotal,
-        updatedAt: serverTimestamp(),
-      });
-      await updateDoc(doc(db, 'users_public', authUser.uid), {
-        isSupporter: true,
-        totalDonatedStars: nextDonatedTotal,
-        updatedAt: serverTimestamp(),
-      }).catch(() => {});
+    const prevDonated = profile.totalDonatedStars ?? profile.totalDonatedGram ?? 0;
+    const nextDonatedTotal = Math.round(prevDonated + amountStars);
+    const nextProfile: UserProfile = {
+      ...profile,
+      isSupporter: true,
+      totalDonatedStars: nextDonatedTotal,
+      updatedAt: Date.now(),
+    };
+    const nextDonations = [donation, ...donations];
+    setProfile(nextProfile);
+    setDonations(nextDonations);
 
-      if (playlist) {
-        const prevPlStars = playlist.totalDonatedStars ?? playlist.totalDonatedGram ?? 0;
-        const nextPlaylistStars = Math.round(prevPlStars + amountStars);
-        await updateDoc(doc(db, 'playlists', playlist.id), {
-          totalDonatedStars: nextPlaylistStars,
-          updatedAt: serverTimestamp(),
-        });
-        setPublicPlaylists((prev) =>
-          prev.map((p) => (p.id === playlist.id ? { ...p, totalDonatedStars: nextPlaylistStars } : p))
+    if (playlist) {
+      const prevPlStars = playlist.totalDonatedStars ?? playlist.totalDonatedGram ?? 0;
+      const nextPlaylistStars = Math.round(prevPlStars + amountStars);
+      setPublicPlaylists((prev) =>
+        prev.map((p) => (p.id === playlist.id ? { ...p, totalDonatedStars: nextPlaylistStars } : p))
+      );
+      if (selectedPlaylist?.id === playlist.id) {
+        setSelectedPlaylist((prev) =>
+          prev ? { ...prev, totalDonatedStars: nextPlaylistStars } : prev
         );
-        if (selectedPlaylist?.id === playlist.id) {
-          setSelectedPlaylist((prev) =>
-            prev ? { ...prev, totalDonatedStars: nextPlaylistStars } : prev
-          );
-        }
       }
-
-      const creatorKey = toTelegram.replace(/[^a-zA-Z0-9_]/g, '_') || 'creator';
-      const statRef = doc(db, 'creator_stats', creatorKey);
-      const existingStat = await getDoc(statRef);
-      if (existingStat.exists()) {
-        const prevData = existingStat.data() as CreatorStat;
-        const prevTotal = prevData.totalStars ?? prevData.totalGram ?? 0;
-        await updateDoc(statRef, {
-          totalStars: Math.round(prevTotal + amountStars),
-          tipsCount: prevData.tipsCount + 1,
-          artist: statArtist,
-          coverUrl: statCover,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        await setDoc(statRef, {
-          key: creatorKey,
-          creatorTelegram: toTelegram,
-          artist: statArtist,
-          coverUrl: statCover,
-          totalStars: amountStars,
-          tipsCount: 1,
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      setProfile((prev) =>
-        prev
-          ? {
-              ...prev,
-              isSupporter: true,
-              totalDonatedStars: nextDonatedTotal,
-            }
-          : prev
-      );
-      setDonations((prev) => [donation, ...prev]);
-      await loadPublicData();
-      showToast(
-        playlist
-          ? `Донат ${amountStars} зв. за плейлист «${playlist.title}» зачислен автору ${toTelegram}`
-          : `Донат ${amountStars} зв. автоматически зачислен на аккаунт ${toTelegram}`
-      );
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `donations/${donationId}`);
     }
+
+    const creatorKey = toTelegram.replace(/[^a-zA-Z0-9_]/g, '_') || 'creator';
+    const existingStat = creatorStats.find((s) => s.key === creatorKey);
+    const nextStat: CreatorStat = {
+      key: creatorKey,
+      creatorTelegram: toTelegram,
+      artist: statArtist,
+      coverUrl: statCover,
+      totalStars: Math.round((existingStat?.totalStars ?? existingStat?.totalGram ?? 0) + amountStars),
+      tipsCount: (existingStat?.tipsCount ?? 0) + 1,
+    };
+    setCreatorStats((prev) => [nextStat, ...prev.filter((s) => s.key !== creatorKey)]);
+
+    pushWorkspaceSync(
+      activeUid,
+      {
+        profile: nextProfile,
+        userTracks,
+        userPlaylists,
+        likes,
+        donations: nextDonations,
+        updatedAt: Date.now(),
+      },
+      nextStat
+    );
+
+    showToast(
+      playlist
+        ? `Донат ${amountStars} зв. за плейлист «${playlist.title}» зачислен автору ${toTelegram}`
+        : `Донат ${amountStars} зв. автоматически зачислен на аккаунт ${toTelegram}`
+    );
   };
 
   const handleAddTrackComment = async (text: string, reaction?: string) => {
     if (!currentTrack) return;
-    if (!authUser || !profile) {
+    if (!activeUid || !profile) {
       setTelegramModalOpen(true);
       return;
     }
@@ -1804,21 +2001,37 @@ function MonqWorkspace() {
     const newComment: TrackComment = {
       id: commentId,
       trackId: currentTrack.id,
-      authorUid: authUser.uid,
+      authorUid: activeUid,
       authorTelegram: profile.telegramHandle,
       authorDisplayName: profile.displayName,
       isSupporter: Boolean(profile.isSupporter),
       timestampSec: Math.max(0, Math.round(currentTime)),
       text: cleanText,
       ...(reaction ? { reaction } : {}),
-      createdAt: serverTimestamp(),
+      createdAt: now,
     };
-    try {
-      await setDoc(doc(db, 'track_comments', commentId), newComment);
-      showToast(`Комментарий добавлен на ${formatTime(newComment.timestampSec)}`);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `track_comments/${commentId}`);
+
+    const nextList = [...trackComments, newComment].sort(
+      (a, b) => a.timestampSec - b.timestampSec
+    );
+    setTrackComments(nextList);
+    writeTrackCommentsLocal(currentTrack.id, nextList);
+
+    fetch('/api/catalog/comment', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ comment: newComment }),
+    }).catch(() => {});
+
+    if (authUser) {
+      setDoc(doc(db, 'track_comments', commentId), {
+        ...newComment,
+        authorUid: authUser.uid,
+        createdAt: serverTimestamp(),
+      }).catch(() => {});
     }
+
+    showToast(`Комментарий добавлен на ${formatTime(newComment.timestampSec)}`);
   };
 
   const handleCreateDuoRoom = async () => {
@@ -1830,7 +2043,7 @@ function MonqWorkspace() {
       showToast('Приглашать в «Слушать вдвоём» могут только подписчики Monq Plus');
       return;
     }
-    if (!authUser || !profile) {
+    if (!activeUid || !profile) {
       setTelegramModalOpen(true);
       return;
     }
@@ -1842,46 +2055,74 @@ function MonqWorkspace() {
     const roomId = `room_${Math.random().toString(36).slice(2, 8)}`;
     const room: ListeningRoom = {
       id: roomId,
-      hostUid: authUser.uid,
+      hostUid: activeUid,
       hostTelegram: profile.telegramHandle,
       hostIsSupporter: Boolean(profile.isSupporter),
       trackId: targetId,
       isPlaying,
       positionSec: Math.floor(currentTime),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
     };
+
     try {
-      await setDoc(doc(db, 'listening_rooms', roomId), room);
-      setActiveRoomId(roomId);
-      showToast('Комната «Слушать вдвоём» создана');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `listening_rooms/${roomId}`);
+      await fetch('/api/rooms/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ room }),
+      });
+    } catch {
+      // still allow local room state
     }
+
+    if (authUser) {
+      setDoc(doc(db, 'listening_rooms', roomId), {
+        ...room,
+        hostUid: authUser.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+
+    setActiveRoom(room);
+    setActiveRoomId(roomId);
+    showToast('Комната «Слушать вдвоём» создана');
   };
 
   const handleJoinDuoRoom = async (roomId: string) => {
-    const snap = await getDoc(doc(db, 'listening_rooms', roomId));
-    if (!snap.exists()) {
+    const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}`);
+    if (!res.ok) {
       throw new Error('Комната не найдена или уже закрыта');
     }
+    const data = (await res.json()) as { room?: ListeningRoom };
+    if (!data.room) {
+      throw new Error('Комната не найдена или уже закрыта');
+    }
+    setActiveRoom(data.room);
     setActiveRoomId(roomId);
     showToast(`Вызов принят · подключены к комнате #${roomId}`);
   };
 
   const handleSendRoomReaction = async (emoji: string) => {
-    if (!activeRoomId || !authUser || !profile) {
-      if (!authUser) setTelegramModalOpen(true);
+    if (!activeRoomId || !activeUid || !profile) {
+      if (!activeUid) setTelegramModalOpen(true);
       return;
     }
-    try {
-      await updateDoc(doc(db, 'listening_rooms', activeRoomId), {
+    fetch(`/api/rooms/${encodeURIComponent(activeRoomId)}/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        lastReaction: emoji,
+        lastReactionBy: profile.telegramHandle,
+      }),
+    }).catch(() => {});
+
+    if (authUser) {
+      updateDoc(doc(db, 'listening_rooms', activeRoomId), {
         lastReaction: emoji,
         lastReactionBy: profile.telegramHandle,
         updatedAt: serverTimestamp(),
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `listening_rooms/${activeRoomId}`);
+      }).catch(() => {});
     }
   };
 
@@ -1906,49 +2147,33 @@ function MonqWorkspace() {
       // ignore storage quota
     }
 
-    if (!authUser || !profile) {
-      setGuestWallpaper(updates.customWallpaperUrl);
-      setGuestSavedWallpapers(mergedGallery);
-      setGuestBlur(updates.wallpaperBlur);
-      setGuestDim(updates.wallpaperDim);
-      setGuestAccent(updates.accentPreset);
+    setGuestWallpaper(updates.customWallpaperUrl);
+    setGuestSavedWallpapers(mergedGallery);
+    setGuestBlur(updates.wallpaperBlur);
+    setGuestDim(updates.wallpaperDim);
+    setGuestAccent(updates.accentPreset);
+
+    if (!activeUid || !profile) {
       showToast('Оформление применено');
       return;
     }
 
-    try {
-      await updateDoc(doc(db, 'users', authUser.uid), {
-        customWallpaperUrl: updates.customWallpaperUrl,
-        savedWallpapers: mergedGallery,
-        wallpaperBlur: updates.wallpaperBlur,
-        wallpaperDim: updates.wallpaperDim,
-        accentPreset: updates.accentPreset,
-        ...(updates.displayName ? { displayName: updates.displayName } : {}),
-        ...(updates.avatarUrl ? { avatarUrl: updates.avatarUrl } : {}),
-        updatedAt: serverTimestamp(),
-      });
-
-      if (updates.displayName || updates.avatarUrl) {
-        await updateDoc(doc(db, 'users_public', authUser.uid), {
-          ...(updates.displayName ? { displayName: updates.displayName } : {}),
-          ...(updates.avatarUrl ? { avatarUrl: updates.avatarUrl } : {}),
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      setProfile((prev) =>
-        prev
-          ? {
-              ...prev,
-              ...updates,
-              savedWallpapers: mergedGallery,
-            }
-          : prev
-      );
-      showToast('Кастомизация сохранена в базе данных');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `users/${authUser.uid}`);
-    }
+    const nextProfile: UserProfile = {
+      ...profile,
+      ...updates,
+      savedWallpapers: mergedGallery,
+      updatedAt: Date.now(),
+    };
+    setProfile(nextProfile);
+    pushWorkspaceSync(activeUid, {
+      profile: nextProfile,
+      userTracks,
+      userPlaylists,
+      likes,
+      donations,
+      updatedAt: Date.now(),
+    });
+    showToast('Оформление сохранено в вашем профиле');
   };
 
   const likedTrackSet = useMemo(() => new Set(likes.map((l) => l.trackId)), [likes]);
@@ -2086,7 +2311,7 @@ function MonqWorkspace() {
             <button
               type="button"
               onClick={() => {
-                if ((authUser && profile) || detectedTgUser) {
+                if (activeUid || detectedTgUser) {
                   setActiveSection('settings');
                 } else {
                   setTelegramModalOpen(true);
@@ -2472,11 +2697,11 @@ function MonqWorkspace() {
                         Слушать
                       </button>
 
-                      {selectedPlaylist.isPublic && (!authUser || selectedPlaylist.ownerUid !== authUser.uid) && (
+                      {selectedPlaylist.isPublic && (!activeUid || selectedPlaylist.ownerUid !== activeUid) && (
                         <button
                           type="button"
                           onClick={() => {
-                            if (!authUser) {
+                            if (!activeUid) {
                               setTelegramModalOpen(true);
                               return;
                             }
@@ -2489,7 +2714,7 @@ function MonqWorkspace() {
                         </button>
                       )}
 
-                      {authUser && selectedPlaylist.ownerUid === authUser.uid && (
+                      {activeUid && selectedPlaylist.ownerUid === activeUid && (
                         <>
                           <button
                             type="button"
@@ -2915,10 +3140,16 @@ function MonqWorkspace() {
                           </p>
                         </div>
                       </div>
-                      {authUser && (
+                      {(authUser || manualTgSession) && !window.Telegram?.WebApp?.initDataUnsafe?.user && (
                         <button
                           type="button"
-                          onClick={() => signOut(auth)}
+                          onClick={() => {
+                            clearTgSessionLocal();
+                            setManualTgSession(null);
+                            setDetectedTgUser(null);
+                            setProfile(null);
+                            if (authUser) void signOut(auth);
+                          }}
                           className="text-xs text-zinc-400 hover:text-white"
                         >
                           Выйти
@@ -2941,13 +3172,13 @@ function MonqWorkspace() {
                           ? 'Telegram закреплён'
                           : profile || detectedTgUser
                             ? 'Привязать навсегда'
-                            : 'Войти и привязать Telegram'}
+                            : 'Войти через Telegram'}
                       </button>
 
                       <button
                         type="button"
                         onClick={() => {
-                          if (!authUser && !detectedTgUser) {
+                          if (!activeUid && !detectedTgUser) {
                             setTelegramModalOpen(true);
                             return;
                           }
@@ -3327,7 +3558,7 @@ function MonqWorkspace() {
         onClose={() => setCreateMusicOpen(false)}
         userPlaylists={userPlaylists}
         accentPreset={activeAccent}
-        isAuthenticated={Boolean(authUser)}
+        isAuthenticated={Boolean(activeUid)}
         onRequireAuth={() => {
           setCreateMusicOpen(false);
           setTelegramModalOpen(true);
@@ -3342,7 +3573,7 @@ function MonqWorkspace() {
         editingPlaylist={editingPlaylist}
         availableTracks={allTracks}
         accentPreset={activeAccent}
-        isAuthenticated={Boolean(authUser)}
+        isAuthenticated={Boolean(activeUid)}
         onRequireAuth={() => {
           setPlaylistModalOpen(false);
           setTelegramModalOpen(true);
@@ -3358,8 +3589,8 @@ function MonqWorkspace() {
         trialDaysLeft={trialDaysLeft}
         isTrialExpired={isTrialExpired}
         accentPreset={activeAccent}
-        isAuthenticated={Boolean(authUser || detectedTgUser)}
-        userUid={authUser?.uid || (detectedTgUser ? `tg_${detectedTgUser.id}` : undefined)}
+        isAuthenticated={Boolean(activeUid || detectedTgUser)}
+        userUid={activeUid || (detectedTgUser ? `tg_${detectedTgUser.id}` : undefined)}
         telegramHandle={
           profile?.telegramHandle ||
           (detectedTgUser?.username
@@ -3386,8 +3617,8 @@ function MonqWorkspace() {
         isOpen={creatorModalOpen}
         onClose={() => setCreatorModalOpen(false)}
         accentPreset={activeAccent}
-        isAuthenticated={Boolean(authUser || detectedTgUser)}
-        userUid={authUser?.uid || (detectedTgUser ? `tg_${detectedTgUser.id}` : undefined)}
+        isAuthenticated={Boolean(activeUid || detectedTgUser)}
+        userUid={activeUid || (detectedTgUser ? `tg_${detectedTgUser.id}` : undefined)}
         telegramHandle={
           profile?.telegramHandle ||
           (detectedTgUser?.username
@@ -3417,14 +3648,14 @@ function MonqWorkspace() {
       <TelegramLinkModal
         isOpen={telegramModalOpen}
         onClose={() => setTelegramModalOpen(false)}
-        isSignedIn={Boolean(authUser)}
+        isAccountActive={Boolean(activeUid)}
         isPermanentlyLinked={isTelegramPermanentlyLinked}
         detectedTgUser={detectedTgUser}
         currentTelegramHandle={profile?.telegramHandle}
         currentTelegramId={profile?.telegramId}
         botUsername={botUsername}
         accentPreset={activeAccent}
-        onGoogleSignIn={handleGoogleSignIn}
+        onTelegramSessionLogin={handleTelegramSessionLogin}
         onBindTelegram={handleBindTelegram}
       />
 
@@ -3445,7 +3676,7 @@ function MonqWorkspace() {
         onClose={() => setDuoWaveOpen(false)}
         activeRoom={activeRoom}
         currentTrack={currentTrack}
-        isAuthenticated={Boolean(authUser)}
+        isAuthenticated={Boolean(activeUid)}
         subscriptionActive={hasPlusAccess}
         onRequireAuth={() => {
           setDuoWaveOpen(false);

@@ -1,0 +1,178 @@
+import {
+  CreatorStat,
+  Donation,
+  Playlist,
+  Track,
+  TrackComment,
+  TrackLike,
+  TelegramWebAppUser,
+  UserProfile,
+} from '../types';
+
+export interface AccountWorkspace {
+  profile: UserProfile;
+  userTracks: Track[];
+  userPlaylists: Playlist[];
+  likes: TrackLike[];
+  donations: Donation[];
+  updatedAt: number;
+}
+
+export interface PublicCatalogCache {
+  tracks: Track[];
+  playlists: Playlist[];
+  creatorStats: CreatorStat[];
+  updatedAt: number;
+}
+
+export interface ManualTelegramSession {
+  uid: string;
+  user: TelegramWebAppUser;
+  linkedAt: number;
+}
+
+const WORKSPACE_KEY_PREFIX = 'monq_account_ws_v2:';
+const PUBLIC_CATALOG_KEY = 'monq_public_catalog_v2';
+const COMMENTS_KEY_PREFIX = 'monq_comments_v2:';
+const TG_SESSION_KEY = 'monq_tg_session_v1';
+
+/** Strip Firestore FieldValue sentinels (like serverTimestamp()) into JSON-safe numbers */
+export function sanitizeForStorage<T>(value: T): T {
+  if (value === null || value === undefined) return value;
+  if (typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeForStorage(item)) as unknown as T;
+  }
+  const obj = value as Record<string, unknown>;
+  // Detect Firestore FieldValue / Timestamp objects
+  if (typeof obj.toMillis === 'function') {
+    return (obj.toMillis as () => number)() as unknown as T;
+  }
+  if ('_methodName' in obj && Object.keys(obj).length <= 2) {
+    return Date.now() as unknown as T;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined && typeof v !== 'function') {
+      out[k] = sanitizeForStorage(v);
+    }
+  }
+  return out as T;
+}
+
+export function readAccountWorkspaceLocal(uid: string): AccountWorkspace | null {
+  if (!uid) return null;
+  try {
+    const raw = localStorage.getItem(`${WORKSPACE_KEY_PREFIX}${uid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AccountWorkspace>;
+    if (!parsed || !parsed.profile) return null;
+    return {
+      profile: parsed.profile,
+      userTracks: Array.isArray(parsed.userTracks) ? parsed.userTracks : [],
+      userPlaylists: Array.isArray(parsed.userPlaylists) ? parsed.userPlaylists : [],
+      likes: Array.isArray(parsed.likes) ? parsed.likes : [],
+      donations: Array.isArray(parsed.donations) ? parsed.donations : [],
+      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeAccountWorkspaceLocal(uid: string, ws: AccountWorkspace): void {
+  if (!uid) return;
+  try {
+    const clean = sanitizeForStorage(ws);
+    localStorage.setItem(`${WORKSPACE_KEY_PREFIX}${uid}`, JSON.stringify(clean));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function readPublicCatalogLocal(): PublicCatalogCache {
+  try {
+    const raw = localStorage.getItem(PUBLIC_CATALOG_KEY);
+    if (!raw) return { tracks: [], playlists: [], creatorStats: [], updatedAt: 0 };
+    const parsed = JSON.parse(raw) as Partial<PublicCatalogCache>;
+    return {
+      tracks: Array.isArray(parsed.tracks) ? parsed.tracks : [],
+      playlists: Array.isArray(parsed.playlists) ? parsed.playlists : [],
+      creatorStats: Array.isArray(parsed.creatorStats) ? parsed.creatorStats : [],
+      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
+    };
+  } catch {
+    return { tracks: [], playlists: [], creatorStats: [], updatedAt: 0 };
+  }
+}
+
+export function writePublicCatalogLocal(catalog: PublicCatalogCache): void {
+  try {
+    const clean = sanitizeForStorage({
+      tracks: catalog.tracks.slice(0, 150),
+      playlists: catalog.playlists.slice(0, 60),
+      creatorStats: catalog.creatorStats.slice(0, 50),
+      updatedAt: catalog.updatedAt || Date.now(),
+    });
+    localStorage.setItem(PUBLIC_CATALOG_KEY, JSON.stringify(clean));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function readTrackCommentsLocal(trackId: string): TrackComment[] {
+  if (!trackId) return [];
+  try {
+    const raw = localStorage.getItem(`${COMMENTS_KEY_PREFIX}${trackId}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as TrackComment[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function writeTrackCommentsLocal(trackId: string, comments: TrackComment[]): void {
+  if (!trackId) return;
+  try {
+    const clean = sanitizeForStorage(comments.slice(-60));
+    localStorage.setItem(`${COMMENTS_KEY_PREFIX}${trackId}`, JSON.stringify(clean));
+  } catch {
+    // ignore storage quota
+  }
+}
+
+export function readTgSessionLocal(): ManualTelegramSession | null {
+  try {
+    const raw = localStorage.getItem(TG_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ManualTelegramSession>;
+    if (!parsed?.uid || !parsed?.user) return null;
+    return parsed as ManualTelegramSession;
+  } catch {
+    return null;
+  }
+}
+
+export function writeTgSessionLocal(session: ManualTelegramSession): void {
+  try {
+    localStorage.setItem(TG_SESSION_KEY, JSON.stringify(session));
+  } catch {
+    // ignore storage quota
+  }
+}
+
+export function clearTgSessionLocal(): void {
+  try {
+    localStorage.removeItem(TG_SESSION_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export async function withTimeout<T>(promise: Promise<T>, ms = 2500): Promise<T> {
+  return await Promise.race([
+    promise,
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error('TIMEOUT')), ms)),
+  ]);
+}
