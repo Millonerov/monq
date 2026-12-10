@@ -1,0 +1,568 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Connection test endpoint
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // --- Global Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidHandle(h) {
+      return h is string && h.size() >= 4 && h.size() <= 64 && h.matches('^@[a-zA-Z0-9_]{3,32}$');
+    }
+
+    function isValidStringList(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 200));
+    }
+
+    // --- Validation Blueprints (Telegram Stars XTR + Backward-Compatible Legacy Keys) ---
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+        'uid', 'telegramHandle', 'displayName', 'subscriptionActive',
+        'customWallpaperUrl', 'wallpaperBlur', 'wallpaperDim', 'accentPreset',
+        'likedGenres', 'createdAt', 'updatedAt'
+      ])
+      && ('starsBalance' in data || 'gramBalance' in data)
+      && ('subscriptionPlanStars' in data || 'subscriptionPlanGram' in data)
+      && data.keys().hasOnly([
+        'uid', 'email', 'telegramId', 'telegramHandle', 'displayName',
+        'avatarUrl', 'starsBalance', 'gramBalance', 'subscriptionActive',
+        'subscriptionPlanStars', 'subscriptionPlanGram', 'customWallpaperUrl',
+        'wallpaperBlur', 'wallpaperDim', 'accentPreset', 'likedGenres', 'savedWallpapers',
+        'creatorTonWallet', 'isSupporter', 'totalDonatedStars', 'totalDonatedGram',
+        'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.uid)
+      && data.uid == request.auth.uid
+      && (!('email' in data) || (data.email is string && data.email.size() <= 200))
+      && (!('telegramId' in data) || (data.telegramId is string && data.telegramId.size() <= 64))
+      && isValidHandle(data.telegramHandle)
+      && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+      && (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 100000))
+      && (!('starsBalance' in data) || (data.starsBalance is number && data.starsBalance >= 0 && data.starsBalance <= 1000000))
+      && (!('gramBalance' in data) || (data.gramBalance is number && data.gramBalance >= 0 && data.gramBalance <= 1000000))
+      && data.subscriptionActive is bool
+      && (!('subscriptionPlanStars' in data) || (data.subscriptionPlanStars is number && data.subscriptionPlanStars == 99))
+      && (!('subscriptionPlanGram' in data) || (data.subscriptionPlanGram is number && data.subscriptionPlanGram == 1))
+      && data.customWallpaperUrl is string && data.customWallpaperUrl.size() <= 100000
+      && data.wallpaperBlur is number && data.wallpaperBlur >= 0 && data.wallpaperBlur <= 40
+      && data.wallpaperDim is number && data.wallpaperDim >= 0 && data.wallpaperDim <= 95
+      && data.accentPreset in ['cyan', 'amber', 'slate', 'emerald', 'crimson']
+      && isValidStringList(data.likedGenres, 20)
+      && (!('savedWallpapers' in data) || isValidStringList(data.savedWallpapers, 12))
+      && (!('creatorTonWallet' in data) || (data.creatorTonWallet is string && data.creatorTonWallet.size() <= 80))
+      && (!('isSupporter' in data) || data.isSupporter is bool)
+      && (!('totalDonatedStars' in data) || (data.totalDonatedStars is number && data.totalDonatedStars >= 0 && data.totalDonatedStars <= 10000000))
+      && (!('totalDonatedGram' in data) || (data.totalDonatedGram is number && data.totalDonatedGram >= 0 && data.totalDonatedGram <= 10000000))
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicCreator(data) {
+      return data.keys().hasAll(['uid', 'telegramHandle', 'displayName', 'createdAt', 'updatedAt'])
+      && data.keys().hasOnly([
+        'uid', 'telegramHandle', 'displayName', 'avatarUrl', 'bio',
+        'starsBalance', 'creatorTonWallet', 'isSupporter', 'totalDonatedStars',
+        'totalDonatedGram', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.uid)
+      && data.uid == request.auth.uid
+      && isValidHandle(data.telegramHandle)
+      && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+      && (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 100000))
+      && (!('bio' in data) || (data.bio is string && data.bio.size() <= 240))
+      && (!('starsBalance' in data) || (data.starsBalance is number && data.starsBalance >= 0 && data.starsBalance <= 10000000))
+      && (!('creatorTonWallet' in data) || (data.creatorTonWallet is string && data.creatorTonWallet.size() <= 80))
+      && (!('isSupporter' in data) || data.isSupporter is bool)
+      && (!('totalDonatedStars' in data) || (data.totalDonatedStars is number && data.totalDonatedStars >= 0 && data.totalDonatedStars <= 10000000))
+      && (!('totalDonatedGram' in data) || (data.totalDonatedGram is number && data.totalDonatedGram >= 0 && data.totalDonatedGram <= 10000000))
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidTelegramLink(data) {
+      return data.keys().hasAll(['telegramHandle', 'ownerUid', 'displayName', 'linkedAt'])
+      && data.keys().hasOnly(['telegramHandle', 'telegramId', 'ownerUid', 'displayName', 'linkedAt'])
+      && isValidHandle(data.telegramHandle)
+      && (!('telegramId' in data) || (data.telegramId is string && data.telegramId.size() <= 64))
+      && isValidId(data.ownerUid)
+      && data.ownerUid == request.auth.uid
+      && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+      && data.linkedAt is timestamp;
+    }
+
+    function isValidTrack(data) {
+      return data.keys().hasAll([
+        'id', 'ownerUid', 'creatorTelegram', 'title', 'artist', 'genre', 'mood',
+        'bpm', 'durationSec', 'coverUrl', 'audioUrl', 'sourceType', 'isPublic',
+        'playsCount', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id', 'ownerUid', 'creatorTelegram', 'title', 'artist', 'genre', 'mood',
+        'bpm', 'durationSec', 'coverUrl', 'audioUrl', 'sourceType', 'youtubeId',
+        'isPublic', 'playsCount', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.id)
+      && isValidId(data.ownerUid)
+      && data.creatorTelegram is string && data.creatorTelegram.size() >= 1 && data.creatorTelegram.size() <= 64
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+      && data.artist is string && data.artist.size() >= 1 && data.artist.size() <= 140
+      && data.genre is string && data.genre.size() >= 1 && data.genre.size() <= 50
+      && data.mood is string && data.mood.size() >= 1 && data.mood.size() <= 50
+      && data.bpm is number && data.bpm >= 40 && data.bpm <= 240
+      && data.durationSec is number && data.durationSec >= 1 && data.durationSec <= 7200
+      && data.coverUrl is string && data.coverUrl.size() <= 100000
+      && data.audioUrl is string && data.audioUrl.size() >= 1 && data.audioUrl.size() <= 2000
+      && data.sourceType in ['upload', 'youtube', 'spotify', 'soundcloud', 'yandex', 'catalog']
+      && (!('youtubeId' in data) || (data.youtubeId is string && data.youtubeId.size() <= 32))
+      && data.isPublic is bool
+      && data.playsCount is number && data.playsCount >= 0
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidPlaylist(data) {
+      return data.keys().hasAll([
+        'id', 'ownerUid', 'ownerName', 'ownerTelegram', 'title', 'description',
+        'coverUrl', 'primaryGenre', 'isPublic', 'trackIds', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id', 'ownerUid', 'ownerName', 'ownerTelegram', 'title', 'description',
+        'coverUrl', 'primaryGenre', 'isPublic', 'trackIds', 'creatorWallet',
+        'totalDonatedStars', 'totalDonatedGram', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.id)
+      && isValidId(data.ownerUid)
+      && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 80
+      && data.ownerTelegram is string && data.ownerTelegram.size() >= 1 && data.ownerTelegram.size() <= 64
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+      && data.description is string && data.description.size() <= 500
+      && data.coverUrl is string && data.coverUrl.size() <= 100000
+      && data.primaryGenre is string && data.primaryGenre.size() >= 1 && data.primaryGenre.size() <= 50
+      && data.isPublic is bool
+      && isValidStringList(data.trackIds, 100)
+      && (!('creatorWallet' in data) || (data.creatorWallet is string && data.creatorWallet.size() <= 80))
+      && (!('totalDonatedStars' in data) || (data.totalDonatedStars is number && data.totalDonatedStars >= 0 && data.totalDonatedStars <= 10000000))
+      && (!('totalDonatedGram' in data) || (data.totalDonatedGram is number && data.totalDonatedGram >= 0 && data.totalDonatedGram <= 10000000))
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidTrackLike(data) {
+      return data.keys().hasAll(['trackId', 'genre', 'mood', 'artist', 'createdAt'])
+      && data.keys().hasOnly(['trackId', 'genre', 'mood', 'artist', 'createdAt'])
+      && isValidId(data.trackId)
+      && data.genre is string && data.genre.size() >= 1 && data.genre.size() <= 50
+      && data.mood is string && data.mood.size() >= 1 && data.mood.size() <= 50
+      && data.artist is string && data.artist.size() >= 1 && data.artist.size() <= 140
+      && data.createdAt is timestamp;
+    }
+
+    function isValidDonation(data) {
+      return data.keys().hasAll([
+        'id', 'fromUid', 'fromTelegram', 'toUid', 'toTelegram',
+        'trackId', 'trackTitle', 'amountStars', 'txHash', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'id', 'fromUid', 'fromTelegram', 'toUid', 'toTelegram',
+        'trackId', 'trackTitle', 'targetType', 'amountStars', 'message', 'txHash', 'createdAt'
+      ])
+      && isValidId(data.id)
+      && isValidId(data.fromUid)
+      && data.fromUid == request.auth.uid
+      && data.fromTelegram is string && data.fromTelegram.size() >= 1 && data.fromTelegram.size() <= 64
+      && isValidId(data.toUid)
+      && data.toTelegram is string && data.toTelegram.size() >= 1 && data.toTelegram.size() <= 64
+      && isValidId(data.trackId)
+      && data.trackTitle is string && data.trackTitle.size() >= 1 && data.trackTitle.size() <= 140
+      && (!('targetType' in data) || data.targetType in ['track', 'playlist'])
+      && data.amountStars is number && data.amountStars >= 1 && data.amountStars <= 2500
+      && (!('message' in data) || (data.message is string && data.message.size() <= 200))
+      && data.txHash is string && data.txHash.size() >= 8 && data.txHash.size() <= 128
+      && data.createdAt is timestamp;
+    }
+
+    function isValidSubscription(data) {
+      return data.keys().hasAll([
+        'userId', 'telegramHandle', 'amountStars', 'currency',
+        'txHash', 'status', 'purchasedAt'
+      ])
+      && data.keys().hasOnly([
+        'userId', 'telegramHandle', 'amountStars', 'currency',
+        'txHash', 'status', 'purchasedAt'
+      ])
+      && isValidId(data.userId)
+      && data.userId == request.auth.uid
+      && isValidHandle(data.telegramHandle)
+      && data.amountStars is number && data.amountStars == 99
+      && data.currency == 'XTR'
+      && data.txHash is string && data.txHash.size() >= 8 && data.txHash.size() <= 128
+      && data.status == 'active'
+      && data.purchasedAt is timestamp;
+    }
+
+    function isSafeCommentText(text) {
+      return text is string
+        && text.size() >= 1
+        && text.size() <= 160
+        && !text.matches('.*@.*')
+        && !text.matches('(?i).*((https?|ftp|tg)://|www\\.|t\\.me|telegram\\.me|vk\\.com|youtu\\.be|discord\\.gg|bit\\.ly|clck\\.ru|[a-z0-9-]+\\.(ru|com|net|org|me|su|io|ai|gg|tv|cc|kz|ua|by|uz|xyz|site|online|shop|club|info|biz|pro|top|link|ly|be)).*');
+    }
+
+    function isValidTrackComment(data) {
+      return data.keys().hasAll([
+        'id', 'trackId', 'authorUid', 'authorTelegram', 'authorDisplayName',
+        'isSupporter', 'timestampSec', 'text', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'id', 'trackId', 'authorUid', 'authorTelegram', 'authorDisplayName',
+        'isSupporter', 'timestampSec', 'text', 'reaction', 'createdAt'
+      ])
+      && isValidId(data.id)
+      && isValidId(data.trackId)
+      && isValidId(data.authorUid)
+      && data.authorUid == request.auth.uid
+      && data.authorTelegram is string && data.authorTelegram.size() >= 1 && data.authorTelegram.size() <= 64
+      && data.authorDisplayName is string && data.authorDisplayName.size() >= 1 && data.authorDisplayName.size() <= 80
+      && data.isSupporter is bool
+      && data.timestampSec is number && data.timestampSec >= 0 && data.timestampSec <= 7200
+      && isSafeCommentText(data.text)
+      && (!('reaction' in data) || (data.reaction is string && data.reaction.size() <= 16))
+      && data.createdAt is timestamp;
+    }
+
+    function isValidListeningRoom(data) {
+      return data.keys().hasAll([
+        'id', 'hostUid', 'hostTelegram', 'hostIsSupporter', 'trackId',
+        'isPlaying', 'positionSec', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id', 'hostUid', 'hostTelegram', 'hostIsSupporter', 'trackId',
+        'isPlaying', 'positionSec', 'guestUid', 'guestTelegram',
+        'lastReaction', 'lastReactionBy', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.id)
+      && isValidId(data.hostUid)
+      && data.hostTelegram is string && data.hostTelegram.size() >= 1 && data.hostTelegram.size() <= 64
+      && data.hostIsSupporter is bool
+      && isValidId(data.trackId)
+      && data.isPlaying is bool
+      && data.positionSec is number && data.positionSec >= 0 && data.positionSec <= 7200
+      && (!('guestUid' in data) || isValidId(data.guestUid))
+      && (!('guestTelegram' in data) || (data.guestTelegram is string && data.guestTelegram.size() <= 64))
+      && (!('lastReaction' in data) || (data.lastReaction is string && data.lastReaction.size() <= 32))
+      && (!('lastReactionBy' in data) || (data.lastReactionBy is string && data.lastReactionBy.size() <= 64))
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidCreatorStat(data) {
+      return data.keys().hasAll([
+        'key', 'creatorTelegram', 'artist', 'coverUrl', 'totalStars', 'tipsCount', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'key', 'creatorTelegram', 'artist', 'coverUrl', 'totalStars', 'totalGram', 'tipsCount', 'updatedAt'
+      ])
+      && isValidId(data.key)
+      && data.creatorTelegram is string && data.creatorTelegram.size() >= 1 && data.creatorTelegram.size() <= 64
+      && data.artist is string && data.artist.size() >= 1 && data.artist.size() <= 140
+      && data.coverUrl is string && data.coverUrl.size() <= 100000
+      && data.totalStars is number && data.totalStars > 0 && data.totalStars <= 10000000
+      && data.tipsCount is number && data.tipsCount >= 1 && data.tipsCount <= 1000000
+      && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+      allow create: if isValidId(userId)
+        && isVerifiedUser()
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedUser()
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (incoming().diff(existing()).affectedKeys().hasOnly([
+            'telegramId', 'telegramHandle', 'displayName', 'avatarUrl', 'updatedAt'
+          ])
+            && (
+              (
+                (!('telegramId' in existing()) || existing().telegramId == '')
+                && (existing().telegramHandle.matches('^@monq_.*') || incoming().telegramHandle == existing().telegramHandle)
+              )
+              || (
+                incoming().telegramId == existing().telegramId
+                && (incoming().telegramHandle == existing().telegramHandle || existing().telegramHandle.matches('^@monq_.*'))
+              )
+            ))
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'customWallpaperUrl', 'savedWallpapers', 'wallpaperBlur', 'wallpaperDim', 'accentPreset', 'updatedAt'
+          ])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'starsBalance', 'subscriptionActive', 'subscriptionPlanStars', 'isSupporter', 'totalDonatedStars', 'updatedAt'
+          ])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'likedGenres', 'updatedAt'
+          ])
+        );
+      allow delete: if false;
+
+      match /likes/{trackId} {
+        allow get: if isValidId(userId) && isValidId(trackId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId);
+        allow create: if isValidId(userId)
+          && isValidId(trackId)
+          && isVerifiedUser()
+          && isOwner(userId)
+          && isValidTrackLike(incoming())
+          && incoming().trackId == trackId
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(trackId) && isVerifiedUser() && isOwner(userId);
+      }
+    }
+
+    match /users_public/{userId} {
+      allow get: if isValidId(userId);
+      allow list: if resource.data.uid is string;
+      allow create: if isValidId(userId)
+        && isVerifiedUser()
+        && isOwner(userId)
+        && isValidPublicCreator(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedUser()
+        && isOwner(userId)
+        && isValidPublicCreator(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (incoming().telegramHandle == existing().telegramHandle || existing().telegramHandle.matches('^@monq_.*'))
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'telegramHandle', 'displayName', 'avatarUrl', 'bio', 'starsBalance', 'isSupporter', 'totalDonatedStars', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /telegram_links/{handleKey} {
+      allow get: if isValidId(handleKey) && isSignedIn();
+      allow list: if isSignedIn() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(handleKey)
+        && isVerifiedUser()
+        && isValidTelegramLink(incoming())
+        && incoming().linkedAt == request.time;
+      allow update: if isValidId(handleKey)
+        && isVerifiedUser()
+        && existing().ownerUid == request.auth.uid
+        && isValidTelegramLink(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().telegramHandle == existing().telegramHandle
+        && (!('telegramId' in existing()) || existing().telegramId == '' || incoming().telegramId == existing().telegramId)
+        && incoming().linkedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['telegramId', 'displayName', 'linkedAt']);
+      allow delete: if false;
+    }
+
+    match /tracks/{trackId} {
+      allow get: if isValidId(trackId) && (resource.data.isPublic == true || (isSignedIn() && resource.data.ownerUid == request.auth.uid));
+      allow list: if resource.data.isPublic == true || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isValidId(trackId)
+        && isVerifiedUser()
+        && isValidTrack(incoming())
+        && incoming().id == trackId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().playsCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(trackId)
+        && isVerifiedUser()
+        && isValidTrack(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (existing().ownerUid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'artist', 'genre', 'mood', 'coverUrl', 'isPublic', 'updatedAt'
+          ]))
+          || (incoming().diff(existing()).affectedKeys().hasOnly(['playsCount', 'updatedAt'])
+              && incoming().playsCount == existing().playsCount + 1)
+        );
+      allow delete: if isValidId(trackId) && isVerifiedUser() && existing().ownerUid == request.auth.uid;
+    }
+
+    match /playlists/{playlistId} {
+      allow get: if isValidId(playlistId) && (resource.data.isPublic == true || (isSignedIn() && resource.data.ownerUid == request.auth.uid));
+      allow list: if resource.data.isPublic == true || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isValidId(playlistId)
+        && isVerifiedUser()
+        && isValidPlaylist(incoming())
+        && incoming().id == playlistId
+        && incoming().ownerUid == request.auth.uid
+        && (!('totalDonatedStars' in incoming()) || incoming().totalDonatedStars == 0)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(playlistId)
+        && isVerifiedUser()
+        && isValidPlaylist(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (existing().ownerUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'description', 'coverUrl', 'primaryGenre', 'isPublic', 'trackIds', 'ownerName', 'ownerTelegram', 'updatedAt'
+            ]))
+          || (existing().isPublic == true
+            && existing().ownerUid != request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'totalDonatedStars', 'updatedAt'
+            ])
+            && incoming().totalDonatedStars is number
+            && (
+              (!('totalDonatedStars' in existing()) && incoming().totalDonatedStars > 0 && incoming().totalDonatedStars <= 2500)
+              || (('totalDonatedStars' in existing()) && incoming().totalDonatedStars > existing().totalDonatedStars && incoming().totalDonatedStars - existing().totalDonatedStars <= 2500)
+            ))
+        );
+      allow delete: if isValidId(playlistId) && isVerifiedUser() && existing().ownerUid == request.auth.uid;
+    }
+
+    match /donations/{donationId} {
+      allow get: if isValidId(donationId) && isSignedIn() && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+      allow list: if isSignedIn() && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+      allow create: if isValidId(donationId)
+        && isVerifiedUser()
+        && isValidDonation(incoming())
+        && incoming().id == donationId
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    match /subscriptions/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(userId)
+        && isVerifiedUser()
+        && isOwner(userId)
+        && isValidSubscription(incoming())
+        && incoming().purchasedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedUser()
+        && isOwner(userId)
+        && isValidSubscription(incoming())
+        && incoming().userId == existing().userId
+        && incoming().purchasedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'telegramHandle', 'amountStars', 'currency', 'txHash', 'purchasedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /track_comments/{commentId} {
+      allow get: if isValidId(commentId) && resource.data.trackId is string;
+      allow list: if resource.data.trackId is string;
+      allow create: if isValidId(commentId)
+        && isVerifiedUser()
+        && isValidTrackComment(incoming())
+        && incoming().id == commentId
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(commentId) && isVerifiedUser() && existing().authorUid == request.auth.uid;
+    }
+
+    match /listening_rooms/{roomId} {
+      allow get: if isValidId(roomId);
+      allow list: if isSignedIn() && (resource.data.hostUid == request.auth.uid || resource.data.guestUid == request.auth.uid);
+      allow create: if isValidId(roomId)
+        && isVerifiedUser()
+        && isValidListeningRoom(incoming())
+        && incoming().id == roomId
+        && incoming().hostUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(roomId)
+        && isVerifiedUser()
+        && isValidListeningRoom(incoming())
+        && incoming().id == existing().id
+        && incoming().hostUid == existing().hostUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (existing().hostUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'trackId', 'isPlaying', 'positionSec', 'lastReaction', 'lastReactionBy', 'updatedAt'
+            ]))
+          || (incoming().diff(existing()).affectedKeys().hasOnly([
+              'guestUid', 'guestTelegram', 'lastReaction', 'lastReactionBy', 'updatedAt'
+            ])
+            && (!('guestUid' in incoming()) || incoming().guestUid == request.auth.uid))
+        );
+      allow delete: if isValidId(roomId) && isVerifiedUser() && existing().hostUid == request.auth.uid;
+    }
+
+    match /creator_stats/{creatorKey} {
+      allow get: if isValidId(creatorKey) && (resource.data.totalStars is number || resource.data.totalGram is number);
+      allow list: if resource.data.totalStars is number || resource.data.totalGram is number;
+      allow create: if isValidId(creatorKey)
+        && isVerifiedUser()
+        && isValidCreatorStat(incoming())
+        && incoming().key == creatorKey
+        && incoming().tipsCount == 1
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(creatorKey)
+        && isVerifiedUser()
+        && isValidCreatorStat(incoming())
+        && incoming().key == existing().key
+        && incoming().creatorTelegram == existing().creatorTelegram
+        && incoming().totalStars > (('totalStars' in existing()) ? existing().totalStars : existing().totalGram)
+        && incoming().totalStars - (('totalStars' in existing()) ? existing().totalStars : existing().totalGram) <= 2500
+        && incoming().tipsCount == existing().tipsCount + 1
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'totalStars', 'tipsCount', 'artist', 'coverUrl', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+  }
+}

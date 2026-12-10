@@ -1,0 +1,351 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account bound permanently to a Telegram identity and custom app theme settings.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "telegramId": { "type": "string", "maxLength": 64 },
+        "telegramHandle": { "type": "string", "maxLength": 64, "pattern": "^@[a-zA-Z0-9_]{3,32}$" },
+        "displayName": { "type": "string", "maxLength": 80 },
+        "avatarUrl": { "type": "string", "maxLength": 100000 },
+        "starsBalance": { "type": "number" },
+        "subscriptionActive": { "type": "boolean" },
+        "subscriptionPlanStars": { "type": "number" },
+        "customWallpaperUrl": { "type": "string", "maxLength": 100000 },
+        "wallpaperBlur": { "type": "number" },
+        "wallpaperDim": { "type": "number" },
+        "accentPreset": { "type": "string", "enum": ["cyan", "amber", "slate", "emerald", "crimson"] },
+        "likedGenres": { "type": "array" },
+        "savedWallpapers": { "type": "array" },
+        "isSupporter": { "type": "boolean" },
+        "totalDonatedStars": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "telegramHandle",
+        "displayName",
+        "starsBalance",
+        "subscriptionActive",
+        "subscriptionPlanStars",
+        "customWallpaperUrl",
+        "wallpaperBlur",
+        "wallpaperDim",
+        "accentPreset",
+        "likedGenres",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PublicCreator": {
+      "title": "PublicCreator",
+      "description": "Public creator identity without private PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "telegramHandle": { "type": "string", "maxLength": 64, "pattern": "^@[a-zA-Z0-9_]{3,32}$" },
+        "displayName": { "type": "string", "maxLength": 80 },
+        "avatarUrl": { "type": "string", "maxLength": 100000 },
+        "bio": { "type": "string", "maxLength": 240 },
+        "starsBalance": { "type": "number" },
+        "isSupporter": { "type": "boolean" },
+        "totalDonatedStars": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "telegramHandle", "displayName", "createdAt", "updatedAt"]
+    },
+    "TelegramLink": {
+      "title": "TelegramLink",
+      "description": "Permanent mapping between normalized Telegram handle and owner UID.",
+      "type": "object",
+      "properties": {
+        "telegramHandle": { "type": "string", "maxLength": 64, "pattern": "^@[a-zA-Z0-9_]{3,32}$" },
+        "telegramId": { "type": "string", "maxLength": 64 },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 80 },
+        "linkedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["telegramHandle", "ownerUid", "displayName", "linkedAt"]
+    },
+    "Track": {
+      "title": "Track",
+      "description": "Audio track uploaded by file, imported from links, or curated.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "creatorTelegram": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 140 },
+        "artist": { "type": "string", "maxLength": 140 },
+        "genre": { "type": "string", "maxLength": 50 },
+        "mood": { "type": "string", "maxLength": 50 },
+        "bpm": { "type": "number" },
+        "durationSec": { "type": "number" },
+        "coverUrl": { "type": "string", "maxLength": 100000 },
+        "audioUrl": { "type": "string", "maxLength": 2000 },
+        "sourceType": { "type": "string", "enum": ["upload", "youtube", "spotify", "soundcloud", "yandex", "catalog"] },
+        "youtubeId": { "type": "string", "maxLength": 32 },
+        "isPublic": { "type": "boolean" },
+        "playsCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "creatorTelegram",
+        "title",
+        "artist",
+        "genre",
+        "mood",
+        "bpm",
+        "durationSec",
+        "coverUrl",
+        "audioUrl",
+        "sourceType",
+        "isPublic",
+        "playsCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Playlist": {
+      "title": "Playlist",
+      "description": "User playlist that can be customized and published to public community access with Telegram Stars tips.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerName": { "type": "string", "maxLength": 80 },
+        "ownerTelegram": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 500 },
+        "coverUrl": { "type": "string", "maxLength": 100000 },
+        "primaryGenre": { "type": "string", "maxLength": 50 },
+        "isPublic": { "type": "boolean" },
+        "trackIds": { "type": "array" },
+        "totalDonatedStars": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "ownerName",
+        "ownerTelegram",
+        "title",
+        "description",
+        "coverUrl",
+        "primaryGenre",
+        "isPublic",
+        "trackIds",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TrackLike": {
+      "title": "TrackLike",
+      "description": "User liked track record powering the personalized wave.",
+      "type": "object",
+      "properties": {
+        "trackId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "genre": { "type": "string", "maxLength": 50 },
+        "mood": { "type": "string", "maxLength": 50 },
+        "artist": { "type": "string", "maxLength": 140 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["trackId", "genre", "mood", "artist", "createdAt"]
+    },
+    "Donation": {
+      "title": "Donation",
+      "description": "Custom Telegram Stars (XTR) tip automatically credited to a track or playlist creator.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fromUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fromTelegram": { "type": "string", "maxLength": 64 },
+        "toUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "toTelegram": { "type": "string", "maxLength": 64 },
+        "trackId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "trackTitle": { "type": "string", "maxLength": 140 },
+        "targetType": { "type": "string", "enum": ["track", "playlist"] },
+        "amountStars": { "type": "number" },
+        "message": { "type": "string", "maxLength": 200 },
+        "txHash": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "fromUid",
+        "fromTelegram",
+        "toUid",
+        "toTelegram",
+        "trackId",
+        "trackTitle",
+        "amountStars",
+        "txHash",
+        "createdAt"
+      ]
+    },
+    "Subscription": {
+      "title": "Subscription",
+      "description": "Fixed 99 Telegram Stars subscription record.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "telegramHandle": { "type": "string", "maxLength": 64, "pattern": "^@[a-zA-Z0-9_]{3,32}$" },
+        "amountStars": { "type": "number" },
+        "currency": { "type": "string", "enum": ["XTR"] },
+        "txHash": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["active"] },
+        "purchasedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "telegramHandle",
+        "amountStars",
+        "currency",
+        "txHash",
+        "status",
+        "purchasedAt"
+      ]
+    },
+    "TrackComment": {
+      "title": "TrackComment",
+      "description": "SoundCloud-style timestamped reaction or comment attached to a specific second of a track.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "trackId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorTelegram": { "type": "string", "maxLength": 64 },
+        "authorDisplayName": { "type": "string", "maxLength": 80 },
+        "isSupporter": { "type": "boolean" },
+        "timestampSec": { "type": "number" },
+        "text": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Comment body protected by anti-spam (forbids @ mentions, URLs, and domains)."
+        },
+        "reaction": { "type": "string", "maxLength": 16 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "trackId",
+        "authorUid",
+        "authorTelegram",
+        "authorDisplayName",
+        "isSupporter",
+        "timestampSec",
+        "text",
+        "createdAt"
+      ]
+    },
+    "ListeningRoom": {
+      "title": "ListeningRoom",
+      "description": "Synchronized Telegram Duo Wave listening room.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostTelegram": { "type": "string", "maxLength": 64 },
+        "hostIsSupporter": { "type": "boolean" },
+        "trackId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "isPlaying": { "type": "boolean" },
+        "positionSec": { "type": "number" },
+        "guestUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "guestTelegram": { "type": "string", "maxLength": 64 },
+        "lastReaction": { "type": "string", "maxLength": 32 },
+        "lastReactionBy": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "hostUid",
+        "hostTelegram",
+        "hostIsSupporter",
+        "trackId",
+        "isPlaying",
+        "positionSec",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CreatorStat": {
+      "title": "CreatorStat",
+      "description": "Public weekly creator ranking aggregated by Telegram Stars tips.",
+      "type": "object",
+      "properties": {
+        "key": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "creatorTelegram": { "type": "string", "maxLength": 64 },
+        "artist": { "type": "string", "maxLength": 140 },
+        "coverUrl": { "type": "string", "maxLength": 100000 },
+        "totalStars": { "type": "number" },
+        "tipsCount": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "key",
+        "creatorTelegram",
+        "artist",
+        "coverUrl",
+        "totalStars",
+        "tipsCount",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only user profile with bound Telegram identity and custom wallpaper preferences."
+    },
+    "/users/{userId}/likes/{trackId}": {
+      "schema": { "$ref": "#/entities/TrackLike" },
+      "description": "User's liked tracks for personalized wave recommendations."
+    },
+    "/users_public/{userId}": {
+      "schema": { "$ref": "#/entities/PublicCreator" },
+      "description": "Public creator display info without PII."
+    },
+    "/telegram_links/{handleKey}": {
+      "schema": { "$ref": "#/entities/TelegramLink" },
+      "description": "Unique permanent Telegram handle registry."
+    },
+    "/tracks/{trackId}": {
+      "schema": { "$ref": "#/entities/Track" },
+      "description": "Community and user-imported music tracks."
+    },
+    "/playlists/{playlistId}": {
+      "schema": { "$ref": "#/entities/Playlist" },
+      "description": "User playlists publishable to public access."
+    },
+    "/donations/{donationId}": {
+      "schema": { "$ref": "#/entities/Donation" },
+      "description": "Creator donations in Telegram Stars."
+    },
+    "/subscriptions/{userId}": {
+      "schema": { "$ref": "#/entities/Subscription" },
+      "description": "Fixed 99 Telegram Stars subscription ledger."
+    },
+    "/track_comments/{commentId}": {
+      "schema": { "$ref": "#/entities/TrackComment" },
+      "description": "Timestamped track comments and emoji reactions."
+    },
+    "/listening_rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/ListeningRoom" },
+      "description": "Synchronized Telegram Duo Wave rooms."
+    },
+    "/creator_stats/{creatorKey}": {
+      "schema": { "$ref": "#/entities/CreatorStat" },
+      "description": "Weekly creator chart totals in Telegram Stars."
+    }
+  }
+}

@@ -1,0 +1,1045 @@
+import React, { useState } from 'react';
+import {
+  Check,
+  CheckCircle2,
+  FileAudio,
+  ImagePlus,
+  Layers,
+  Link2,
+  ListMusic,
+  Loader2,
+  Search,
+  Upload,
+  X,
+  XCircle,
+} from 'lucide-react';
+import {
+  ACCENT_THEMES,
+  AccentPreset,
+  Playlist,
+  Track,
+  TrackSourceType,
+  VALIDATION_LIMITS,
+} from '../types';
+
+export type TrackCreateInput = Omit<
+  Track,
+  'id' | 'ownerUid' | 'creatorTelegram' | 'playsCount' | 'createdAt' | 'updatedAt'
+>;
+
+export interface BulkImportOptions {
+  targetPlaylistId: string;
+  newPlaylistTitle: string;
+  coverUrl: string;
+  isPublic: boolean;
+}
+
+interface BulkTrackDraft {
+  uid: string;
+  selected: boolean;
+  title: string;
+  artist: string;
+  durationSec: number;
+  sourceType: TrackSourceType;
+  youtubeId?: string;
+  audioUrl?: string;
+  fallbackAudioUrl?: string;
+  trackUrl?: string;
+  genre: string;
+  mood: string;
+  bpm: number;
+  status: 'pending' | 'resolving' | 'ready' | 'failed';
+}
+
+interface CreateMusicModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  userPlaylists: Playlist[];
+  accentPreset: AccentPreset;
+  isAuthenticated: boolean;
+  onRequireAuth: () => void;
+  onCreateTrack: (trackInput: TrackCreateInput, targetPlaylistId: string) => Promise<void>;
+  onBulkImportTracks?: (
+    tracksInput: TrackCreateInput[],
+    options: BulkImportOptions
+  ) => Promise<{ importedCount: number; playlistTitle?: string }>;
+}
+
+const PLATFORM_LABELS: Record<string, string> = {
+  youtube: 'YouTube',
+  spotify: 'Spotify',
+  soundcloud: 'SoundCloud',
+  yandex: 'Яндекс Музыка',
+  text: 'Текстовый список',
+};
+
+export function CreateMusicModal({
+  isOpen,
+  onClose,
+  userPlaylists,
+  accentPreset,
+  isAuthenticated,
+  onRequireAuth,
+  onCreateTrack,
+  onBulkImportTracks,
+}: CreateMusicModalProps) {
+  const [mode, setMode] = useState<'file' | 'link' | 'bulk'>('file');
+  const [title, setTitle] = useState('');
+  const [artist, setArtist] = useState('');
+  const [inferredGenre, setInferredGenre] = useState<string>('Electronic');
+  const [inferredMood, setInferredMood] = useState<string>('Ночной драйв');
+  const [inferredBpm, setInferredBpm] = useState(122);
+  const [durationSec, setDurationSec] = useState(180);
+  const [coverUrl, setCoverUrl] = useState<string>('');
+  const [audioUrl, setAudioUrl] = useState('');
+  const [importUrl, setImportUrl] = useState('');
+  const [youtubeId, setYoutubeId] = useState('');
+  const [sourceType, setSourceType] = useState<TrackSourceType>('upload');
+  const [importedPlatform, setImportedPlatform] = useState<string>('');
+  const [needsAudioResolve, setNeedsAudioResolve] = useState(false);
+  const [isPublic, setIsPublic] = useState(true);
+  const [targetPlaylistId, setTargetPlaylistId] = useState('');
+
+  // Bulk import state
+  const [bulkSourceMode, setBulkSourceMode] = useState<'url' | 'text'>('url');
+  const [bulkUrl, setBulkUrl] = useState('');
+  const [bulkText, setBulkText] = useState('');
+  const [bulkItems, setBulkItems] = useState<BulkTrackDraft[]>([]);
+  const [bulkPlaylistTitle, setBulkPlaylistTitle] = useState('');
+  const [bulkTargetPlaylistId, setBulkTargetPlaylistId] = useState('');
+  const [bulkIsPublic, setBulkIsPublic] = useState(false);
+  const [bulkParsing, setBulkParsing] = useState(false);
+  const [bulkRunning, setBulkRunning] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState({ done: 0, total: 0, ready: 0 });
+  const [bulkStatusNote, setBulkStatusNote] = useState('');
+
+  const [uploadingAudio, setUploadingAudio] = useState(false);
+  const [uploadingCover, setUploadingCover] = useState(false);
+  const [importingLink, setImportingLink] = useState(false);
+  const [resolvingAudio, setResolvingAudio] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [statusNote, setStatusNote] = useState('');
+  const [error, setError] = useState('');
+
+  if (!isOpen) return null;
+  const accent = ACCENT_THEMES[accentPreset];
+
+  const handleAudioFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError('');
+    setUploadingAudio(true);
+
+    try {
+      const objUrl = URL.createObjectURL(file);
+      const probe = new Audio(objUrl);
+      probe.addEventListener('loadedmetadata', () => {
+        if (Number.isFinite(probe.duration) && probe.duration > 1) {
+          setDurationSec(Math.min(7200, Math.round(probe.duration)));
+        }
+        URL.revokeObjectURL(objUrl);
+      });
+
+      const formData = new FormData();
+      formData.append('audio', file);
+      const resp = await fetch('/api/upload-audio', { method: 'POST', body: formData });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Не удалось загрузить аудиофайл');
+
+      setAudioUrl(data.audioUrl);
+      setSourceType('upload');
+      setNeedsAudioResolve(false);
+      if (!title) {
+        const cleanName = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ');
+        setTitle(cleanName.slice(0, VALIDATION_LIMITS.TITLE_MAX));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Ошибка загрузки аудио');
+    } finally {
+      setUploadingAudio(false);
+    }
+  };
+
+  const handleCoverUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError('');
+    setUploadingCover(true);
+    try {
+      const formData = new FormData();
+      formData.append('image', file);
+      const resp = await fetch('/api/upload-image', { method: 'POST', body: formData });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Не удалось загрузить обложку');
+      setCoverUrl(data.imageUrl);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Ошибка загрузки обложки');
+    } finally {
+      setUploadingCover(false);
+    }
+  };
+
+  const handleLinkImport = async () => {
+    if (!importUrl.trim()) {
+      setError('Вставьте ссылку из Яндекс Музыки, Spotify, SoundCloud или YouTube');
+      return;
+    }
+    setError('');
+    setStatusNote('');
+    setImportingLink(true);
+    setNeedsAudioResolve(false);
+
+    try {
+      const resp = await fetch('/api/import-track', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: importUrl.trim() }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Не удалось импортировать трек по ссылке');
+
+      const platform = String(data.platform || data.sourceType || 'youtube');
+      const platformName = PLATFORM_LABELS[platform] || 'Сервис';
+      setImportedPlatform(platform);
+      setSourceType((data.sourceType as TrackSourceType) || 'youtube');
+
+      if (data.title) setTitle(String(data.title).slice(0, VALIDATION_LIMITS.TITLE_MAX));
+      if (data.artist) setArtist(String(data.artist).slice(0, VALIDATION_LIMITS.TITLE_MAX));
+      if (data.genre) setInferredGenre(data.genre);
+      if (data.mood) setInferredMood(data.mood);
+      if (data.bpm) setInferredBpm(data.bpm);
+      if (data.durationSec) setDurationSec(data.durationSec);
+      setYoutubeId(data.videoId || '');
+
+      if (data.audioUrl) {
+        setAudioUrl(data.audioUrl);
+        setNeedsAudioResolve(false);
+        setStatusNote(`${platformName}: аудиопоток подключён. Загрузите свою обложку ниже.`);
+      } else {
+        setAudioUrl('');
+        setNeedsAudioResolve(true);
+        setStatusNote(
+          data.needsManualMeta
+            ? `${platformName}: введите название трека и исполнителя ниже и нажмите «Найти аудио».`
+            : `${platformName}: данные загружены. Нажмите «Найти аудио» для подключения потока.`
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Ошибка импорта трека');
+    } finally {
+      setImportingLink(false);
+    }
+  };
+
+  const handleResolveAudio = async () => {
+    if (!title.trim()) {
+      setError('Укажите название трека, чтобы найти аудиопоток');
+      return;
+    }
+    setError('');
+    setResolvingAudio(true);
+    try {
+      const resp = await fetch('/api/resolve-audio', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: title.trim(),
+          artist: artist.trim(),
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Не удалось найти аудиопоток');
+
+      setAudioUrl(data.audioUrl);
+      if (data.durationSec) setDurationSec(data.durationSec);
+      if (data.genre) setInferredGenre(data.genre);
+      if (data.mood) setInferredMood(data.mood);
+      if (data.bpm) setInferredBpm(data.bpm);
+      setNeedsAudioResolve(false);
+      setStatusNote('Аудиопоток найден и готов к прослушиванию. Осталось добавить свою обложку.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Не удалось найти аудиопоток');
+    } finally {
+      setResolvingAudio(false);
+    }
+  };
+
+  const handleBulkParse = async () => {
+    if (bulkSourceMode === 'url' && !bulkUrl.trim()) {
+      setError('Вставьте ссылку на плейлист YouTube, Spotify, SoundCloud или Яндекс Музыки');
+      return;
+    }
+    if (bulkSourceMode === 'text' && !bulkText.trim()) {
+      setError('Вставьте список треков построчно (например: Исполнитель — Название)');
+      return;
+    }
+
+    setError('');
+    setBulkStatusNote('');
+    setBulkParsing(true);
+    try {
+      const resp = await fetch('/api/import-playlist-parse', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          bulkSourceMode === 'url'
+            ? { mode: 'url', url: bulkUrl.trim() }
+            : { mode: 'text', text: bulkText }
+        ),
+      });
+      const data = (await resp.json()) as {
+        playlistTitle?: string;
+        platform?: string;
+        items?: Array<Omit<BulkTrackDraft, 'uid' | 'selected' | 'status'>>;
+        error?: string;
+      };
+      if (!resp.ok || !Array.isArray(data.items)) {
+        throw new Error(data.error || 'Не удалось разобрать плейлист');
+      }
+
+      const drafts: BulkTrackDraft[] = data.items.map((item, idx) => ({
+        ...item,
+        uid: `blk_${Date.now()}_${idx}`,
+        selected: true,
+        status: item.audioUrl ? 'ready' : 'pending',
+      }));
+      setBulkItems(drafts);
+      if (!bulkPlaylistTitle.trim() && data.playlistTitle) {
+        setBulkPlaylistTitle(data.playlistTitle.slice(0, 120));
+      } else if (data.playlistTitle) {
+        setBulkPlaylistTitle(data.playlistTitle.slice(0, 120));
+      }
+      const platformLabel = PLATFORM_LABELS[data.platform || ''] || 'Подборка';
+      setBulkStatusNote(
+        `${platformLabel}: найдено ${drafts.length} трек(ов). Проверьте список, добавьте обложку и нажмите импорт.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Ошибка разбора плейлиста');
+    } finally {
+      setBulkParsing(false);
+    }
+  };
+
+  const handleBulkSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isAuthenticated) {
+      onRequireAuth();
+      return;
+    }
+    const selected = bulkItems.filter((item) => item.selected);
+    if (selected.length === 0) {
+      setError('Сначала загрузите список и отметьте хотя бы один трек');
+      return;
+    }
+    if (!bulkTargetPlaylistId && !bulkPlaylistTitle.trim()) {
+      setError('Укажите название нового плейлиста или выберите существующий');
+      return;
+    }
+    if (!coverUrl) {
+      setError('Загрузите одну обложку для импортируемой библиотеки — она применится ко всем трекам');
+      return;
+    }
+    if (!onBulkImportTracks) return;
+
+    setError('');
+    setBulkRunning(true);
+    setBulkProgress({ done: 0, total: selected.length, ready: 0 });
+    setBulkStatusNote('Подключаем аудиопотоки к выбранным трекам...');
+
+    const resolvedTracks: TrackCreateInput[] = [];
+    const resultsByUid = new Map<string, BulkTrackDraft['status']>();
+    let doneCount = 0;
+    let readyCount = 0;
+
+    const processOne = async (item: BulkTrackDraft) => {
+      setBulkItems((prev) =>
+        prev.map((x) => (x.uid === item.uid ? { ...x, status: 'resolving' } : x))
+      );
+
+      let finalAudioUrl = item.audioUrl || '';
+      let finalTitle = item.title;
+      let finalArtist = item.artist;
+      let finalDuration = item.durationSec || 180;
+      let finalGenre = item.genre || 'Electronic';
+      let finalMood = item.mood || 'Ночной драйв';
+      let finalBpm = item.bpm || 122;
+      let finalYoutubeId = item.youtubeId;
+      let finalSourceType: TrackSourceType = item.sourceType || 'catalog';
+
+      try {
+        if (!finalAudioUrl && item.trackUrl) {
+          const impResp = await fetch('/api/import-track', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url: item.trackUrl }),
+          });
+          if (impResp.ok) {
+            const impData = await impResp.json();
+            if (impData.title) finalTitle = String(impData.title).slice(0, VALIDATION_LIMITS.TITLE_MAX);
+            if (impData.artist) finalArtist = String(impData.artist).slice(0, VALIDATION_LIMITS.TITLE_MAX);
+            if (impData.durationSec) finalDuration = Number(impData.durationSec) || finalDuration;
+            if (impData.genre) finalGenre = impData.genre;
+            if (impData.mood) finalMood = impData.mood;
+            if (impData.bpm) finalBpm = Number(impData.bpm) || finalBpm;
+            if (impData.videoId) finalYoutubeId = impData.videoId;
+            if (impData.sourceType) finalSourceType = impData.sourceType;
+            if (impData.audioUrl) finalAudioUrl = impData.audioUrl;
+          }
+        }
+
+        if (!finalAudioUrl && finalTitle) {
+          const cleanArtist = finalArtist === 'Monq Import' ? '' : finalArtist;
+          const resResp = await fetch('/api/resolve-audio', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title: finalTitle, artist: cleanArtist }),
+          });
+          if (resResp.ok) {
+            const resData = await resResp.json();
+            if (resData.audioUrl) {
+              finalAudioUrl = resData.audioUrl;
+              if (resData.durationSec) finalDuration = Number(resData.durationSec) || finalDuration;
+              if (resData.genre) finalGenre = resData.genre;
+              if (resData.mood) finalMood = resData.mood;
+              if (resData.bpm) finalBpm = Number(resData.bpm) || finalBpm;
+            }
+          }
+        }
+
+        if (!finalAudioUrl && item.fallbackAudioUrl) {
+          finalAudioUrl = item.fallbackAudioUrl;
+          finalDuration = 30;
+        }
+      } catch {
+        // Non-fatal: mark failed below if audio still missing
+      }
+
+      doneCount += 1;
+      if (finalAudioUrl) {
+        readyCount += 1;
+        resultsByUid.set(item.uid, 'ready');
+        resolvedTracks.push({
+          title: finalTitle.trim().slice(0, VALIDATION_LIMITS.TITLE_MAX) || 'Без названия',
+          artist: finalArtist.trim().slice(0, VALIDATION_LIMITS.TITLE_MAX) || 'Исполнитель',
+          genre: String(finalGenre).slice(0, 50) || 'Electronic',
+          mood: String(finalMood).slice(0, 50) || 'Ночной драйв',
+          bpm: Math.max(40, Math.min(240, Number(finalBpm) || 122)),
+          durationSec: Math.max(1, Math.min(7200, Number(finalDuration) || 180)),
+          coverUrl,
+          audioUrl: finalAudioUrl,
+          sourceType: finalSourceType,
+          ...(finalYoutubeId ? { youtubeId: finalYoutubeId } : {}),
+          isPublic: bulkIsPublic,
+        });
+      } else {
+        resultsByUid.set(item.uid, 'failed');
+      }
+
+      setBulkProgress({ done: doneCount, total: selected.length, ready: readyCount });
+      setBulkItems((prev) =>
+        prev.map((x) =>
+          x.uid === item.uid ? { ...x, status: resultsByUid.get(item.uid) || 'failed' } : x
+        )
+      );
+    };
+
+    try {
+      const BATCH_SIZE = 3;
+      for (let i = 0; i < selected.length; i += BATCH_SIZE) {
+        const slice = selected.slice(i, i + BATCH_SIZE);
+        await Promise.all(slice.map(processOne));
+      }
+
+      if (resolvedTracks.length === 0) {
+        setError('Не удалось найти аудиопотоки ни для одного трека. Проверьте названия или ссылки.');
+        setBulkRunning(false);
+        return;
+      }
+
+      setBulkStatusNote(`Сохраняем ${resolvedTracks.length} трек(ов) в базу Monq...`);
+      await onBulkImportTracks(resolvedTracks, {
+        targetPlaylistId: bulkTargetPlaylistId,
+        newPlaylistTitle: bulkPlaylistTitle.trim().slice(0, 120) || 'Моя библиотека',
+        coverUrl,
+        isPublic: bulkIsPublic,
+      });
+
+      setBulkItems([]);
+      setBulkUrl('');
+      setBulkText('');
+      setBulkPlaylistTitle('');
+      setBulkStatusNote('');
+      setCoverUrl('');
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Ошибка сохранения библиотеки');
+    } finally {
+      setBulkRunning(false);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    if (mode === 'bulk') {
+      await handleBulkSubmit(e);
+      return;
+    }
+    e.preventDefault();
+    if (!isAuthenticated) {
+      onRequireAuth();
+      return;
+    }
+    if (!title.trim() || !artist.trim()) {
+      setError('Укажите название трека и исполнителя');
+      return;
+    }
+    if (!audioUrl) {
+      setError(
+        mode === 'file'
+          ? 'Сначала загрузите аудиофайл'
+          : needsAudioResolve
+            ? 'Нажмите «Найти аудио», чтобы подключить поток'
+            : 'Сначала вставьте ссылку и нажмите «Импорт»'
+      );
+      return;
+    }
+    if (!coverUrl) {
+      setError('Загрузите свою обложку для трека — без неё сохранить нельзя');
+      return;
+    }
+
+    setError('');
+    setSaving(true);
+    try {
+      await onCreateTrack(
+        {
+          title: title.trim().slice(0, VALIDATION_LIMITS.TITLE_MAX),
+          artist: artist.trim().slice(0, VALIDATION_LIMITS.TITLE_MAX),
+          genre: inferredGenre || 'Electronic',
+          mood: inferredMood || 'Ночной драйв',
+          bpm: Math.max(40, Math.min(240, Number(inferredBpm) || 122)),
+          durationSec: Math.max(1, Math.min(7200, Number(durationSec) || 180)),
+          coverUrl,
+          audioUrl,
+          sourceType,
+          ...(youtubeId ? { youtubeId } : {}),
+          isPublic,
+        },
+        targetPlaylistId
+      );
+      setTitle('');
+      setArtist('');
+      setCoverUrl('');
+      setAudioUrl('');
+      setImportUrl('');
+      setYoutubeId('');
+      setImportedPlatform('');
+      setNeedsAudioResolve(false);
+      setStatusNote('');
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Ошибка сохранения трека');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const selectedBulkCount = bulkItems.filter((i) => i.selected).length;
+
+  return (
+    <div className="font-dela fixed inset-0 z-50 flex items-stretch sm:items-center justify-center bg-black sm:bg-black/85 sm:backdrop-blur-sm p-0 sm:p-4">
+      <div className="w-full h-[100dvh] sm:h-auto sm:max-h-[92vh] sm:max-w-xl bg-black border-0 sm:border sm:border-white/10 rounded-none sm:rounded-2xl flex flex-col overflow-hidden">
+        <div className="shrink-0 flex items-center justify-between px-4 sm:px-6 py-4 border-b border-white/10 bg-black">
+          <h2 className="text-lg font-normal text-zinc-100">Создать музыку</h2>
+          <button
+            type="button"
+            disabled={bulkRunning || saving}
+            onClick={onClose}
+            aria-label="Закрыть окно"
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-zinc-100 transition-colors disabled:opacity-40"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-5 space-y-5">
+          {/* 3-Mode Segmented Control */}
+          <div className="grid grid-cols-3 gap-1 p-1 bg-[#0a0a0a] border border-white/10 rounded-xl">
+            <button
+              type="button"
+              disabled={bulkRunning}
+              onClick={() => {
+                setMode('file');
+                setError('');
+              }}
+              className={`min-w-0 flex items-center justify-center gap-1.5 py-2.5 px-2 rounded-lg text-[11px] sm:text-xs transition-colors overflow-hidden ${
+                mode === 'file' ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <FileAudio className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Файл</span>
+            </button>
+            <button
+              type="button"
+              disabled={bulkRunning}
+              onClick={() => {
+                setMode('link');
+                setError('');
+              }}
+              className={`min-w-0 flex items-center justify-center gap-1.5 py-2.5 px-2 rounded-lg text-[11px] sm:text-xs transition-colors overflow-hidden ${
+                mode === 'link' ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <Link2 className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">По ссылке</span>
+            </button>
+            <button
+              type="button"
+              disabled={bulkRunning}
+              onClick={() => {
+                setMode('bulk');
+                setError('');
+              }}
+              className={`min-w-0 flex items-center justify-center gap-1.5 py-2.5 px-2 rounded-lg text-[11px] sm:text-xs transition-colors overflow-hidden ${
+                mode === 'bulk' ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Массово</span>
+            </button>
+          </div>
+
+          {mode === 'bulk' ? (
+            <div className="space-y-4">
+              {/* Sub-mode: Playlist URL vs Text List */}
+              <div className="grid grid-cols-2 gap-1.5 p-1 bg-white/[0.03] border border-white/10 rounded-xl">
+                <button
+                  type="button"
+                  disabled={bulkRunning || bulkParsing}
+                  onClick={() => {
+                    setBulkSourceMode('url');
+                    setError('');
+                  }}
+                  className={`py-2 px-2.5 rounded-lg text-[11px] transition-colors truncate ${
+                    bulkSourceMode === 'url'
+                      ? 'bg-white/15 text-white'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Плейлист по ссылке
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkRunning || bulkParsing}
+                  onClick={() => {
+                    setBulkSourceMode('text');
+                    setError('');
+                  }}
+                  className={`py-2 px-2.5 rounded-lg text-[11px] transition-colors truncate ${
+                    bulkSourceMode === 'text'
+                      ? 'bg-white/15 text-white'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Списком (текст)
+                </button>
+              </div>
+
+              {bulkSourceMode === 'url' ? (
+                <div className="space-y-2">
+                  <p className="text-[11px] text-zinc-400 leading-relaxed">
+                    Открытый плейлист YouTube, Spotify, SoundCloud или «Мне нравится» по ссылке из Яндекс Музыки (до 50 треков за раз).
+                  </p>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="url"
+                      value={bulkUrl}
+                      disabled={bulkRunning}
+                      onChange={(e) => setBulkUrl(e.target.value)}
+                      placeholder="https://youtube.com/playlist?list=... или spotify/yandex"
+                      className="flex-1 min-w-0 bg-[#0a0a0a] border border-white/10 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-sky-400"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleBulkParse}
+                      disabled={bulkParsing || bulkRunning}
+                      className={`px-4 py-2.5 rounded-xl text-xs whitespace-nowrap shrink-0 flex items-center justify-center gap-2 disabled:opacity-60 ${accent.button}`}
+                    >
+                      {bulkParsing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      Загрузить список
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <p className="text-[11px] text-zinc-400 leading-relaxed">
+                    Вставьте построчно «Исполнитель — Название» или ссылки на треки (до 50 строк). Удобно для переноса «Любимого» из любого сервиса.
+                  </p>
+                  <textarea
+                    rows={4}
+                    value={bulkText}
+                    disabled={bulkRunning}
+                    onChange={(e) => setBulkText(e.target.value)}
+                    placeholder={'Артём — Ночной проспект\nSaluki — Огней\nhttps://open.spotify.com/track/...'}
+                    className="w-full min-w-0 bg-[#0a0a0a] border border-white/10 rounded-xl px-3.5 py-2.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-sky-400 resize-y"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleBulkParse}
+                    disabled={bulkParsing || bulkRunning}
+                    className={`w-full py-2.5 px-4 rounded-xl text-xs flex items-center justify-center gap-2 disabled:opacity-60 ${accent.button}`}
+                  >
+                    {bulkParsing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    Разобрать список треков
+                  </button>
+                </div>
+              )}
+
+              {bulkStatusNote && (
+                <p className="text-xs text-emerald-400 leading-relaxed">{bulkStatusNote}</p>
+              )}
+
+              {bulkRunning && bulkProgress.total > 0 && (
+                <div className="p-3 rounded-xl bg-sky-500/10 border border-sky-500/25 space-y-2">
+                  <div className="flex items-center justify-between text-xs text-zinc-200">
+                    <span>Обработано: {bulkProgress.done} / {bulkProgress.total}</span>
+                    <span className="text-emerald-400">Готово: {bulkProgress.ready}</span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className="h-full bg-sky-400 transition-all duration-300"
+                      style={{
+                        width: `${Math.round((bulkProgress.done / Math.max(1, bulkProgress.total)) * 100)}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {bulkItems.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs text-zinc-400">
+                    <span className="flex items-center gap-1.5">
+                      <ListMusic className="w-3.5 h-3.5 text-sky-400" />
+                      Выбрано {selectedBulkCount} из {bulkItems.length}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={bulkRunning}
+                      onClick={() => {
+                        const allChecked = selectedBulkCount === bulkItems.length;
+                        setBulkItems((prev) => prev.map((x) => ({ ...x, selected: !allChecked })));
+                      }}
+                      className="text-sky-400 hover:text-sky-300"
+                    >
+                      {selectedBulkCount === bulkItems.length ? 'Снять все' : 'Выбрать все'}
+                    </button>
+                  </div>
+
+                  <div className="max-h-44 overflow-y-auto rounded-xl border border-white/10 bg-[#0a0a0a] divide-y divide-white/5">
+                    {bulkItems.map((item) => (
+                      <label
+                        key={item.uid}
+                        className="flex items-center gap-2.5 px-3 py-2 text-xs hover:bg-white/[0.04] cursor-pointer"
+                      >
+                        <button
+                          type="button"
+                          disabled={bulkRunning}
+                          onClick={() =>
+                            setBulkItems((prev) =>
+                              prev.map((x) =>
+                                x.uid === item.uid ? { ...x, selected: !x.selected } : x
+                              )
+                            )
+                          }
+                          aria-label={item.title}
+                          className={`w-4 h-4 rounded flex items-center justify-center shrink-0 border ${
+                            item.selected
+                              ? 'bg-sky-400 border-sky-400 text-zinc-950'
+                              : 'border-white/25 bg-transparent'
+                          }`}
+                        >
+                          {item.selected && <Check className="w-3 h-3" />}
+                        </button>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-zinc-100 truncate">{item.title}</p>
+                          <p className="text-[10px] text-zinc-500 truncate">{item.artist}</p>
+                        </div>
+                        <span className="shrink-0">
+                          {item.status === 'resolving' ? (
+                            <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin" />
+                          ) : item.status === 'ready' ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                          ) : item.status === 'failed' ? (
+                            <XCircle className="w-3.5 h-3.5 text-rose-400" />
+                          ) : (
+                            <span className="text-[10px] text-zinc-500">ожидает</span>
+                          )}
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Target Playlist & Title */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="min-w-0">
+                  <label className="block text-xs text-zinc-400 mb-1.5">Куда сохранить</label>
+                  <select
+                    value={bulkTargetPlaylistId}
+                    disabled={bulkRunning}
+                    onChange={(e) => setBulkTargetPlaylistId(e.target.value)}
+                    className="w-full bg-[#0a0a0a] border border-white/10 rounded-xl px-3 py-2.5 text-xs sm:text-sm text-zinc-100 focus:outline-none focus:border-sky-400"
+                  >
+                    <option value="">Создать новый плейлист</option>
+                    {userPlaylists.map((pl) => (
+                      <option key={pl.id} value={pl.id}>
+                        В: {pl.title}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {!bulkTargetPlaylistId && (
+                  <div className="min-w-0">
+                    <label className="block text-xs text-zinc-400 mb-1.5">Название плейлиста</label>
+                    <input
+                      type="text"
+                      value={bulkPlaylistTitle}
+                      disabled={bulkRunning}
+                      maxLength={120}
+                      onChange={(e) => setBulkPlaylistTitle(e.target.value)}
+                      placeholder="Например: Мои любимые"
+                      className="w-full bg-[#0a0a0a] border border-white/10 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm text-zinc-100 focus:outline-none focus:border-sky-400"
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
+            <>
+              {mode === 'file' ? (
+                <label className="block border border-dashed border-white/15 hover:border-sky-400/60 rounded-xl p-5 text-center cursor-pointer transition-colors bg-[#0a0a0a]">
+                  <input
+                    type="file"
+                    accept="audio/*,.mp3,.wav,.ogg,.m4a,.flac"
+                    onChange={handleAudioFileChange}
+                    className="sr-only"
+                  />
+                  {uploadingAudio ? (
+                    <div className="flex items-center justify-center gap-2 text-sm text-sky-400">
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      Загружаем аудио на сервер Monq...
+                    </div>
+                  ) : audioUrl && sourceType === 'upload' ? (
+                    <div className="text-sm text-emerald-400">
+                      Аудиофайл загружен и готов к публикации
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <Upload className="w-6 h-6 text-zinc-400 mx-auto" />
+                      <p className="text-sm text-zinc-200">Выберите MP3, WAV, M4A или FLAC</p>
+                      <p className="text-xs text-zinc-500">До 25 МБ · мгновенное добавление в библиотеку</p>
+                    </div>
+                  )}
+                </label>
+              ) : (
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 text-xs text-zinc-400">
+                    <span className="truncate">Яндекс Музыка, Spotify, SoundCloud, YouTube</span>
+                    {importedPlatform && (
+                      <span className="text-sky-400 shrink-0">
+                        {PLATFORM_LABELS[importedPlatform] || importedPlatform}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="url"
+                      value={importUrl}
+                      onChange={(e) => setImportUrl(e.target.value)}
+                      placeholder="https://music.yandex.ru/... или spotify"
+                      className="flex-1 min-w-0 bg-[#0a0a0a] border border-white/10 rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-sky-400"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleLinkImport}
+                      disabled={importingLink}
+                      className={`px-4 py-2.5 rounded-xl text-xs whitespace-nowrap shrink-0 flex items-center justify-center gap-2 disabled:opacity-60 ${accent.button}`}
+                    >
+                      {importingLink && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      Импорт
+                    </button>
+                  </div>
+                  {statusNote && (
+                    <p className={`text-xs leading-relaxed ${audioUrl ? 'text-emerald-400' : 'text-amber-300'}`}>
+                      {statusNote}
+                    </p>
+                  )}
+                  {needsAudioResolve && (
+                    <button
+                      type="button"
+                      onClick={handleResolveAudio}
+                      disabled={resolvingAudio || !title.trim()}
+                      className="w-full py-2.5 px-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs text-white flex items-center justify-center gap-2 disabled:opacity-50 transition-colors"
+                    >
+                      {resolvingAudio ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Search className="w-3.5 h-3.5" />
+                      )}
+                      Найти аудиопоток по названию и автору
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Track Title & Artist */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="min-w-0">
+                  <label className="block text-xs text-zinc-400 mb-1.5">Название трека</label>
+                  <input
+                    type="text"
+                    value={title}
+                    maxLength={VALIDATION_LIMITS.TITLE_MAX}
+                    onChange={(e) => setTitle(e.target.value)}
+                    placeholder="Например: Ночной проспект"
+                    className="w-full bg-[#0a0a0a] border border-white/10 rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-sky-400"
+                  />
+                </div>
+                <div className="min-w-0">
+                  <label className="block text-xs text-zinc-400 mb-1.5">Исполнитель</label>
+                  <input
+                    type="text"
+                    value={artist}
+                    maxLength={VALIDATION_LIMITS.TITLE_MAX}
+                    onChange={(e) => setArtist(e.target.value)}
+                    placeholder="Ник или имя автора"
+                    className="w-full bg-[#0a0a0a] border border-white/10 rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-sky-400"
+                  />
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* Mandatory Custom Cover Upload ONLY (shared in bulk mode or single track) */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs text-zinc-400">
+                {mode === 'bulk' ? 'Обложка подборки и треков' : 'Своя обложка трека'}{' '}
+                <span className="text-sky-400">* обязательно</span>
+              </span>
+              {coverUrl && (
+                <label className="text-xs text-sky-400 hover:text-sky-300 cursor-pointer shrink-0">
+                  <input type="file" accept="image/*" onChange={handleCoverUpload} className="sr-only" />
+                  {uploadingCover ? 'Загрузка...' : 'Заменить фото'}
+                </label>
+              )}
+            </div>
+
+            {coverUrl ? (
+              <div className="flex items-center gap-3.5 p-3 rounded-xl bg-[#0a0a0a] border border-white/10">
+                <img
+                  src={coverUrl}
+                  alt="Своя обложка"
+                  className="w-14 h-14 rounded-xl object-cover shrink-0 border border-white/15"
+                />
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs text-emerald-400">Обложка загружена</p>
+                  <p className="text-[11px] text-zinc-500 mt-0.5">Используется только ваше изображение</p>
+                </div>
+              </div>
+            ) : (
+              <label className="flex items-center gap-3.5 border border-dashed border-white/15 hover:border-sky-400/60 rounded-xl p-4 cursor-pointer transition-colors bg-[#0a0a0a]">
+                <input type="file" accept="image/*" onChange={handleCoverUpload} className="sr-only" />
+                {uploadingCover ? (
+                  <div className="flex items-center gap-2 text-xs text-sky-400 mx-auto">
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Загружаем обложку...
+                  </div>
+                ) : (
+                  <>
+                    <ImagePlus className="w-5 h-5 text-zinc-400 shrink-0" />
+                    <div className="text-left min-w-0 flex-1">
+                      <p className="text-xs text-zinc-200 leading-snug">Загрузить свою обложку</p>
+                      <p className="text-[11px] text-zinc-500 leading-snug mt-0.5">
+                        JPG, PNG или WEBP · без обложки сохранение недоступно
+                      </p>
+                    </div>
+                  </>
+                )}
+              </label>
+            )}
+          </div>
+
+          {/* Playlist & Visibility */}
+          {mode === 'bulk' ? (
+            <label className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-[#0a0a0a] border border-white/10 cursor-pointer">
+              <span className="text-xs text-zinc-200 truncate">Открыть плейлист и треки для всех</span>
+              <input
+                type="checkbox"
+                checked={bulkIsPublic}
+                disabled={bulkRunning}
+                onChange={(e) => setBulkIsPublic(e.target.checked)}
+                className="w-4 h-4 accent-sky-400 shrink-0"
+              />
+            </label>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+              <div className="min-w-0">
+                <label className="block text-xs text-zinc-400 mb-1.5">Сразу в плейлист (опционально)</label>
+                <select
+                  value={targetPlaylistId}
+                  onChange={(e) => setTargetPlaylistId(e.target.value)}
+                  className="w-full bg-[#0a0a0a] border border-white/10 rounded-xl px-3 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-sky-400"
+                >
+                  <option value="">Без плейлиста</option>
+                  {userPlaylists.map((pl) => (
+                    <option key={pl.id} value={pl.id}>
+                      {pl.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <label className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-[#0a0a0a] border border-white/10 cursor-pointer">
+                <span className="text-xs text-zinc-200 truncate">В общий доступ сообщества</span>
+                <input
+                  type="checkbox"
+                  checked={isPublic}
+                  onChange={(e) => setIsPublic(e.target.checked)}
+                  className="w-4 h-4 accent-sky-400 shrink-0"
+                />
+              </label>
+            </div>
+          )}
+
+          {error && <p className="text-xs text-rose-400 leading-relaxed">{error}</p>}
+
+          <div className="flex items-center justify-end gap-3 pt-3 pb-4 sm:pb-1">
+            <button
+              type="button"
+              disabled={bulkRunning || saving}
+              onClick={onClose}
+              className="px-4 py-2.5 rounded-xl text-xs sm:text-sm text-zinc-400 hover:text-zinc-200 transition-colors disabled:opacity-40"
+            >
+              Отмена
+            </button>
+            <button
+              type="submit"
+              disabled={saving || bulkRunning || uploadingCover || uploadingAudio}
+              className={`px-5 py-2.5 rounded-xl text-xs sm:text-sm flex items-center gap-2 disabled:opacity-60 ${accent.button}`}
+            >
+              {(saving || bulkRunning) && <Loader2 className="w-4 h-4 animate-spin" />}
+              {!isAuthenticated
+                ? 'Войти и сохранить'
+                : mode === 'bulk'
+                  ? `Импортировать (${selectedBulkCount})`
+                  : 'Сохранить трек'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,3661 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type React from 'react';
+import {
+  User as FirebaseUser,
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+} from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { AnimatePresence, motion } from 'motion/react';
+import {
+  CheckCircle2,
+  ChevronRight,
+  Compass,
+  Globe,
+  Heart,
+  KeyRound,
+  ListMusic,
+  Loader2,
+  Lock,
+  Menu,
+  Palette,
+  Pause,
+  Pencil,
+  Play,
+  Plus,
+  Radio,
+  Search,
+  Send,
+  Settings,
+  ShieldCheck,
+  Sparkles,
+  Star,
+  Trash2,
+  Trophy,
+  Upload,
+  UserCircle2,
+  Users,
+  X,
+} from 'lucide-react';
+import { AddToPlaylistModal } from './components/AddToPlaylistModal';
+import { CrossfadePanel } from './components/AudioFxPopover';
+import { BottomPlayerBar } from './components/BottomPlayerBar';
+import {
+  BulkImportOptions,
+  CreateMusicModal,
+  TrackCreateInput,
+} from './components/CreateMusicModal';
+import { CreatorModal } from './components/CreatorModal';
+import { CustomizationModal } from './components/CustomizationModal';
+import { DuoWaveModal } from './components/DuoWaveModal';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { FluidWaveAura } from './components/FluidWaveAura';
+import { GramModal } from './components/GramModal';
+import { PlaylistModal } from './components/PlaylistModal';
+import { ShareCardModal } from './components/ShareCardModal';
+import { SplashLoader } from './components/SplashLoader';
+import { TelegramLinkModal } from './components/TelegramLinkModal';
+import { TrialDisclaimerModal } from './components/TrialDisclaimerModal';
+import { WaveStage } from './components/WaveStage';
+import { STARTER_TRACKS } from './data/catalog';
+import { auth, db, googleProvider, handleFirestoreError, OperationType } from './firebase';
+import {
+  ACCENT_THEMES,
+  AccentPreset,
+  CreatorStat,
+  Donation,
+  ListeningRoom,
+  Playlist,
+  TelegramWebAppUser,
+  Track,
+  TrackComment,
+  TrackLike,
+  UserProfile,
+  VALIDATION_LIMITS,
+  WALLPAPER_PRESETS,
+  WaveSettings,
+} from './types';
+import { checkCommentAntiSpam } from './utils/antiSpam';
+import {
+  CrossfadeSec,
+  loadCrossfadeSec,
+  saveCrossfadeSec,
+} from './utils/audioFx';
+import { buildPersonalWaveQueue, formatTime } from './utils/waveEngine';
+
+type NavSection = 'preferences' | 'for_you' | 'playlists' | 'settings';
+
+declare global {
+  interface Window {
+    Telegram?: {
+      WebApp?: {
+        ready?: () => void;
+        expand?: () => void;
+        initData?: string;
+        initDataUnsafe?: {
+          user?: TelegramWebAppUser;
+          start_param?: string;
+        };
+        openInvoice?: (
+          url: string,
+          callback?: (status: 'paid' | 'cancelled' | 'failed' | 'pending') => void
+        ) => void;
+      };
+    };
+  }
+}
+
+const TRIAL_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
+const FIRST_SEEN_STORAGE_KEY = 'monq_first_seen_at';
+const DISCLAIMER_SEEN_STORAGE_KEY = 'monq_trial_disclaimer_v1';
+const PROMO_RECEIPT_STORAGE_KEY = 'monq_promo_receipt_v1';
+
+function parseCreatedAtMs(value: unknown): number | null {
+  if (!value) return null;
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  if (typeof value === 'object') {
+    const maybe = value as { toMillis?: () => number; seconds?: number };
+    if (typeof maybe.toMillis === 'function') return maybe.toMillis();
+    if (typeof maybe.seconds === 'number') return maybe.seconds * 1000;
+  }
+  return null;
+}
+
+function MonqWorkspace() {
+  const [activeSection, setActiveSection] = useState<NavSection>('preferences');
+  const [openDroplet, setOpenDroplet] = useState<'duo' | 'chart' | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const [authUser, setAuthUser] = useState<FirebaseUser | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [detectedTgUser, setDetectedTgUser] = useState<TelegramWebAppUser | null>(null);
+  const [botUsername, setBotUsername] = useState<string>('');
+
+  // Content Data
+  const [publicTracks, setPublicTracks] = useState<Track[]>([]);
+  const [userTracks, setUserTracks] = useState<Track[]>([]);
+  const [publicPlaylists, setPublicPlaylists] = useState<Playlist[]>([]);
+  const [userPlaylists, setUserPlaylists] = useState<Playlist[]>([]);
+  const [likes, setLikes] = useState<TrackLike[]>([]);
+  const [donations, setDonations] = useState<Donation[]>([]);
+  const [trackComments, setTrackComments] = useState<TrackComment[]>([]);
+  const [creatorStats, setCreatorStats] = useState<CreatorStat[]>([]);
+
+  // Live Duo Wave Room
+  const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
+  const [activeRoom, setActiveRoom] = useState<ListeningRoom | null>(null);
+  const isRemoteRoomSyncRef = useRef(false);
+
+  // Dual-Deck Audio Player & Native Crossfade State
+  const deck0Ref = useRef<HTMLAudioElement | null>(null);
+  const deck1Ref = useRef<HTMLAudioElement | null>(null);
+  const activeDeckRef = useRef<0 | 1>(0);
+  const crossfadeRafRef = useRef<number>(0);
+  const isAutoCrossfadingRef = useRef(false);
+  const crossfadePreloadedRef = useRef<{ deckIdx: 0 | 1; url: string } | null>(null);
+
+  const [queue, setQueue] = useState<Track[]>([]);
+  const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
+  const [recentHistory, setRecentHistory] = useState<Track[]>([]);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [volume, setVolume] = useState(0.85);
+  const [crossfadeSec, setCrossfadeSec] = useState<CrossfadeSec>(() => loadCrossfadeSec());
+  const volumeRef = useRef(volume);
+  const crossfadeSecRef = useRef(crossfadeSec);
+
+  volumeRef.current = volume;
+  crossfadeSecRef.current = crossfadeSec;
+
+  const getDeckAudio = (idx: 0 | 1): HTMLAudioElement | null =>
+    idx === 0 ? deck0Ref.current : deck1Ref.current;
+
+  const getActiveAudio = (): HTMLAudioElement | null =>
+    getDeckAudio(activeDeckRef.current);
+
+  // "Это я буду слушать" Wave Settings
+  const [waveSettings, setWaveSettings] = useState<WaveSettings>({
+    mood: 'Все',
+    discovery: 'balanced',
+    genreFocus: 'Все',
+  });
+
+  // Sub-views
+  const [selectedPlaylist, setSelectedPlaylist] = useState<Playlist | null>(null);
+
+  // Local Customization Fallback
+  const [guestWallpaper, setGuestWallpaper] = useState<string>('');
+  const [guestSavedWallpapers, setGuestSavedWallpapers] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('monq_saved_wallpapers');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+    } catch {
+      return [];
+    }
+  });
+  const [guestBlur, setGuestBlur] = useState(8);
+  const [guestDim, setGuestDim] = useState(74);
+  const [guestAccent, setGuestAccent] = useState<AccentPreset>('cyan');
+
+  // Modals
+  const [createMusicOpen, setCreateMusicOpen] = useState(false);
+  const [playlistModalOpen, setPlaylistModalOpen] = useState(false);
+  const [editingPlaylist, setEditingPlaylist] = useState<Playlist | null>(null);
+  const [gramModalMode, setGramModalMode] = useState<'subscription' | 'donate' | null>(null);
+  const [donateTargetTrack, setDonateTargetTrack] = useState<Track | null>(null);
+  const [donateTargetPlaylist, setDonateTargetPlaylist] = useState<Playlist | null>(null);
+  const [creatorModalOpen, setCreatorModalOpen] = useState(false);
+  const [customizationOpen, setCustomizationOpen] = useState(false);
+  const [telegramModalOpen, setTelegramModalOpen] = useState(false);
+  const [addToPlaylistTrack, setAddToPlaylistTrack] = useState<Track | null>(null);
+  const [duoWaveOpen, setDuoWaveOpen] = useState(false);
+  const [shareTrack, setShareTrack] = useState<Track | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [wavePointerPos, setWavePointerPos] = useState({ x: 0.72, y: 0.48, active: false });
+  const [showSplash, setShowSplash] = useState(true);
+  const [trialDisclaimerOpen, setTrialDisclaimerOpen] = useState(false);
+  const [tgTrialStartedAt, setTgTrialStartedAt] = useState<number | null>(null);
+  const [tgSubscriptionActive, setTgSubscriptionActive] = useState(false);
+  const [localFirstSeenAt] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(FIRST_SEEN_STORAGE_KEY) || 0);
+      if (Number.isFinite(saved) && saved > 0) return saved;
+      const now = Date.now();
+      localStorage.setItem(FIRST_SEEN_STORAGE_KEY, String(now));
+      return now;
+    } catch {
+      return Date.now();
+    }
+  });
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const lastCommentAtRef = useRef<number>(0);
+
+  // 2-Step Lifetime Promo Code State
+  const [promoCodeInput, setPromoCodeInput] = useState('');
+  const [promoStep, setPromoStep] = useState<'code' | 'question'>('code');
+  const [promoQuestion, setPromoQuestion] = useState('Как зовут владельца Monq Music?');
+  const [promoAnswerInput, setPromoAnswerInput] = useState('');
+  const [promoLoading, setPromoLoading] = useState(false);
+  const [promoError, setPromoError] = useState('');
+  const [promoLifetimeReceipt, setPromoLifetimeReceipt] = useState<string | null>(null);
+
+  const showToast = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((curr) => (curr === msg ? null : curr)), 3200);
+  };
+
+  const handleSplashComplete = () => {
+    setShowSplash(false);
+    try {
+      if (localStorage.getItem(DISCLAIMER_SEEN_STORAGE_KEY) !== '1') {
+        setTrialDisclaimerOpen(true);
+      }
+    } catch {
+      setTrialDisclaimerOpen(true);
+    }
+  };
+
+  const dismissTrialDisclaimer = () => {
+    try {
+      localStorage.setItem(DISCLAIMER_SEEN_STORAGE_KEY, '1');
+    } catch {
+      // ignore storage errors
+    }
+    setTrialDisclaimerOpen(false);
+  };
+
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    const tgApp = window.Telegram?.WebApp;
+    if (tgApp) {
+      tgApp.ready?.();
+      tgApp.expand?.();
+      if (tgApp.initDataUnsafe?.user) {
+        setDetectedTgUser(tgApp.initDataUnsafe.user);
+      }
+      if (tgApp.initData) {
+        fetch('/api/telegram/verify-init-data', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ initData: tgApp.initData }),
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (data?.valid && data.user) {
+              setDetectedTgUser(data.user);
+              if (typeof data.firstSeenAt === 'number') {
+                setTgTrialStartedAt(data.firstSeenAt);
+              }
+              if (data.subscriptionActive === true) {
+                setTgSubscriptionActive(true);
+              }
+            }
+          })
+          .catch(() => {});
+      }
+      if (tgApp.initDataUnsafe?.start_param === 'plus') {
+        setGramModalMode('subscription');
+      }
+    }
+
+    fetch('/api/telegram/config')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((cfg) => {
+        if (cfg?.botUsername) setBotUsername(cfg.botUsername);
+      })
+      .catch(() => {});
+
+    const params = new URLSearchParams(window.location.search);
+    const roomParam = params.get('room');
+    if (roomParam && /^[a-zA-Z0-9_-]{3,128}$/.test(roomParam)) {
+      setActiveRoomId(roomParam);
+      setDuoWaveOpen(true);
+    }
+    if (params.get('plus') === '1') {
+      setGramModalMode('subscription');
+    }
+
+    try {
+      const savedReceiptRaw = localStorage.getItem(PROMO_RECEIPT_STORAGE_KEY);
+      if (savedReceiptRaw) {
+        const parsed = JSON.parse(savedReceiptRaw) as { txHash?: string; signature?: string };
+        if (parsed?.txHash && parsed?.signature) {
+          fetch('/api/promo/verify-receipt', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ txHash: parsed.txHash, signature: parsed.signature }),
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data) => {
+              if (data?.valid) {
+                setTgSubscriptionActive(true);
+                setPromoLifetimeReceipt(parsed.txHash!);
+              }
+            })
+            .catch(() => {});
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setAuthUser(user);
+      setAuthReady(true);
+    });
+    return unsub;
+  }, []);
+
+  const loadPublicData = async () => {
+    try {
+      const tracksQ = query(collection(db, 'tracks'), where('isPublic', '==', true), limit(100));
+      const tracksSnap = await getDocs(tracksQ);
+      setPublicTracks(tracksSnap.docs.map((d) => d.data() as Track));
+    } catch {
+      // ignore
+    }
+    try {
+      const plQ = query(collection(db, 'playlists'), where('isPublic', '==', true), limit(30));
+      const plSnap = await getDocs(plQ);
+      setPublicPlaylists(plSnap.docs.map((d) => d.data() as Playlist));
+    } catch {
+      // ignore
+    }
+    try {
+      const statsQ = query(collection(db, 'creator_stats'), limit(30));
+      const statsSnap = await getDocs(statsQ);
+      setCreatorStats(statsSnap.docs.map((d) => d.data() as CreatorStat));
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    loadPublicData();
+  }, []);
+
+  useEffect(() => {
+    if (!authReady) return;
+    if (!authUser) {
+      setProfile(null);
+      setUserTracks([]);
+      setUserPlaylists([]);
+      setLikes([]);
+      setDonations([]);
+      return;
+    }
+
+    const loadUserWorkspace = async () => {
+      const uid = authUser.uid;
+      const userRef = doc(db, 'users', uid);
+
+      try {
+        const userSnap = await getDoc(userRef);
+        if (userSnap.exists()) {
+          let loadedProfile = userSnap.data() as UserProfile;
+          // Automatically and permanently bind Telegram identity when launched inside Telegram Mini App
+          if (detectedTgUser?.id) {
+            const tgIdStr = String(detectedTgUser.id);
+            if (loadedProfile.telegramId && loadedProfile.telegramId !== tgIdStr) {
+              showToast('К этому профилю уже навсегда привязан другой Telegram-аккаунт');
+            } else {
+              const rawInitData = window.Telegram?.WebApp?.initData || '';
+              if (rawInitData) {
+                fetch('/api/telegram/link-uid', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ initData: rawInitData, uid }),
+                })
+                  .then(async (r) => {
+                    if (r.status === 409) {
+                      const errBody = (await r.json().catch(() => null)) as { error?: string } | null;
+                      if (errBody?.error) showToast(errBody.error);
+                    }
+                  })
+                  .catch(() => {});
+              }
+
+              const rawTgUser = detectedTgUser.username || `tg_${tgIdStr}`;
+              const cleanTgUser =
+                rawTgUser.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 28) || `tg_${tgIdStr}`;
+              const paddedTgUser = cleanTgUser.length < 3 ? `${cleanTgUser}_tg` : cleanTgUser;
+              const autoHandle = `@${paddedTgUser}`;
+              const tgDisplayName = (
+                detectedTgUser.first_name
+                  ? `${detectedTgUser.first_name}${detectedTgUser.last_name ? ' ' + detectedTgUser.last_name : ''}`
+                  : loadedProfile.displayName
+              ).slice(0, VALIDATION_LIMITS.DISPLAY_NAME_MAX);
+              const tgAvatar = detectedTgUser.photo_url || loadedProfile.avatarUrl || '';
+              const needsSync =
+                !loadedProfile.telegramId ||
+                (Boolean(detectedTgUser.username) &&
+                  loadedProfile.telegramHandle.startsWith('@monq_') &&
+                  loadedProfile.telegramHandle !== autoHandle);
+
+              if (needsSync) {
+                const handleKey = paddedTgUser.toLowerCase();
+                const linkRef = doc(db, 'telegram_links', handleKey);
+                const existingLink = await getDoc(linkRef);
+                const canClaimHandle = !existingLink.exists() || existingLink.data()?.ownerUid === uid;
+                const nextHandle =
+                  canClaimHandle && loadedProfile.telegramHandle.startsWith('@monq_')
+                    ? autoHandle
+                    : loadedProfile.telegramHandle;
+                if (canClaimHandle && nextHandle === autoHandle) {
+                  await setDoc(linkRef, {
+                    telegramHandle: autoHandle,
+                    telegramId: tgIdStr,
+                    ownerUid: uid,
+                    displayName: tgDisplayName,
+                    linkedAt: serverTimestamp(),
+                  });
+                }
+                await updateDoc(userRef, {
+                  telegramId: tgIdStr,
+                  telegramHandle: nextHandle,
+                  displayName: tgDisplayName,
+                  ...(tgAvatar ? { avatarUrl: tgAvatar } : {}),
+                  updatedAt: serverTimestamp(),
+                });
+                await updateDoc(doc(db, 'users_public', uid), {
+                  telegramHandle: nextHandle,
+                  displayName: tgDisplayName,
+                  ...(tgAvatar ? { avatarUrl: tgAvatar } : {}),
+                  updatedAt: serverTimestamp(),
+                }).catch(() => {});
+                loadedProfile = {
+                  ...loadedProfile,
+                  telegramId: tgIdStr,
+                  telegramHandle: nextHandle,
+                  displayName: tgDisplayName,
+                  ...(tgAvatar ? { avatarUrl: tgAvatar } : {}),
+                };
+              }
+            }
+          }
+          setProfile(loadedProfile);
+        } else {
+          const rawUsername =
+            detectedTgUser?.username ||
+            (detectedTgUser?.id ? `tg_${detectedTgUser.id}` : `monq_${uid.slice(0, 6)}`);
+          const cleanUsername =
+            rawUsername.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 28) || `monq_${uid.slice(0, 5)}`;
+          const paddedUsername = cleanUsername.length < 3 ? `${cleanUsername}_tg` : cleanUsername;
+          const tgHandle = `@${paddedUsername}`;
+          const displayName = (
+            detectedTgUser?.first_name
+              ? `${detectedTgUser.first_name}${detectedTgUser.last_name ? ' ' + detectedTgUser.last_name : ''}`
+              : authUser.displayName || 'Слушатель Monq'
+          ).slice(0, VALIDATION_LIMITS.DISPLAY_NAME_MAX);
+
+          const avatar = detectedTgUser?.photo_url || authUser.photoURL || '';
+          const newProfile: UserProfile = {
+            uid,
+            ...(authUser.email ? { email: authUser.email } : {}),
+            ...(detectedTgUser?.id ? { telegramId: String(detectedTgUser.id) } : {}),
+            telegramHandle: tgHandle,
+            displayName,
+            ...(avatar ? { avatarUrl: avatar } : {}),
+            starsBalance: 0,
+            subscriptionActive: false,
+            subscriptionPlanStars: 99,
+            customWallpaperUrl: '',
+            wallpaperBlur: 8,
+            wallpaperDim: 74,
+            accentPreset: 'cyan',
+            likedGenres: [],
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          };
+
+          await setDoc(userRef, newProfile);
+          await setDoc(doc(db, 'users_public', uid), {
+            uid,
+            telegramHandle: tgHandle,
+            displayName,
+            ...(avatar ? { avatarUrl: avatar } : {}),
+            bio: 'Участник Monq',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+
+          if (detectedTgUser?.id) {
+            const handleKey = paddedUsername.toLowerCase();
+            const linkRef = doc(db, 'telegram_links', handleKey);
+            const existingLink = await getDoc(linkRef);
+            if (!existingLink.exists()) {
+              await setDoc(linkRef, {
+                telegramHandle: tgHandle,
+                telegramId: String(detectedTgUser.id),
+                ownerUid: uid,
+                displayName,
+                linkedAt: serverTimestamp(),
+              });
+            }
+            const rawInitData = window.Telegram?.WebApp?.initData || '';
+            if (rawInitData) {
+              fetch('/api/telegram/link-uid', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ initData: rawInitData, uid }),
+              }).catch(() => {});
+            }
+          }
+
+          const createdSnap = await getDoc(userRef);
+          if (createdSnap.exists()) {
+            setProfile(createdSnap.data() as UserProfile);
+          }
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.GET, `users/${uid}`);
+      }
+
+      try {
+        const myTracksQ = query(collection(db, 'tracks'), where('ownerUid', '==', uid), limit(150));
+        const myTracksSnap = await getDocs(myTracksQ);
+        setUserTracks(myTracksSnap.docs.map((d) => d.data() as Track));
+      } catch (err) {
+        handleFirestoreError(err, OperationType.LIST, 'tracks');
+      }
+
+      try {
+        const myPlQ = query(collection(db, 'playlists'), where('ownerUid', '==', uid), limit(30));
+        const myPlSnap = await getDocs(myPlQ);
+        setUserPlaylists(myPlSnap.docs.map((d) => d.data() as Playlist));
+      } catch (err) {
+        handleFirestoreError(err, OperationType.LIST, 'playlists');
+      }
+
+      try {
+        const likesQ = query(collection(db, 'users', uid, 'likes'), limit(100));
+        const likesSnap = await getDocs(likesQ);
+        setLikes(likesSnap.docs.map((d) => d.data() as TrackLike));
+      } catch (err) {
+        handleFirestoreError(err, OperationType.LIST, `users/${uid}/likes`);
+      }
+
+      try {
+        const sentQ = query(collection(db, 'donations'), where('fromUid', '==', uid), limit(30));
+        const recQ = query(collection(db, 'donations'), where('toUid', '==', uid), limit(30));
+        const [sentSnap, recSnap] = await Promise.all([getDocs(sentQ), getDocs(recQ)]);
+        const merged = new Map<string, Donation>();
+        sentSnap.docs.forEach((d) => merged.set(d.id, d.data() as Donation));
+        recSnap.docs.forEach((d) => merged.set(d.id, d.data() as Donation));
+        setDonations(Array.from(merged.values()));
+      } catch (err) {
+        handleFirestoreError(err, OperationType.LIST, 'donations');
+      }
+    };
+
+    loadUserWorkspace();
+  }, [authReady, authUser, detectedTgUser]);
+
+  const allTracks = useMemo(() => {
+    const map = new Map<string, Track>();
+    STARTER_TRACKS.forEach((t) => map.set(t.id, t));
+    publicTracks.forEach((t) => map.set(t.id, t));
+    userTracks.forEach((t) => map.set(t.id, t));
+    return Array.from(map.values());
+  }, [publicTracks, userTracks]);
+
+  const allPlaylists = useMemo(() => {
+    const map = new Map<string, Playlist>();
+    publicPlaylists.forEach((p) => map.set(p.id, p));
+    userPlaylists.forEach((p) => map.set(p.id, p));
+    return Array.from(map.values());
+  }, [publicPlaylists, userPlaylists]);
+
+  useEffect(() => {
+    if (allTracks.length > 0 && !currentTrack) {
+      setQueue(allTracks);
+      setCurrentTrack(allTracks[0]);
+      setDuration(allTracks[0].durationSec || 180);
+    }
+  }, [allTracks, currentTrack]);
+
+  const publicCommunityPlaylists = useMemo(
+    () => allPlaylists.filter((p) => p.isPublic),
+    [allPlaylists]
+  );
+
+  const waveRecommendations = useMemo(() => {
+    return buildPersonalWaveQueue(
+      allTracks,
+      likes,
+      profile?.likedGenres || [],
+      waveSettings,
+      undefined
+    );
+  }, [allTracks, likes, profile?.likedGenres, waveSettings]);
+
+  const searchResults = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return null;
+    return {
+      tracks: allTracks.filter(
+        (t) =>
+          t.title.toLowerCase().includes(q) ||
+          t.artist.toLowerCase().includes(q) ||
+          t.genre.toLowerCase().includes(q) ||
+          t.creatorTelegram.toLowerCase().includes(q)
+      ),
+      playlists: publicCommunityPlaylists.filter(
+        (p) =>
+          p.title.toLowerCase().includes(q) ||
+          p.primaryGenre.toLowerCase().includes(q) ||
+          p.ownerTelegram.toLowerCase().includes(q)
+      ),
+    };
+  }, [searchQuery, allTracks, publicCommunityPlaylists]);
+
+  const creatorChart = useMemo(() => {
+    const statsByHandle = new Map<string, CreatorStat>();
+    creatorStats.forEach((s) => statsByHandle.set(s.creatorTelegram, s));
+
+    const merged = new Map<string, CreatorStat & { sampleTrack?: Track }>();
+    for (const track of allTracks) {
+      const existingStat = statsByHandle.get(track.creatorTelegram);
+      if (!merged.has(track.creatorTelegram)) {
+        const key = track.creatorTelegram.replace(/[^a-zA-Z0-9_]/g, '_') || 'creator';
+        merged.set(track.creatorTelegram, {
+          key: existingStat?.key || key,
+          creatorTelegram: track.creatorTelegram,
+          artist: existingStat?.artist || track.artist,
+          coverUrl: existingStat?.coverUrl || track.coverUrl,
+          totalStars:
+            existingStat?.totalStars ??
+            existingStat?.totalGram ??
+            Math.max(1, Math.round((track.playsCount || 100) / 100)),
+          tipsCount: existingStat?.tipsCount ?? 1,
+          sampleTrack: track,
+        });
+      }
+    }
+    return Array.from(merged.values()).sort(
+      (a, b) => (b.totalStars ?? b.totalGram ?? 0) - (a.totalStars ?? a.totalGram ?? 0)
+    );
+  }, [allTracks, creatorStats]);
+
+  const { beforeTracks, afterTracks } = useMemo(() => {
+    const pool = queue.length > 0 ? queue : waveRecommendations;
+    if (pool.length === 0) {
+      return { beforeTracks: [] as Track[], afterTracks: [] as Track[] };
+    }
+    const currIdx = currentTrack ? pool.findIndex((t) => t.id === currentTrack.id) : 0;
+    const baseIdx = currIdx >= 0 ? currIdx : 0;
+
+    // Earlier tracks (most recent first, up to 6)
+    const prevList: Track[] = [];
+    for (const t of recentHistory) {
+      if (t.id !== currentTrack?.id && !prevList.some((x) => x.id === t.id)) {
+        prevList.push(t);
+      }
+      if (prevList.length >= 6) break;
+    }
+    for (let offset = 1; prevList.length < 6 && offset < pool.length; offset++) {
+      const candidate = pool[(baseIdx - offset + pool.length) % pool.length];
+      if (candidate && candidate.id !== currentTrack?.id && !prevList.some((x) => x.id === candidate.id)) {
+        prevList.push(candidate);
+      }
+    }
+
+    // Upcoming tracks (next up to 10)
+    const nextList: Track[] = [];
+    for (let offset = 1; nextList.length < 10 && offset < pool.length; offset++) {
+      const candidate = pool[(baseIdx + offset) % pool.length];
+      if (candidate && candidate.id !== currentTrack?.id && !nextList.some((x) => x.id === candidate.id)) {
+        nextList.push(candidate);
+      }
+    }
+
+    return { beforeTracks: prevList, afterTracks: nextList };
+  }, [queue, waveRecommendations, currentTrack, recentHistory]);
+
+  // Real-time Track Comments Listener
+  useEffect(() => {
+    const trackId = currentTrack?.id;
+    if (!trackId) {
+      setTrackComments([]);
+      return;
+    }
+    const q = query(collection(db, 'track_comments'), where('trackId', '==', trackId), limit(40));
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => d.data() as TrackComment)
+          .sort((a, b) => a.timestampSec - b.timestampSec);
+        setTrackComments(list);
+      },
+      () => {
+        setTrackComments([]);
+      }
+    );
+    return unsub;
+  }, [currentTrack?.id]);
+
+  // Deep-link ?track=<id> once catalog loads
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const sharedTrackId = params.get('track');
+    if (sharedTrackId) {
+      const found = allTracks.find((t) => t.id === sharedTrackId);
+      if (found && currentTrack?.id !== found.id) {
+        setCurrentTrack(found);
+      }
+    }
+  }, [allTracks]);
+
+  // Real-time "Волна на двоих" Room Listener
+  useEffect(() => {
+    if (!activeRoomId) {
+      setActiveRoom(null);
+      return;
+    }
+    const roomRef = doc(db, 'listening_rooms', activeRoomId);
+    const unsub = onSnapshot(
+      roomRef,
+      (snap) => {
+        if (!snap.exists()) return;
+        const room = snap.data() as ListeningRoom;
+        setActiveRoom(room);
+
+        if (authUser && profile && room.hostUid !== authUser.uid && room.guestUid !== authUser.uid) {
+          updateDoc(roomRef, {
+            guestUid: authUser.uid,
+            guestTelegram: profile.telegramHandle,
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
+
+        if (!authUser || room.hostUid !== authUser.uid) {
+          isRemoteRoomSyncRef.current = true;
+          const targetTrack = allTracks.find((t) => t.id === room.trackId);
+          if (targetTrack && currentTrack?.id !== targetTrack.id) {
+            setCurrentTrack(targetTrack);
+          }
+          setIsPlaying(room.isPlaying);
+          const activeAudio = getActiveAudio();
+          if (
+            activeAudio &&
+            Math.abs(activeAudio.currentTime - room.positionSec) > 2.5
+          ) {
+            activeAudio.currentTime = room.positionSec;
+            setCurrentTime(room.positionSec);
+          }
+          setTimeout(() => {
+            isRemoteRoomSyncRef.current = false;
+          }, 250);
+        }
+      },
+      () => {}
+    );
+    return unsub;
+  }, [activeRoomId, authUser, profile, allTracks]);
+
+  // Host pushes track/play changes to active Duo Wave room
+  useEffect(() => {
+    if (
+      !activeRoomId ||
+      !activeRoom ||
+      !authUser ||
+      activeRoom.hostUid !== authUser.uid ||
+      !currentTrack ||
+      isRemoteRoomSyncRef.current
+    ) {
+      return;
+    }
+    if (activeRoom.trackId === currentTrack.id && activeRoom.isPlaying === isPlaying) {
+      return;
+    }
+    updateDoc(doc(db, 'listening_rooms', activeRoomId), {
+      trackId: currentTrack.id,
+      isPlaying,
+      positionSec: Math.floor(getActiveAudio()?.currentTime || 0),
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+  }, [activeRoomId, activeRoom, authUser, currentTrack?.id, isPlaying]);
+
+  useEffect(() => {
+    if (activeRoom) {
+      setOpenDroplet('duo');
+    }
+  }, [activeRoom?.id]);
+
+  const activeWallpaper = profile?.customWallpaperUrl ?? guestWallpaper;
+  const activeSavedWallpapers = profile?.savedWallpapers ?? guestSavedWallpapers;
+  const activeBlur = profile?.wallpaperBlur ?? guestBlur;
+  const activeDim = profile?.wallpaperDim ?? guestDim;
+  const activeAccent: AccentPreset = profile?.accentPreset ?? guestAccent;
+  const accent = ACCENT_THEMES[activeAccent];
+
+  const hasPlusAccess = Boolean(profile?.subscriptionActive || tgSubscriptionActive);
+  const entryTimestampMs = useMemo(() => {
+    const candidates = [
+      parseCreatedAtMs(profile?.createdAt),
+      tgTrialStartedAt,
+      localFirstSeenAt,
+    ].filter((v): v is number => typeof v === 'number' && v > 0);
+    if (candidates.length === 0) return localFirstSeenAt;
+    // Use authenticated Firestore createdAt or verified Telegram entry timestamp when available
+    const profileMs = parseCreatedAtMs(profile?.createdAt);
+    if (profileMs && tgTrialStartedAt) return Math.min(profileMs, tgTrialStartedAt);
+    if (profileMs) return profileMs;
+    if (tgTrialStartedAt) return tgTrialStartedAt;
+    return localFirstSeenAt;
+  }, [profile?.createdAt, tgTrialStartedAt, localFirstSeenAt]);
+
+  const trialMsLeft = Math.max(0, entryTimestampMs + TRIAL_DURATION_MS - nowMs);
+  const isTrialActive = trialMsLeft > 0;
+  const isTrialExpired = !hasPlusAccess && !isTrialActive;
+  const trialDaysLeft = Math.max(0, Math.ceil(trialMsLeft / (24 * 60 * 60 * 1000)));
+  const hasListeningAccess = hasPlusAccess || isTrialActive;
+
+  useEffect(() => {
+    if (isTrialExpired && isPlaying) {
+      setIsPlaying(false);
+    }
+  }, [isTrialExpired, isPlaying]);
+
+  const setDeckFadeGains = (fade0: number, fade1: number) => {
+    const vol = volumeRef.current;
+    const d0 = deck0Ref.current;
+    const d1 = deck1Ref.current;
+    if (d0) d0.volume = Math.max(0, Math.min(1, fade0 * vol));
+    if (d1) d1.volume = Math.max(0, Math.min(1, fade1 * vol));
+  };
+
+  const handleChangeCrossfade = (nextCf: CrossfadeSec) => {
+    setCrossfadeSec(nextCf);
+    saveCrossfadeSec(nextCf);
+  };
+
+  useEffect(() => {
+    if (!crossfadeRafRef.current) {
+      setDeckFadeGains(activeDeckRef.current === 0 ? 1 : 0, activeDeckRef.current === 1 ? 1 : 0);
+    }
+  }, [volume]);
+
+  useEffect(() => {
+    if (!currentTrack) return;
+    const activeIdx = activeDeckRef.current;
+    const standbyIdx: 0 | 1 = activeIdx === 0 ? 1 : 0;
+    const activeAudio = getDeckAudio(activeIdx);
+    const standbyAudio = getDeckAudio(standbyIdx);
+    if (!activeAudio) return;
+
+    const resolvedUrl = new URL(currentTrack.audioUrl, window.location.origin).href;
+
+    if (!isPlaying || !hasListeningAccess) {
+      if (crossfadeRafRef.current) {
+        cancelAnimationFrame(crossfadeRafRef.current);
+        crossfadeRafRef.current = 0;
+      }
+      isAutoCrossfadingRef.current = false;
+      activeAudio.pause();
+      standbyAudio?.pause();
+      setDeckFadeGains(activeIdx === 0 ? 1 : 0, activeIdx === 1 ? 1 : 0);
+      return;
+    }
+
+    const preloaded = crossfadePreloadedRef.current;
+    if (preloaded && preloaded.deckIdx === activeIdx && preloaded.url === resolvedUrl) {
+      crossfadePreloadedRef.current = null;
+      return;
+    }
+
+    if (crossfadeRafRef.current) {
+      cancelAnimationFrame(crossfadeRafRef.current);
+      crossfadeRafRef.current = 0;
+    }
+    isAutoCrossfadingRef.current = false;
+    standbyAudio?.pause();
+    if (standbyAudio) standbyAudio.currentTime = 0;
+    setDeckFadeGains(activeIdx === 0 ? 1 : 0, activeIdx === 1 ? 1 : 0);
+
+    if (activeAudio.src !== resolvedUrl) {
+      activeAudio.src = resolvedUrl;
+      activeAudio.load();
+      setCurrentTime(0);
+      setDuration(currentTrack.durationSec || 28);
+    }
+
+    activeAudio.play().catch(() => {});
+  }, [currentTrack, isPlaying, hasListeningAccess]);
+
+  const pushHistoryAndSetTrack = (nextTrack: Track) => {
+    if (currentTrack && currentTrack.id !== nextTrack.id) {
+      setRecentHistory((prev) =>
+        [currentTrack, ...prev.filter((t) => t.id !== currentTrack.id && t.id !== nextTrack.id)].slice(0, 8)
+      );
+    }
+    setCurrentTrack(nextTrack);
+  };
+
+  const transitionToTrack = (nextTrack: Track, fadeDurationSec: number) => {
+    const oldIdx = activeDeckRef.current;
+    const newIdx: 0 | 1 = oldIdx === 0 ? 1 : 0;
+    const outgoing = getDeckAudio(oldIdx);
+    const incoming = getDeckAudio(newIdx);
+
+    if (
+      fadeDurationSec > 0 &&
+      outgoing &&
+      incoming &&
+      isPlaying &&
+      hasListeningAccess &&
+      !outgoing.paused &&
+      outgoing.src
+    ) {
+      if (crossfadeRafRef.current) {
+        cancelAnimationFrame(crossfadeRafRef.current);
+        crossfadeRafRef.current = 0;
+      }
+
+      const resolvedUrl = new URL(nextTrack.audioUrl, window.location.origin).href;
+      incoming.src = resolvedUrl;
+      incoming.currentTime = 0;
+      incoming.load();
+
+      setDeckFadeGains(oldIdx === 0 ? 1 : 0, oldIdx === 1 ? 1 : 0);
+
+      activeDeckRef.current = newIdx;
+      crossfadePreloadedRef.current = { deckIdx: newIdx, url: resolvedUrl };
+      setCurrentTime(0);
+      setDuration(nextTrack.durationSec || 28);
+      pushHistoryAndSetTrack(nextTrack);
+      setIsPlaying(true);
+
+      incoming.play().catch(() => {});
+
+      const startedAt = performance.now();
+      const durationMs = Math.max(350, fadeDurationSec * 1000);
+
+      const stepFade = () => {
+        const elapsed = performance.now() - startedAt;
+        const p = Math.min(1, elapsed / durationMs);
+        const outGain = Math.cos((p * Math.PI) / 2);
+        const inGain = Math.sin((p * Math.PI) / 2);
+
+        if (newIdx === 0) {
+          setDeckFadeGains(inGain, outGain);
+        } else {
+          setDeckFadeGains(outGain, inGain);
+        }
+
+        if (p < 1) {
+          crossfadeRafRef.current = requestAnimationFrame(stepFade);
+        } else {
+          outgoing.pause();
+          outgoing.currentTime = 0;
+          setDeckFadeGains(newIdx === 0 ? 1 : 0, newIdx === 1 ? 1 : 0);
+          crossfadeRafRef.current = 0;
+          isAutoCrossfadingRef.current = false;
+        }
+      };
+
+      crossfadeRafRef.current = requestAnimationFrame(stepFade);
+      return;
+    }
+
+    pushHistoryAndSetTrack(nextTrack);
+    setIsPlaying(true);
+  };
+
+  const guardListeningAccess = (): boolean => {
+    if (hasListeningAccess) return true;
+    setIsPlaying(false);
+    setDonateTargetTrack(null);
+    setDonateTargetPlaylist(null);
+    setGramModalMode('subscription');
+    showToast('7 дней бесплатного доступа завершились — подключите Monq Plus (99 звёзд)');
+    return false;
+  };
+
+  const playTrack = (track: Track, customQueue?: Track[]) => {
+    if (!guardListeningAccess()) return;
+    if (customQueue) setQueue(customQueue);
+    if (currentTrack?.id === track.id) {
+      setIsPlaying((prev) => !prev);
+      return;
+    }
+
+    const manualFade = crossfadeSecRef.current > 0 ? Math.min(crossfadeSecRef.current, 1.4) : 0;
+    transitionToTrack(track, manualFade);
+
+    if (authUser) {
+      updateDoc(doc(db, 'tracks', track.id), {
+        playsCount: (track.playsCount || 0) + 1,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+  };
+
+  const handleStartPersonalWave = () => {
+    if (!guardListeningAccess()) return;
+    if (waveRecommendations.length === 0) {
+      showToast('Сначала загрузите свой трек или импортируйте с YouTube');
+      setCreateMusicOpen(true);
+      return;
+    }
+    if (currentTrack && queue.some((t) => t.id === currentTrack.id)) {
+      setIsPlaying((p) => !p);
+      return;
+    }
+    setQueue(waveRecommendations);
+    pushHistoryAndSetTrack(waveRecommendations[0]);
+    setIsPlaying(true);
+    showToast('Волна «Предпочтения» запущена');
+  };
+
+  const handleNext = () => {
+    if (!guardListeningAccess()) return;
+    const pool = queue.length > 0 ? queue : waveRecommendations;
+    if (pool.length === 0) return;
+    const idx = pool.findIndex((t) => t.id === currentTrack?.id);
+    const nextIdx = idx >= 0 && idx + 1 < pool.length ? idx + 1 : 0;
+    const manualFade = crossfadeSecRef.current > 0 ? Math.min(crossfadeSecRef.current, 1.4) : 0;
+    transitionToTrack(pool[nextIdx], manualFade);
+  };
+
+  const handlePrev = () => {
+    if (!guardListeningAccess()) return;
+    const pool = queue.length > 0 ? queue : waveRecommendations;
+    if (pool.length === 0) return;
+    const idx = pool.findIndex((t) => t.id === currentTrack?.id);
+    const prevIdx = idx > 0 ? idx - 1 : pool.length - 1;
+    const manualFade = crossfadeSecRef.current > 0 ? Math.min(crossfadeSecRef.current, 1.4) : 0;
+    transitionToTrack(pool[prevIdx], manualFade);
+  };
+
+  const handleSeek = (val: number) => {
+    const activeAudio = getActiveAudio();
+    if (activeAudio) {
+      activeAudio.currentTime = val;
+      setCurrentTime(val);
+    }
+  };
+
+  const handleDeckTimeUpdate = (deckIdx: 0 | 1) => {
+    if (deckIdx !== activeDeckRef.current) return;
+    const deck = getDeckAudio(deckIdx);
+    if (!deck) return;
+    setCurrentTime(deck.currentTime);
+
+    const cf = crossfadeSecRef.current;
+    if (
+      cf > 0 &&
+      !isAutoCrossfadingRef.current &&
+      isPlaying &&
+      hasListeningAccess &&
+      Number.isFinite(deck.duration) &&
+      deck.duration > cf * 2 + 2 &&
+      deck.duration - deck.currentTime <= cf
+    ) {
+      const pool = queue.length > 0 ? queue : waveRecommendations;
+      if (pool.length > 1) {
+        const idx = pool.findIndex((t) => t.id === currentTrack?.id);
+        const nextIdx = idx >= 0 && idx + 1 < pool.length ? idx + 1 : 0;
+        isAutoCrossfadingRef.current = true;
+        transitionToTrack(pool[nextIdx], cf);
+      }
+    }
+  };
+
+  const handleDeckLoadedMetadata = (deckIdx: 0 | 1) => {
+    if (deckIdx !== activeDeckRef.current) return;
+    const deck = getDeckAudio(deckIdx);
+    if (deck && Number.isFinite(deck.duration)) {
+      setDuration(deck.duration);
+    }
+  };
+
+  const handleDeckEnded = (deckIdx: 0 | 1) => {
+    if (deckIdx !== activeDeckRef.current || isAutoCrossfadingRef.current) return;
+    handleNext();
+  };
+
+  const handleGoogleSignIn = async () => {
+    await signInWithPopup(auth, googleProvider);
+    showToast('Аккаунт подключён и сохранён в базе Monq');
+  };
+
+  const isTelegramPermanentlyLinked = Boolean(
+    profile?.telegramId || (profile && !profile.telegramHandle.startsWith('@monq_'))
+  );
+
+  const handleBindTelegram = async (handle: string, telegramId?: string) => {
+    if (!authUser || !profile) return;
+    if (isTelegramPermanentlyLinked) {
+      throw new Error('Telegram уже привязан к этому аккаунту раз и навсегда');
+    }
+    const handleKey = handle.replace(/^@/, '').toLowerCase();
+    const linkRef = doc(db, 'telegram_links', handleKey);
+    const existing = await getDoc(linkRef);
+    if (existing.exists() && existing.data()?.ownerUid !== authUser.uid) {
+      throw new Error(`Юзернейм ${handle} уже привязан к другому аккаунту Monq`);
+    }
+
+    try {
+      const permanentId = telegramId?.trim() || `handle_${handleKey}`;
+      await setDoc(linkRef, {
+        telegramHandle: handle,
+        telegramId: permanentId,
+        ownerUid: authUser.uid,
+        displayName: profile.displayName,
+        linkedAt: serverTimestamp(),
+      });
+
+      const tgAvatar = detectedTgUser?.photo_url || authUser.photoURL || profile.avatarUrl || '';
+      await updateDoc(doc(db, 'users', authUser.uid), {
+        telegramHandle: handle,
+        telegramId: permanentId,
+        ...(tgAvatar ? { avatarUrl: tgAvatar } : {}),
+        updatedAt: serverTimestamp(),
+      });
+
+      await updateDoc(doc(db, 'users_public', authUser.uid), {
+        telegramHandle: handle,
+        ...(tgAvatar ? { avatarUrl: tgAvatar } : {}),
+        updatedAt: serverTimestamp(),
+      });
+
+      setProfile((prev) =>
+        prev
+          ? {
+              ...prev,
+              telegramHandle: handle,
+              telegramId: permanentId,
+              ...(tgAvatar ? { avatarUrl: tgAvatar } : {}),
+            }
+          : prev
+      );
+      showToast(`Telegram ${handle} закреплён раз и навсегда`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `telegram_links/${handleKey}`);
+    }
+  };
+
+  const handleToggleLike = async (track: Track) => {
+    if (!authUser) {
+      setTelegramModalOpen(true);
+      return;
+    }
+    const uid = authUser.uid;
+    const already = likes.some((l) => l.trackId === track.id);
+    const likeRef = doc(db, 'users', uid, 'likes', track.id);
+
+    try {
+      if (already) {
+        await deleteDoc(likeRef);
+        setLikes((prev) => prev.filter((l) => l.trackId !== track.id));
+        showToast('Убрано из Любимого');
+      } else {
+        const newLike: TrackLike = {
+          trackId: track.id,
+          genre: track.genre,
+          mood: track.mood,
+          artist: track.artist,
+          createdAt: serverTimestamp(),
+        };
+        await setDoc(likeRef, newLike);
+        setLikes((prev) => [...prev, newLike]);
+
+        if (profile && !profile.likedGenres.includes(track.genre)) {
+          const nextGenres = [...profile.likedGenres, track.genre].slice(0, 20);
+          await updateDoc(doc(db, 'users', uid), {
+            likedGenres: nextGenres,
+            updatedAt: serverTimestamp(),
+          });
+          setProfile((prev) => (prev ? { ...prev, likedGenres: nextGenres } : prev));
+        }
+        showToast('Добавлено в Любимое — волна обновилась');
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `users/${uid}/likes/${track.id}`);
+    }
+  };
+
+  const handleCreateTrack = async (
+    trackInput: Omit<Track, 'id' | 'ownerUid' | 'creatorTelegram' | 'playsCount' | 'createdAt' | 'updatedAt'>,
+    targetPlaylistId: string
+  ) => {
+    if (!authUser || !profile) return;
+    const trackId = `trk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const newTrack: Track = {
+      ...trackInput,
+      id: trackId,
+      ownerUid: authUser.uid,
+      creatorTelegram: profile.telegramHandle,
+      playsCount: 0,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+
+    try {
+      await setDoc(doc(db, 'tracks', trackId), newTrack);
+      setUserTracks((prev) => [newTrack, ...prev]);
+      if (newTrack.isPublic) {
+        setPublicTracks((prev) => [newTrack, ...prev]);
+      }
+
+      if (targetPlaylistId) {
+        const targetPl = userPlaylists.find((p) => p.id === targetPlaylistId);
+        if (targetPl) {
+          const nextIds = Array.from(new Set([...targetPl.trackIds, trackId])).slice(0, 100);
+          await updateDoc(doc(db, 'playlists', targetPl.id), {
+            trackIds: nextIds,
+            updatedAt: serverTimestamp(),
+          });
+          setUserPlaylists((prev) =>
+            prev.map((p) => (p.id === targetPl.id ? { ...p, trackIds: nextIds } : p))
+          );
+        }
+      }
+      playTrack(newTrack);
+      showToast(`Трек «${newTrack.title}» добавлен в Monq`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `tracks/${trackId}`);
+    }
+  };
+
+  const handleBulkImportTracks = async (
+    tracksInput: TrackCreateInput[],
+    options: BulkImportOptions
+  ): Promise<{ importedCount: number; playlistTitle?: string }> => {
+    if (!authUser || !profile) {
+      throw new Error('Требуется вход в профиль');
+    }
+    const itemsToSave = tracksInput.slice(0, 50);
+    if (itemsToSave.length === 0) {
+      throw new Error('Нет треков с готовым аудиопотоком');
+    }
+
+    const batch = writeBatch(db);
+    const createdTracks: Track[] = [];
+    const tsPrefix = Date.now();
+
+    itemsToSave.forEach((input, idx) => {
+      const trackId = `trk_${tsPrefix}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+      const newTrack: Track = {
+        ...input,
+        id: trackId,
+        ownerUid: authUser.uid,
+        creatorTelegram: profile.telegramHandle,
+        playsCount: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      batch.set(doc(db, 'tracks', trackId), newTrack);
+      createdTracks.push(newTrack);
+    });
+
+    const newIds = createdTracks.map((t) => t.id);
+    let finalPlaylistTitle = options.newPlaylistTitle;
+    let updatedPlaylist: Playlist | null = null;
+    let createdPlaylist: Playlist | null = null;
+
+    if (options.targetPlaylistId) {
+      const existingPl = userPlaylists.find((p) => p.id === options.targetPlaylistId);
+      if (existingPl) {
+        const mergedIds = Array.from(new Set([...existingPl.trackIds, ...newIds])).slice(0, 100);
+        batch.update(doc(db, 'playlists', existingPl.id), {
+          trackIds: mergedIds,
+          updatedAt: serverTimestamp(),
+        });
+        updatedPlaylist = { ...existingPl, trackIds: mergedIds };
+        finalPlaylistTitle = existingPl.title;
+      }
+    }
+
+    if (!updatedPlaylist) {
+      const plId = `pl_${tsPrefix}_${Math.random().toString(36).slice(2, 6)}`;
+      const genreCounts = new Map<string, number>();
+      createdTracks.forEach((t) => {
+        genreCounts.set(t.genre, (genreCounts.get(t.genre) || 0) + 1);
+      });
+      const topGenre =
+        Array.from(genreCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] || 'Electronic';
+      const titleClean = (options.newPlaylistTitle || 'Моя библиотека').trim().slice(0, 120);
+      finalPlaylistTitle = titleClean;
+
+      createdPlaylist = {
+        id: plId,
+        ownerUid: authUser.uid,
+        ownerName: profile.displayName,
+        ownerTelegram: profile.telegramHandle,
+        title: titleClean,
+        description: `Массовый импорт (${createdTracks.length} трек.)`,
+        coverUrl: options.coverUrl,
+        primaryGenre: topGenre,
+        isPublic: options.isPublic,
+        trackIds: newIds.slice(0, 100),
+        totalDonatedStars: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      batch.set(doc(db, 'playlists', plId), createdPlaylist);
+    }
+
+    try {
+      await batch.commit();
+
+      setUserTracks((prev) => [...createdTracks, ...prev]);
+      if (options.isPublic) {
+        setPublicTracks((prev) => [...createdTracks, ...prev]);
+      }
+
+      if (updatedPlaylist) {
+        setUserPlaylists((prev) =>
+          prev.map((p) => (p.id === updatedPlaylist!.id ? updatedPlaylist! : p))
+        );
+        if (selectedPlaylist?.id === updatedPlaylist.id) {
+          setSelectedPlaylist(updatedPlaylist);
+        }
+      } else if (createdPlaylist) {
+        setUserPlaylists((prev) => [createdPlaylist!, ...prev]);
+        if (createdPlaylist.isPublic) {
+          setPublicPlaylists((prev) => [createdPlaylist!, ...prev]);
+        }
+      }
+
+      if (createdTracks[0]) {
+        playTrack(createdTracks[0], createdTracks);
+      }
+      showToast(
+        `Импортировано ${createdTracks.length} трек(ов) в «${finalPlaylistTitle}»`
+      );
+      return { importedCount: createdTracks.length, playlistTitle: finalPlaylistTitle };
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'tracks/bulk-import');
+      return { importedCount: 0 };
+    }
+  };
+
+  const handleSavePlaylist = async (
+    data: {
+      title: string;
+      description: string;
+      coverUrl: string;
+      primaryGenre: string;
+      isPublic: boolean;
+      trackIds: string[];
+    },
+    existingId?: string
+  ) => {
+    if (!authUser || !profile) return;
+
+    if (existingId) {
+      try {
+        await updateDoc(doc(db, 'playlists', existingId), {
+          ...data,
+          ownerName: profile.displayName,
+          ownerTelegram: profile.telegramHandle,
+          updatedAt: serverTimestamp(),
+        });
+        setUserPlaylists((prev) =>
+          prev.map((p) => (p.id === existingId ? { ...p, ...data } : p))
+        );
+        if (selectedPlaylist?.id === existingId) {
+          setSelectedPlaylist((prev) => (prev ? { ...prev, ...data } : prev));
+        }
+        await loadPublicData();
+        showToast(data.isPublic ? 'Плейлист опубликован в общий доступ' : 'Плейлист обновлён');
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `playlists/${existingId}`);
+      }
+      return;
+    }
+
+    const plId = `pl_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const newPl: Playlist = {
+      id: plId,
+      ownerUid: authUser.uid,
+      ownerName: profile.displayName,
+      ownerTelegram: profile.telegramHandle,
+      ...data,
+      totalDonatedStars: 0,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+
+    try {
+      await setDoc(doc(db, 'playlists', plId), newPl);
+      setUserPlaylists((prev) => [newPl, ...prev]);
+      if (newPl.isPublic) {
+        setPublicPlaylists((prev) => [newPl, ...prev]);
+      }
+      showToast(newPl.isPublic ? 'Плейлист опубликован для всех' : 'Плейлист создан');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `playlists/${plId}`);
+    }
+  };
+
+  const handleTogglePlaylistPublic = async (pl: Playlist) => {
+    if (!authUser || pl.ownerUid !== authUser.uid) return;
+    const nextPublic = !pl.isPublic;
+    try {
+      await updateDoc(doc(db, 'playlists', pl.id), {
+        isPublic: nextPublic,
+        updatedAt: serverTimestamp(),
+      });
+      setUserPlaylists((prev) =>
+        prev.map((p) => (p.id === pl.id ? { ...p, isPublic: nextPublic } : p))
+      );
+      if (selectedPlaylist?.id === pl.id) {
+        setSelectedPlaylist((prev) => (prev ? { ...prev, isPublic: nextPublic } : prev));
+      }
+      await loadPublicData();
+      showToast(nextPublic ? 'Плейлист открыт в общий доступ' : 'Плейлист скрыт');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `playlists/${pl.id}`);
+    }
+  };
+
+  const handleDeletePlaylist = async (pl: Playlist) => {
+    if (!authUser || pl.ownerUid !== authUser.uid) return;
+    try {
+      await deleteDoc(doc(db, 'playlists', pl.id));
+      setUserPlaylists((prev) => prev.filter((p) => p.id !== pl.id));
+      setPublicPlaylists((prev) => prev.filter((p) => p.id !== pl.id));
+      if (selectedPlaylist?.id === pl.id) setSelectedPlaylist(null);
+      showToast('Плейлист удалён');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `playlists/${pl.id}`);
+    }
+  };
+
+  const handleToggleTrackInPlaylist = async (pl: Playlist, trackId: string) => {
+    if (!authUser) return;
+    const exists = pl.trackIds.includes(trackId);
+    const nextIds = exists
+      ? pl.trackIds.filter((id) => id !== trackId)
+      : [...pl.trackIds, trackId].slice(0, 100);
+    try {
+      await updateDoc(doc(db, 'playlists', pl.id), {
+        trackIds: nextIds,
+        updatedAt: serverTimestamp(),
+      });
+      setUserPlaylists((prev) =>
+        prev.map((p) => (p.id === pl.id ? { ...p, trackIds: nextIds } : p))
+      );
+      showToast(exists ? 'Убрано из плейлиста' : 'Добавлено в плейлист');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `playlists/${pl.id}`);
+    }
+  };
+
+  const handleActivateSubscription = async (verifiedTxHash: string) => {
+    const cleanTx = verifiedTxHash.trim().slice(0, 128);
+    if (cleanTx.length < 8) {
+      throw new Error('Недействительное подтверждение транзакции');
+    }
+    if (!authUser || !profile) {
+      setTgSubscriptionActive(true);
+      showToast('Оплата подтверждена! Подписка Monq Plus активирована');
+      return;
+    }
+    try {
+      await setDoc(doc(db, 'subscriptions', authUser.uid), {
+        userId: authUser.uid,
+        telegramHandle: profile.telegramHandle,
+        amountStars: 99,
+        currency: 'XTR',
+        txHash: cleanTx,
+        status: 'active',
+        purchasedAt: serverTimestamp(),
+      });
+      await updateDoc(doc(db, 'users', authUser.uid), {
+        subscriptionActive: true,
+        subscriptionPlanStars: 99,
+        updatedAt: serverTimestamp(),
+      });
+      setTgSubscriptionActive(true);
+      setProfile((prev) =>
+        prev ? { ...prev, subscriptionActive: true, subscriptionPlanStars: 99 } : prev
+      );
+      showToast('Подписка Monq Plus (99 звёзд) активирована!');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `subscriptions/${authUser.uid}`);
+    }
+  };
+
+  useEffect(() => {
+    if (promoLifetimeReceipt && authUser && profile && !profile.subscriptionActive) {
+      void handleActivateSubscription(promoLifetimeReceipt).catch(() => {});
+    }
+  }, [promoLifetimeReceipt, authUser, profile?.uid, profile?.subscriptionActive]);
+
+  const handleCheckPromoCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const code = promoCodeInput.trim();
+    if (!code) {
+      setPromoError('Введите промокод');
+      return;
+    }
+    setPromoError('');
+    setPromoLoading(true);
+    try {
+      const res = await fetch('/api/promo/check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code }),
+      });
+      const data = (await res.json()) as { ok?: boolean; question?: string; error?: string };
+      if (!res.ok || !data.ok) {
+        setPromoError(data.error || 'Неверный промокод');
+        return;
+      }
+      setPromoQuestion(data.question || 'Как зовут владельца Monq Music?');
+      setPromoStep('question');
+      setPromoAnswerInput('');
+    } catch {
+      setPromoError('Не удалось проверить промокод');
+    } finally {
+      setPromoLoading(false);
+    }
+  };
+
+  const handleRedeemPromoCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const answer = promoAnswerInput.trim();
+    if (!answer) {
+      setPromoError('Введите ответ на контрольный вопрос');
+      return;
+    }
+    setPromoError('');
+    setPromoLoading(true);
+    try {
+      const res = await fetch('/api/promo/redeem', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code: promoCodeInput.trim(),
+          answer,
+          initData: window.Telegram?.WebApp?.initData || '',
+          uid: authUser?.uid || '',
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        lifetime?: boolean;
+        txHash?: string;
+        signature?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok || !data.txHash || !data.signature) {
+        setPromoError(data.error || 'Неверный ответ');
+        return;
+      }
+
+      try {
+        localStorage.setItem(
+          PROMO_RECEIPT_STORAGE_KEY,
+          JSON.stringify({ txHash: data.txHash, signature: data.signature })
+        );
+      } catch {
+        // ignore storage errors
+      }
+
+      setPromoLifetimeReceipt(data.txHash);
+      await handleActivateSubscription(data.txHash);
+      setPromoCodeInput('');
+      setPromoAnswerInput('');
+      setPromoStep('code');
+      showToast('Промокод активирован! Подписка Monq Plus теперь с вами навсегда.');
+    } catch (err) {
+      setPromoError(err instanceof Error ? err.message : 'Ошибка активации промокода');
+    } finally {
+      setPromoLoading(false);
+    }
+  };
+
+  const openDonationModal = async (target: { track?: Track; playlist?: Playlist }) => {
+    const playlist = target.playlist || null;
+    const track = target.track || null;
+    if (!playlist && !track) return;
+
+    setDonateTargetTrack(track);
+    setDonateTargetPlaylist(playlist);
+    setGramModalMode('donate');
+  };
+
+  const handleSendDonation = async (
+    target: { track?: Track; playlist?: Playlist },
+    amountStars: number,
+    message: string,
+    verifiedTxHash: string
+  ) => {
+    const track = target.track;
+    const playlist = target.playlist;
+    if (!track && !playlist) return;
+
+    if (!authUser || !profile) {
+      showToast(
+        `Донат ${amountStars} зв. зачислен на аккаунт автора!`
+      );
+      return;
+    }
+
+    if (playlist) {
+      if (!playlist.isPublic) {
+        throw new Error('Донаты доступны только для публичных плейлистов');
+      }
+      if (playlist.ownerUid === authUser.uid) {
+        throw new Error('Вы автор плейлиста — донаты на него принимаются от других слушателей');
+      }
+    }
+
+    const targetId = playlist ? playlist.id : track!.id;
+    const targetTitle = playlist ? playlist.title : track!.title;
+    const toUid = playlist ? playlist.ownerUid : track!.ownerUid;
+    const toTelegram = playlist ? playlist.ownerTelegram : track!.creatorTelegram;
+    const statArtist = playlist ? playlist.ownerName || playlist.ownerTelegram : track!.artist;
+    const statCover = playlist ? playlist.coverUrl : track!.coverUrl;
+
+    const donationId = `don_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const txHash = verifiedTxHash.trim().slice(0, 128);
+
+    const donation: Donation = {
+      id: donationId,
+      fromUid: authUser.uid,
+      fromTelegram: profile.telegramHandle,
+      toUid,
+      toTelegram,
+      trackId: targetId,
+      trackTitle: targetTitle,
+      targetType: playlist ? 'playlist' : 'track',
+      amountStars,
+      ...(message ? { message } : {}),
+      txHash,
+      createdAt: serverTimestamp(),
+    };
+
+    try {
+      await setDoc(doc(db, 'donations', donationId), donation);
+      const prevDonated = profile.totalDonatedStars ?? profile.totalDonatedGram ?? 0;
+      const nextDonatedTotal = Math.round(prevDonated + amountStars);
+      await updateDoc(doc(db, 'users', authUser.uid), {
+        isSupporter: true,
+        totalDonatedStars: nextDonatedTotal,
+        updatedAt: serverTimestamp(),
+      });
+      await updateDoc(doc(db, 'users_public', authUser.uid), {
+        isSupporter: true,
+        totalDonatedStars: nextDonatedTotal,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+
+      if (playlist) {
+        const prevPlStars = playlist.totalDonatedStars ?? playlist.totalDonatedGram ?? 0;
+        const nextPlaylistStars = Math.round(prevPlStars + amountStars);
+        await updateDoc(doc(db, 'playlists', playlist.id), {
+          totalDonatedStars: nextPlaylistStars,
+          updatedAt: serverTimestamp(),
+        });
+        setPublicPlaylists((prev) =>
+          prev.map((p) => (p.id === playlist.id ? { ...p, totalDonatedStars: nextPlaylistStars } : p))
+        );
+        if (selectedPlaylist?.id === playlist.id) {
+          setSelectedPlaylist((prev) =>
+            prev ? { ...prev, totalDonatedStars: nextPlaylistStars } : prev
+          );
+        }
+      }
+
+      const creatorKey = toTelegram.replace(/[^a-zA-Z0-9_]/g, '_') || 'creator';
+      const statRef = doc(db, 'creator_stats', creatorKey);
+      const existingStat = await getDoc(statRef);
+      if (existingStat.exists()) {
+        const prevData = existingStat.data() as CreatorStat;
+        const prevTotal = prevData.totalStars ?? prevData.totalGram ?? 0;
+        await updateDoc(statRef, {
+          totalStars: Math.round(prevTotal + amountStars),
+          tipsCount: prevData.tipsCount + 1,
+          artist: statArtist,
+          coverUrl: statCover,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(statRef, {
+          key: creatorKey,
+          creatorTelegram: toTelegram,
+          artist: statArtist,
+          coverUrl: statCover,
+          totalStars: amountStars,
+          tipsCount: 1,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      setProfile((prev) =>
+        prev
+          ? {
+              ...prev,
+              isSupporter: true,
+              totalDonatedStars: nextDonatedTotal,
+            }
+          : prev
+      );
+      setDonations((prev) => [donation, ...prev]);
+      await loadPublicData();
+      showToast(
+        playlist
+          ? `Донат ${amountStars} зв. за плейлист «${playlist.title}» зачислен автору ${toTelegram}`
+          : `Донат ${amountStars} зв. автоматически зачислен на аккаунт ${toTelegram}`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `donations/${donationId}`);
+    }
+  };
+
+  const handleAddTrackComment = async (text: string, reaction?: string) => {
+    if (!currentTrack) return;
+    if (!authUser || !profile) {
+      setTelegramModalOpen(true);
+      return;
+    }
+
+    const spam = checkCommentAntiSpam(text);
+    if (!spam.ok) {
+      showToast(spam.reason || 'Антиспам: ссылки и @ запрещены');
+      return;
+    }
+
+    const now = Date.now();
+    if (now - lastCommentAtRef.current < 4000) {
+      showToast('Антиспам: подождите пару секунд перед следующим комментарием');
+      return;
+    }
+    lastCommentAtRef.current = now;
+
+    const cleanText = text.trim().slice(0, VALIDATION_LIMITS.COMMENT_MAX);
+    const commentId = `cmt_${now}_${Math.random().toString(36).slice(2, 7)}`;
+    const newComment: TrackComment = {
+      id: commentId,
+      trackId: currentTrack.id,
+      authorUid: authUser.uid,
+      authorTelegram: profile.telegramHandle,
+      authorDisplayName: profile.displayName,
+      isSupporter: Boolean(profile.isSupporter),
+      timestampSec: Math.max(0, Math.round(currentTime)),
+      text: cleanText,
+      ...(reaction ? { reaction } : {}),
+      createdAt: serverTimestamp(),
+    };
+    try {
+      await setDoc(doc(db, 'track_comments', commentId), newComment);
+      showToast(`Комментарий добавлен на ${formatTime(newComment.timestampSec)}`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `track_comments/${commentId}`);
+    }
+  };
+
+  const handleCreateDuoRoom = async () => {
+    if (!hasPlusAccess) {
+      setDuoWaveOpen(false);
+      setDonateTargetTrack(null);
+      setDonateTargetPlaylist(null);
+      setGramModalMode('subscription');
+      showToast('Приглашать в «Слушать вдвоём» могут только подписчики Monq Plus');
+      return;
+    }
+    if (!authUser || !profile) {
+      setTelegramModalOpen(true);
+      return;
+    }
+    const targetId = currentTrack?.id || allTracks[0]?.id;
+    if (!targetId) {
+      showToast('Сначала загрузите хотя бы один трек, чтобы запустить комнату');
+      return;
+    }
+    const roomId = `room_${Math.random().toString(36).slice(2, 8)}`;
+    const room: ListeningRoom = {
+      id: roomId,
+      hostUid: authUser.uid,
+      hostTelegram: profile.telegramHandle,
+      hostIsSupporter: Boolean(profile.isSupporter),
+      trackId: targetId,
+      isPlaying,
+      positionSec: Math.floor(currentTime),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    try {
+      await setDoc(doc(db, 'listening_rooms', roomId), room);
+      setActiveRoomId(roomId);
+      showToast('Комната «Слушать вдвоём» создана');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `listening_rooms/${roomId}`);
+    }
+  };
+
+  const handleJoinDuoRoom = async (roomId: string) => {
+    const snap = await getDoc(doc(db, 'listening_rooms', roomId));
+    if (!snap.exists()) {
+      throw new Error('Комната не найдена или уже закрыта');
+    }
+    setActiveRoomId(roomId);
+    showToast(`Вызов принят · подключены к комнате #${roomId}`);
+  };
+
+  const handleSendRoomReaction = async (emoji: string) => {
+    if (!activeRoomId || !authUser || !profile) {
+      if (!authUser) setTelegramModalOpen(true);
+      return;
+    }
+    try {
+      await updateDoc(doc(db, 'listening_rooms', activeRoomId), {
+        lastReaction: emoji,
+        lastReactionBy: profile.telegramHandle,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `listening_rooms/${activeRoomId}`);
+    }
+  };
+
+  const handleSaveCustomization = async (updates: {
+    customWallpaperUrl: string;
+    savedWallpapers?: string[];
+    wallpaperBlur: number;
+    wallpaperDim: number;
+    accentPreset: AccentPreset;
+    displayName?: string;
+    avatarUrl?: string;
+  }) => {
+    const mergedGallery =
+      updates.savedWallpapers ??
+      (updates.customWallpaperUrl
+        ? [updates.customWallpaperUrl, ...activeSavedWallpapers.filter((u) => u !== updates.customWallpaperUrl)].slice(0, 20)
+        : activeSavedWallpapers);
+
+    try {
+      localStorage.setItem('monq_saved_wallpapers', JSON.stringify(mergedGallery));
+    } catch {
+      // ignore storage quota
+    }
+
+    if (!authUser || !profile) {
+      setGuestWallpaper(updates.customWallpaperUrl);
+      setGuestSavedWallpapers(mergedGallery);
+      setGuestBlur(updates.wallpaperBlur);
+      setGuestDim(updates.wallpaperDim);
+      setGuestAccent(updates.accentPreset);
+      showToast('Оформление применено');
+      return;
+    }
+
+    try {
+      await updateDoc(doc(db, 'users', authUser.uid), {
+        customWallpaperUrl: updates.customWallpaperUrl,
+        savedWallpapers: mergedGallery,
+        wallpaperBlur: updates.wallpaperBlur,
+        wallpaperDim: updates.wallpaperDim,
+        accentPreset: updates.accentPreset,
+        ...(updates.displayName ? { displayName: updates.displayName } : {}),
+        ...(updates.avatarUrl ? { avatarUrl: updates.avatarUrl } : {}),
+        updatedAt: serverTimestamp(),
+      });
+
+      if (updates.displayName || updates.avatarUrl) {
+        await updateDoc(doc(db, 'users_public', authUser.uid), {
+          ...(updates.displayName ? { displayName: updates.displayName } : {}),
+          ...(updates.avatarUrl ? { avatarUrl: updates.avatarUrl } : {}),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      setProfile((prev) =>
+        prev
+          ? {
+              ...prev,
+              ...updates,
+              savedWallpapers: mergedGallery,
+            }
+          : prev
+      );
+      showToast('Кастомизация сохранена в базе данных');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `users/${authUser.uid}`);
+    }
+  };
+
+  const likedTrackSet = useMemo(() => new Set(likes.map((l) => l.trackId)), [likes]);
+  const likedTracksList = useMemo(
+    () => allTracks.filter((t) => likedTrackSet.has(t.id)),
+    [allTracks, likedTrackSet]
+  );
+
+  const selectedPlaylistTracks = useMemo(() => {
+    if (!selectedPlaylist) return [];
+    const byId = new Map(allTracks.map((t) => [t.id, t]));
+    return selectedPlaylist.trackIds
+      .map((id) => byId.get(id))
+      .filter((t): t is Track => Boolean(t));
+  }, [selectedPlaylist, allTracks]);
+
+  const navItems: Array<{
+    id: NavSection | 'upload';
+    label: string;
+    icon: typeof Radio;
+  }> = [
+    { id: 'preferences', label: 'Предпочтения', icon: Radio },
+    { id: 'for_you', label: 'Для вас', icon: Compass },
+    { id: 'upload', label: 'Загрузить трек', icon: Upload },
+    { id: 'playlists', label: 'Плейлисты', icon: ListMusic },
+    { id: 'settings', label: 'Настройки', icon: Settings },
+  ];
+
+  const handleNavClick = (id: NavSection | 'upload') => {
+    setMobileMenuOpen(false);
+    setSearchQuery('');
+    if (id === 'upload') {
+      setCreateMusicOpen(true);
+      return;
+    }
+    setSelectedPlaylist(null);
+    setActiveSection(id);
+  };
+
+  const isWaveScreen = activeSection === 'preferences' && !searchResults && !selectedPlaylist;
+
+  const handleRootPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isWaveScreen) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    setWavePointerPos({
+      x: Math.min(0.96, Math.max(0.06, (e.clientX - rect.left) / rect.width)),
+      y: Math.min(0.94, Math.max(0.06, (e.clientY - rect.top) / rect.height)),
+      active: true,
+    });
+  };
+
+  return (
+    <div
+      onPointerMove={handleRootPointerMove}
+      onPointerLeave={() => setWavePointerPos((p) => ({ ...p, active: false }))}
+      className="h-screen w-screen overflow-hidden relative bg-black text-zinc-100 flex flex-col"
+    >
+      <audio
+        ref={deck0Ref}
+        preload="auto"
+        onTimeUpdate={() => handleDeckTimeUpdate(0)}
+        onLoadedMetadata={() => handleDeckLoadedMetadata(0)}
+        onEnded={() => handleDeckEnded(0)}
+      />
+      <audio
+        ref={deck1Ref}
+        preload="auto"
+        onTimeUpdate={() => handleDeckTimeUpdate(1)}
+        onLoadedMetadata={() => handleDeckLoadedMetadata(1)}
+        onEnded={() => handleDeckEnded(1)}
+      />
+
+      {/* Custom User Wallpaper Layer */}
+      {activeWallpaper && (
+        <div className="fixed inset-0 z-0 pointer-events-none overflow-hidden">
+          <img
+            src={activeWallpaper}
+            alt=""
+            className="w-full h-full object-cover scale-105 transition-all duration-500"
+            style={{ filter: `blur(${activeBlur}px)` }}
+          />
+          <div
+            className="absolute inset-0 transition-colors duration-300"
+            style={{ backgroundColor: `rgba(0, 0, 0, ${activeDim / 100})` }}
+          />
+        </div>
+      )}
+
+      {/* Full-Viewport Seamless Ambient Track Glow (zero horizontal cutoff below header) */}
+      {isWaveScreen && (
+        <div className="fixed inset-0 z-0 pointer-events-none overflow-hidden">
+          <FluidWaveAura
+            isPlaying={isPlaying}
+            trackKey={currentTrack?.id || 'monq_init'}
+            coverUrl={currentTrack?.coverUrl}
+            pointerPos={wavePointerPos}
+          />
+        </div>
+      )}
+
+      {/* Top Navigation Zone (Floating over full-screen glow on WaveScreen so zero clipping seam exists at top) */}
+      <header
+        className={
+          isWaveScreen
+            ? 'fixed top-0 left-0 right-0 z-30 pointer-events-none'
+            : 'relative z-30 shrink-0'
+        }
+      >
+        <div className="pointer-events-auto px-3 sm:px-8 pt-3 sm:pt-3.5 pb-2 flex items-center justify-between gap-1.5 sm:gap-4 max-w-full">
+          {/* Left: Hamburger + Monq Logo (no glow) + Compact Avatar (no glow) */}
+          <div className="flex items-center gap-1.5 sm:gap-3 shrink-0 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Открыть меню"
+              className="lg:hidden w-7 h-7 flex items-center justify-center rounded-lg text-zinc-200 hover:bg-white/10 shrink-0"
+            >
+              <Menu className="w-4 h-4 sm:w-5 sm:h-5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleNavClick('preferences')}
+              className="flex items-center gap-1.5 sm:gap-2 text-white hover:opacity-90 transition-opacity shrink-0"
+            >
+              <img
+                src="/assets/aistudio/Monq_Blue_Avatar_920ef078.jpg"
+                alt="Monq"
+                className="w-7 h-7 sm:w-8 sm:h-8 rounded-full object-cover shrink-0"
+              />
+              <span className="font-display text-xs sm:text-lg tracking-normal">Monq</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if ((authUser && profile) || detectedTgUser) {
+                  setActiveSection('settings');
+                } else {
+                  setTelegramModalOpen(true);
+                }
+              }}
+              aria-label={
+                profile
+                  ? `Аккаунт ${profile.telegramHandle}`
+                  : detectedTgUser
+                    ? `Telegram @${detectedTgUser.username || detectedTgUser.first_name}`
+                    : 'Подключить Telegram'
+              }
+              title={
+                profile
+                  ? `${profile.displayName} (${profile.telegramHandle})`
+                  : detectedTgUser
+                    ? `Telegram подключён: ${detectedTgUser.first_name}${detectedTgUser.username ? ` (@${detectedTgUser.username})` : ''}`
+                    : 'Подключить Telegram'
+              }
+              className="w-7 h-7 sm:w-8 sm:h-8 rounded-full overflow-hidden border border-white/20 bg-black flex items-center justify-center hover:border-white/40 transition-colors shrink-0 sm:ml-1"
+            >
+              {profile?.avatarUrl || detectedTgUser?.photo_url ? (
+                <img
+                  src={profile?.avatarUrl || detectedTgUser?.photo_url}
+                  alt={profile?.displayName || detectedTgUser?.first_name || 'Telegram'}
+                  className="w-full h-full object-cover"
+                />
+              ) : profile || detectedTgUser ? (
+                <span className="text-[10px] sm:text-xs font-bold text-zinc-200">
+                  {(profile?.displayName || detectedTgUser?.first_name || 'M').slice(0, 1).toUpperCase()}
+                </span>
+              ) : (
+                <UserCircle2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-zinc-300" />
+              )}
+            </button>
+          </div>
+
+          {/* Center: Top Navigation Row + Wave Droplets */}
+          <div className="hidden lg:flex items-center gap-4 xl:gap-6 min-w-0">
+            <nav className="flex items-center gap-4 xl:gap-5">
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                const isActive =
+                  item.id !== 'upload' &&
+                  activeSection === item.id &&
+                  !searchResults &&
+                  !selectedPlaylist;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => handleNavClick(item.id)}
+                    className="group relative flex items-center gap-1.5 py-1.5 text-xs tracking-normal transition-colors whitespace-nowrap"
+                  >
+                    <Icon
+                      className={`w-4 h-4 shrink-0 transition-colors ${
+                        isActive ? 'text-white' : 'text-zinc-500 group-hover:text-zinc-300'
+                      }`}
+                    />
+                    <span
+                      className={
+                        isActive ? 'text-white' : 'text-zinc-400 group-hover:text-zinc-100'
+                      }
+                    >
+                      {item.label}
+                    </span>
+                    {isActive && (
+                      <motion.span
+                        layoutId="monq-top-nav-bar"
+                        className="absolute -bottom-0.5 left-0 right-0 h-[2px] rounded-full bg-white"
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+
+            {isWaveScreen && (
+              <div className="flex items-center gap-2 pl-2 border-l border-white/10">
+                <button
+                  type="button"
+                  onClick={() => setOpenDroplet((prev) => (prev === 'duo' ? null : 'duo'))}
+                  aria-label="Волна на двоих"
+                  title="Волна на двоих"
+                  className={`relative w-9 h-9 rounded-full flex items-center justify-center transition-colors ${
+                    openDroplet === 'duo'
+                      ? 'bg-sky-400 text-zinc-950'
+                      : 'bg-white/[0.08] text-zinc-200 hover:bg-white/[0.16]'
+                  }`}
+                >
+                  <Users className="w-4 h-4" />
+                  {activeRoom && (
+                    <span className="absolute top-0.5 right-0.5 w-2 h-2 rounded-full bg-emerald-400" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOpenDroplet((prev) => (prev === 'chart' ? null : 'chart'))}
+                  aria-label="Чарт авторов недели"
+                  title="Чарт авторов недели"
+                  className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors ${
+                    openDroplet === 'chart'
+                      ? 'bg-amber-400 text-zinc-950'
+                      : 'bg-white/[0.08] text-zinc-200 hover:bg-white/[0.16]'
+                  }`}
+                >
+                  <Trophy className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Right: Mobile Quick Icons + Search & Monq Plus (Zero Glows) */}
+          <div className="flex items-center gap-1 sm:gap-2.5 shrink-0">
+            {isWaveScreen && (
+              <div className="lg:hidden flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setOpenDroplet((prev) => (prev === 'duo' ? null : 'duo'))}
+                  aria-label="Волна на двоих"
+                  className={`relative w-7 h-7 rounded-full flex items-center justify-center transition-colors ${
+                    openDroplet === 'duo'
+                      ? 'bg-sky-400 text-zinc-950'
+                      : 'bg-white/[0.08] text-zinc-200'
+                  }`}
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  {activeRoom && (
+                    <span className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOpenDroplet((prev) => (prev === 'chart' ? null : 'chart'))}
+                  aria-label="Чарт авторов недели"
+                  className={`w-7 h-7 rounded-full flex items-center justify-center transition-colors ${
+                    openDroplet === 'chart'
+                      ? 'bg-amber-400 text-zinc-950'
+                      : 'bg-white/[0.08] text-zinc-200'
+                  }`}
+                >
+                  <Trophy className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            <div className="relative hidden sm:block w-36 lg:w-44">
+              <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Поиск"
+                aria-label="Поиск музыки и плейлистов"
+                className="w-full rounded-full bg-white/[0.06] border border-white/10 pl-9 pr-8 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-white/30 transition-colors"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="Очистить поиск"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setDonateTargetTrack(null);
+                setDonateTargetPlaylist(null);
+                setGramModalMode('subscription');
+              }}
+              className="px-2.5 sm:px-4 py-1 sm:py-1.5 rounded-full bg-white text-zinc-950 hover:bg-zinc-200 text-[9px] sm:text-xs tracking-normal transition-colors whitespace-nowrap"
+            >
+              {hasPlusAccess ? 'Plus · Активен' : 'Monq Plus'}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Mobile Drawer Menu */}
+      <AnimatePresence>
+        {mobileMenuOpen && (
+          <div className="lg:hidden fixed inset-0 z-50 flex">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setMobileMenuOpen(false)}
+              className="fixed inset-0 bg-black/70 backdrop-blur-sm"
+            />
+            <motion.aside
+              initial={{ x: '-100%' }}
+              animate={{ x: 0 }}
+              exit={{ x: '-100%' }}
+              transition={{ type: 'spring', damping: 28, stiffness: 280 }}
+              className="relative z-10 w-72 h-full bg-black border-r border-white/10 p-5 flex flex-col justify-between"
+            >
+              <div className="space-y-4">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2 text-white">
+                    <img
+                      src="/assets/aistudio/Monq_Blue_Avatar_920ef078.jpg"
+                      alt="Monq"
+                      className="w-7 h-7 rounded-full object-cover shrink-0"
+                    />
+                    <span className="font-display font-bold text-lg">Monq</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMobileMenuOpen(false)}
+                    className="p-1.5 text-zinc-400 hover:text-white"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                <div className="relative">
+                  <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Поиск"
+                    className="w-full rounded-full bg-white/[0.06] border border-white/10 pl-9 pr-4 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+                  />
+                </div>
+
+                <nav className="space-y-1">
+                  {navItems.map((item) => {
+                    const Icon = item.icon;
+                    const isActive =
+                      item.id !== 'upload' &&
+                      activeSection === item.id &&
+                      !searchResults &&
+                      !selectedPlaylist;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => handleNavClick(item.id)}
+                        className={`w-full flex items-center gap-3 text-left px-3 py-2.5 text-sm font-medium transition-colors ${
+                          isActive ? 'text-white' : 'text-zinc-400 hover:text-zinc-100'
+                        }`}
+                      >
+                        <Icon className="w-4 h-4 text-zinc-500 shrink-0" />
+                        <span>{item.label}</span>
+                      </button>
+                    );
+                  })}
+                </nav>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setTelegramModalOpen(true);
+                }}
+                className="w-full py-2.5 px-4 rounded-xl bg-white/[0.06] text-xs font-medium text-zinc-200 text-center"
+              >
+                {profile ? `Telegram · ${profile.telegramHandle}` : 'Подключить Telegram'}
+              </button>
+            </motion.aside>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Main Stage Below the Curved Arc */}
+      <div className="relative z-10 flex-1 min-h-0 flex flex-col overflow-hidden">
+        <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+          <main className="flex-1 min-h-0 flex flex-col overflow-hidden">
+          <AnimatePresence mode="wait">
+            {searchResults ? (
+              <motion.div
+                key="search-view"
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={{ duration: 0.18 }}
+                className="font-dela flex-1 min-h-0 overflow-y-auto rounded-2xl bg-black/95 p-4 sm:p-6 space-y-6"
+              >
+                <div className="flex items-center justify-between">
+                  <h2 className="text-xl font-bold text-white">Поиск: «{searchQuery}»</h2>
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    className="text-xs text-zinc-400 hover:text-white"
+                  >
+                    Закрыть
+                  </button>
+                </div>
+
+                {searchResults.playlists.length > 0 && (
+                  <div className="space-y-3">
+                    <h3 className="text-sm font-semibold text-zinc-300">Плейлисты</h3>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      {searchResults.playlists.map((pl) => (
+                        <CompactPlaylistCard
+                          key={pl.id}
+                          playlist={pl}
+                          onOpen={() => {
+                            setSearchQuery('');
+                            setSelectedPlaylist(pl);
+                          }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-3">
+                  <h3 className="text-sm font-semibold text-zinc-300">
+                    Треки ({searchResults.tracks.length})
+                  </h3>
+                  <TwoColTrackGrid
+                    tracks={searchResults.tracks}
+                    currentTrackId={currentTrack?.id}
+                    isPlaying={isPlaying}
+                    likedSet={likedTrackSet}
+                    onPlay={(t) => playTrack(t, searchResults.tracks)}
+                    onToggleLike={handleToggleLike}
+                    onDonate={(t) => {
+                      void openDonationModal({ track: t });
+                    }}
+                  />
+                </div>
+              </motion.div>
+            ) : selectedPlaylist ? (
+              <motion.div
+                key={`pl-${selectedPlaylist.id}`}
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={{ duration: 0.18 }}
+                className="font-dela flex-1 min-h-0 overflow-y-auto rounded-2xl bg-black/95 p-4 sm:p-6 space-y-6"
+              >
+                <button
+                  type="button"
+                  onClick={() => setSelectedPlaylist(null)}
+                  className="text-xs font-medium text-zinc-400 hover:text-white transition-colors"
+                >
+                  ← Назад
+                </button>
+
+                <div className="flex flex-col sm:flex-row gap-5 sm:items-end pb-5 border-b border-white/10">
+                  <img
+                    src={selectedPlaylist.coverUrl}
+                    alt={selectedPlaylist.title}
+                    referrerPolicy="no-referrer"
+                    className="w-36 h-36 rounded-2xl object-cover border border-white/10 shrink-0"
+                  />
+                  <div className="flex-1 min-w-0 space-y-2">
+                    <p className="text-xs text-zinc-400">
+                      {selectedPlaylist.primaryGenre} · {selectedPlaylist.ownerTelegram} ·{' '}
+                      {selectedPlaylist.isPublic
+                        ? `Публичный · собрано ${selectedPlaylist.totalDonatedStars ?? selectedPlaylist.totalDonatedGram ?? 0} зв.`
+                        : 'Закрытый (только для вас)'}
+                    </p>
+                    <h2 className="text-2xl sm:text-3xl font-bold text-white truncate">
+                      {selectedPlaylist.title}
+                    </h2>
+                    {selectedPlaylist.description && (
+                      <p className="text-xs sm:text-sm text-zinc-400 line-clamp-2">
+                        {selectedPlaylist.description}
+                      </p>
+                    )}
+                    <div className="flex flex-wrap items-center gap-2.5 pt-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (selectedPlaylistTracks.length > 0) {
+                            playTrack(selectedPlaylistTracks[0], selectedPlaylistTracks);
+                          }
+                        }}
+                        disabled={selectedPlaylistTracks.length === 0}
+                        className={`px-4 py-2 rounded-full text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50 ${accent.button}`}
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                        Слушать
+                      </button>
+
+                      {selectedPlaylist.isPublic && (!authUser || selectedPlaylist.ownerUid !== authUser.uid) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!authUser) {
+                              setTelegramModalOpen(true);
+                              return;
+                            }
+                            void openDonationModal({ playlist: selectedPlaylist });
+                          }}
+                          className="px-4 py-2 rounded-full bg-sky-400/15 hover:bg-sky-400/25 border border-sky-400/40 text-xs font-semibold text-sky-300 flex items-center gap-1.5 transition-colors"
+                        >
+                          <Sparkles className="w-3.5 h-3.5" />
+                          Поддержать плейлист
+                        </button>
+                      )}
+
+                      {authUser && selectedPlaylist.ownerUid === authUser.uid && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingPlaylist(selectedPlaylist);
+                              setPlaylistModalOpen(true);
+                            }}
+                            className="px-3.5 py-2 rounded-full bg-white/10 text-xs font-medium text-zinc-100 hover:bg-white/15 flex items-center gap-1.5"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            Изменить
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePlaylistPublic(selectedPlaylist)}
+                            className="px-3.5 py-2 rounded-full bg-white/10 text-xs font-medium text-zinc-100 hover:bg-white/15 flex items-center gap-1.5"
+                          >
+                            {selectedPlaylist.isPublic ? (
+                              <>
+                                <Lock className="w-3.5 h-3.5" /> Скрыть
+                              </>
+                            ) : (
+                              <>
+                                <Globe className="w-3.5 h-3.5" /> Открыть для всех
+                              </>
+                            )}
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {selectedPlaylistTracks.length === 0 ? (
+                  <p className="text-sm text-zinc-400 py-8 text-center">
+                    В этом плейлисте пока нет треков.
+                  </p>
+                ) : (
+                  <TwoColTrackGrid
+                    tracks={selectedPlaylistTracks}
+                    currentTrackId={currentTrack?.id}
+                    isPlaying={isPlaying}
+                    likedSet={likedTrackSet}
+                    onPlay={(t) => playTrack(t, selectedPlaylistTracks)}
+                    onToggleLike={handleToggleLike}
+                    onDonate={(t) => {
+                      void openDonationModal({ track: t });
+                    }}
+                  />
+                )}
+              </motion.div>
+            ) : isWaveScreen ? (
+              <motion.div
+                key="preferences-wave"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.22 }}
+                className="flex-1 min-h-0 flex flex-col"
+              >
+                <WaveStage
+                  currentTrack={currentTrack}
+                  isPlaying={isPlaying}
+                  currentTime={currentTime}
+                  duration={duration}
+                  isLiked={currentTrack ? likedTrackSet.has(currentTrack.id) : false}
+                  waveSettings={waveSettings}
+                  trackComments={trackComments}
+                  activeRoom={activeRoom}
+                  creatorChart={creatorChart}
+                  beforeTracks={beforeTracks}
+                  afterTracks={afterTracks}
+                  openDroplet={openDroplet}
+                  volume={volume}
+                  onVolumeChange={setVolume}
+                  crossfadeSec={crossfadeSec}
+                  onChangeCrossfade={handleChangeCrossfade}
+                  onSelectTrack={(track) => playTrack(track)}
+                  onStartWave={handleStartPersonalWave}
+                  onNext={handleNext}
+                  onPrev={handlePrev}
+                  onSeek={handleSeek}
+                  onToggleLike={() => currentTrack && handleToggleLike(currentTrack)}
+                  onOpenDonate={(t) => {
+                    void openDonationModal({ track: t });
+                  }}
+                  onOpenShare={(t) => setShareTrack(t)}
+                  onOpenDuoWave={() => setDuoWaveOpen(true)}
+                  onOpenUpload={() => setCreateMusicOpen(true)}
+                  onSendReaction={handleSendRoomReaction}
+                  onAddComment={handleAddTrackComment}
+                />
+              </motion.div>
+            ) : activeSection === 'for_you' ? (
+              /* YANDEX MUSIC "ДЛЯ ВАС И ТРЕНДЫ" REPLICA */
+              <motion.div
+                key="for-you-view"
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={{ duration: 0.2 }}
+                className="font-dela flex-1 min-h-0 overflow-y-auto rounded-2xl bg-black/95 p-4 sm:p-7 space-y-8"
+              >
+                {/* Header + Quick Yandex Tiles */}
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between gap-4">
+                    <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">Для вас</h1>
+                    <button
+                      type="button"
+                      onClick={() => setCreateMusicOpen(true)}
+                      className={`px-4 py-2 rounded-full text-xs font-semibold flex items-center gap-1.5 ${accent.button}`}
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Загрузить трек
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setActiveSection('playlists')}
+                      className="flex items-center gap-3.5 p-3 rounded-2xl bg-white/[0.05] hover:bg-white/[0.08] transition-colors text-left"
+                    >
+                      <div className="w-12 h-12 rounded-xl bg-gradient-to-br from-rose-500 to-rose-600 flex items-center justify-center shrink-0">
+                        <Heart className="w-5 h-5 text-white fill-current" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-white flex items-center gap-1">
+                          Мне нравится <ChevronRight className="w-3.5 h-3.5 text-zinc-400" />
+                        </p>
+                        <p className="text-xs text-zinc-400">{likedTracksList.length} треков</p>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleStartPersonalWave}
+                      className="flex items-center gap-3.5 p-3 rounded-2xl bg-white/[0.05] hover:bg-white/[0.08] transition-colors text-left"
+                    >
+                      <div className="w-12 h-12 rounded-xl bg-gradient-to-br from-sky-400 to-blue-600 flex items-center justify-center shrink-0">
+                        <Play className="w-5 h-5 text-zinc-950 fill-current ml-0.5" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-white flex items-center gap-1">
+                          Это я буду слушать <ChevronRight className="w-3.5 h-3.5 text-zinc-400" />
+                        </p>
+                        <p className="text-xs text-zinc-400">Волна под ваш вкус</p>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDonateTargetTrack(null);
+                        setGramModalMode('subscription');
+                      }}
+                      className="flex items-center gap-3.5 p-3 rounded-2xl bg-white/[0.05] hover:bg-white/[0.08] transition-colors text-left"
+                    >
+                      <div className="w-12 h-12 rounded-xl bg-white/10 flex items-center justify-center shrink-0">
+                        <Sparkles className={`w-5 h-5 ${accent.text}`} />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-white">Monq Plus · 99 звёзд</p>
+                        <p className="text-xs text-zinc-400">
+                          Фиксированная цена в Звёздах Telegram
+                        </p>
+                      </div>
+                    </button>
+                  </div>
+                </div>
+
+                {/* "Премьера" 2-Column Compact Track Grid */}
+                <section className="space-y-3">
+                  <div>
+                    <h2 className="text-lg font-bold text-white flex items-center gap-1">
+                      Премьера <ChevronRight className="w-4 h-4 text-zinc-500" />
+                    </h2>
+                    <p className="text-xs text-zinc-400">Лучшие треки для вас и свежие загрузки</p>
+                  </div>
+                  {allTracks.length === 0 ? (
+                    <div className="p-5 rounded-2xl bg-white/[0.03] text-xs text-zinc-400 flex items-center justify-between gap-4">
+                      <span>Пока нет загруженных треков — станьте первым автором в Monq.</span>
+                      <button
+                        type="button"
+                        onClick={() => setCreateMusicOpen(true)}
+                        className="px-3.5 py-1.5 rounded-full bg-white text-zinc-950 font-semibold shrink-0"
+                      >
+                        Загрузить
+                      </button>
+                    </div>
+                  ) : (
+                    <TwoColTrackGrid
+                      tracks={allTracks.slice(0, 8)}
+                      currentTrackId={currentTrack?.id}
+                      isPlaying={isPlaying}
+                      likedSet={likedTrackSet}
+                      onPlay={(t) => playTrack(t, allTracks)}
+                      onToggleLike={handleToggleLike}
+                      onDonate={(t) => {
+                        void openDonationModal({ track: t });
+                      }}
+                    />
+                  )}
+                </section>
+
+                {/* "Чарт авторов недели · Поддержите донатом" */}
+                <section className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-lg font-bold text-white">Чарт авторов недели · Звёзды</h2>
+                    <span className="text-xs text-zinc-400">По сборам и донатам</span>
+                  </div>
+                  {creatorChart.length === 0 ? (
+                    <p className="text-xs text-zinc-500 p-4 rounded-2xl bg-white/[0.03]">
+                      Чарт авторов наполняется по мере публикаций и донатов от слушателей.
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                      {creatorChart.slice(0, 4).map((creator, idx) => (
+                        <div
+                          key={creator.key}
+                          className="p-3.5 rounded-2xl bg-white/[0.04] hover:bg-white/[0.06] transition-colors flex items-center gap-3 relative"
+                        >
+                          <span className="absolute top-2.5 right-3 font-mono-nums text-[11px] font-bold text-amber-400">
+                            #{idx + 1}
+                          </span>
+                          <img
+                            src={creator.coverUrl}
+                            alt={creator.artist}
+                            className="w-14 h-14 rounded-full object-cover shrink-0"
+                          />
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <p className="text-sm font-semibold text-white truncate pr-5">
+                              {creator.artist}
+                            </p>
+                            <p className="text-xs text-amber-300 font-mono-nums truncate">
+                              {creator.totalStars ?? creator.totalGram ?? 0} зв. · {creator.creatorTelegram}
+                            </p>
+                            {creator.sampleTrack && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void openDonationModal({ track: creator.sampleTrack! });
+                                }}
+                                className="mt-1 px-3 py-1 rounded-full bg-white/10 hover:bg-white/20 text-[11px] font-medium text-white transition-colors"
+                              >
+                                Поддержать
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              </motion.div>
+            ) : activeSection === 'playlists' ? (
+              /* YANDEX MUSIC "КОЛЛЕКЦИЯ" + SOUNDCLOUD PLAYLIST PUBLISHING */
+              <motion.div
+                key="playlists-view"
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={{ duration: 0.2 }}
+                className="font-dela flex-1 min-h-0 overflow-y-auto rounded-2xl bg-black/95 p-4 sm:p-7 space-y-8"
+              >
+                <div>
+                  <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">Коллекция и плейлисты</h1>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Собирайте плейлисты из своей музыки и открывайте их в общий доступ
+                  </p>
+                </div>
+
+                {/* Мне нравится (2-Col Yandex Music Style) */}
+                <section className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-lg font-bold text-white flex items-center gap-1.5">
+                      <Heart className="w-4 h-4 text-rose-500 fill-current" />
+                      Мне нравится
+                      <span className="text-xs font-normal text-zinc-400 ml-1">
+                        {likedTracksList.length}
+                      </span>
+                    </h2>
+                  </div>
+
+                  {likedTracksList.length === 0 ? (
+                    <div className="p-5 rounded-2xl bg-white/[0.03] text-xs text-zinc-400">
+                      Лайкайте треки сердечком — они появятся здесь и настроят волну «Это я буду слушать».
+                    </div>
+                  ) : (
+                    <TwoColTrackGrid
+                      tracks={likedTracksList}
+                      currentTrackId={currentTrack?.id}
+                      isPlaying={isPlaying}
+                      likedSet={likedTrackSet}
+                      onPlay={(t) => playTrack(t, likedTracksList)}
+                      onToggleLike={handleToggleLike}
+                      onDonate={(t) => {
+                        void openDonationModal({ track: t });
+                      }}
+                    />
+                  )}
+                </section>
+
+                {/* Мои плейлисты (Exact Yandex Music + Square + User Playlists) */}
+                <section className="space-y-3">
+                  <h2 className="text-lg font-bold text-white">Мои плейлисты</h2>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingPlaylist(null);
+                        setPlaylistModalOpen(true);
+                      }}
+                      className="group text-left space-y-2"
+                    >
+                      <div className="aspect-square rounded-2xl bg-white/[0.05] hover:bg-white/[0.09] transition-colors flex items-center justify-center">
+                        <Plus className="w-9 h-9 text-zinc-400 group-hover:text-white transition-colors" />
+                      </div>
+                      <p className="text-xs font-semibold text-zinc-200 truncate">Новый плейлист</p>
+                    </button>
+
+                    {userPlaylists.map((pl) => (
+                      <div key={pl.id} className="space-y-1.5">
+                        <SquarePlaylistCard playlist={pl} onOpen={() => setSelectedPlaylist(pl)} />
+                        <div className="flex items-center justify-between text-[11px] text-zinc-400 px-0.5">
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePlaylistPublic(pl)}
+                            className="hover:text-white truncate"
+                          >
+                            {pl.isPublic ? 'Открытый' : 'Опубликовать'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeletePlaylist(pl)}
+                            aria-label="Удалить плейлист"
+                            className="hover:text-rose-400"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+
+                {/* Открытые плейлисты сообщества */}
+                <section className="space-y-3">
+                  <h2 className="text-lg font-bold text-white">Общий доступ сообщества</h2>
+                  {publicCommunityPlaylists.length === 0 ? (
+                    <p className="text-xs text-zinc-500 p-4 rounded-2xl bg-white/[0.03]">
+                      Открытых плейлистов пока нет — создайте свой и отметьте «В общий доступ».
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
+                      {publicCommunityPlaylists.map((pl) => (
+                        <SquarePlaylistCard
+                          key={pl.id}
+                          playlist={pl}
+                          onOpen={() => setSelectedPlaylist(pl)}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </section>
+              </motion.div>
+            ) : (
+              /* SETTINGS & CUSTOMIZATION + TELEGRAM + ЗВЁЗДЫ TELEGRAM */
+              <motion.div
+                key="settings-view"
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={{ duration: 0.2 }}
+                className="font-dela flex-1 min-h-0 overflow-y-auto rounded-2xl bg-black/95 p-4 sm:p-7 space-y-6"
+              >
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                  <div className="p-5 rounded-2xl bg-white/[0.04] space-y-4">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-3">
+                        <div className="w-12 h-12 rounded-full overflow-hidden bg-zinc-800 flex items-center justify-center shrink-0">
+                          {profile?.avatarUrl || detectedTgUser?.photo_url ? (
+                            <img
+                              src={profile?.avatarUrl || detectedTgUser?.photo_url}
+                              alt=""
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <UserCircle2 className="w-6 h-6 text-zinc-400" />
+                          )}
+                        </div>
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <h2 className="text-base font-bold text-white">
+                              {profile?.displayName ||
+                                (detectedTgUser
+                                  ? [detectedTgUser.first_name, detectedTgUser.last_name]
+                                      .filter(Boolean)
+                                      .join(' ')
+                                  : 'Гость Monq')}
+                            </h2>
+                            {profile?.isSupporter && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-400/15 text-amber-300 text-[10px] font-semibold">
+                                <Sparkles className="w-3 h-3" />
+                                Саппортер · Звёзды
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-zinc-400 flex items-center gap-1.5 flex-wrap">
+                            <span>
+                              {profile
+                                ? profile.telegramHandle
+                                : detectedTgUser
+                                  ? `${detectedTgUser.username ? `@${detectedTgUser.username}` : `ID ${detectedTgUser.id}`}`
+                                  : 'Telegram ещё не привязан'}
+                            </span>
+                            {(isTelegramPermanentlyLinked || Boolean(detectedTgUser)) && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 text-[10px]">
+                                <Lock className="w-2.5 h-2.5" />
+                                Навсегда
+                              </span>
+                            )}
+                          </p>
+                        </div>
+                      </div>
+                      {authUser && (
+                        <button
+                          type="button"
+                          onClick={() => signOut(auth)}
+                          className="text-xs text-zinc-400 hover:text-white"
+                        >
+                          Выйти
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setTelegramModalOpen(true)}
+                        className={`px-4 py-2 rounded-full text-xs font-semibold flex items-center gap-1.5 ${accent.button}`}
+                      >
+                        {isTelegramPermanentlyLinked ? (
+                          <Lock className="w-3.5 h-3.5" />
+                        ) : (
+                          <Send className="w-3.5 h-3.5" />
+                        )}
+                        {isTelegramPermanentlyLinked
+                          ? 'Telegram закреплён'
+                          : profile || detectedTgUser
+                            ? 'Привязать навсегда'
+                            : 'Войти и привязать Telegram'}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!authUser && !detectedTgUser) {
+                            setTelegramModalOpen(true);
+                            return;
+                          }
+                          setCreatorModalOpen(true);
+                        }}
+                        className="px-4 py-2 rounded-full bg-white/10 text-xs font-medium text-zinc-100 hover:bg-white/15 flex items-center gap-1.5 transition-colors"
+                      >
+                        <Star className="w-3.5 h-3.5 text-amber-400 fill-amber-400" />
+                        Баланс автора
+                      </button>
+                    </div>
+
+                    <div className="p-4 rounded-xl bg-black/30 flex items-center justify-between gap-4">
+                      <div>
+                        <p className="text-sm font-semibold text-white">Monq Plus · 99 звёзд</p>
+                        <p className="text-xs text-zinc-400 mt-0.5">
+                          {hasPlusAccess
+                            ? 'Подписка активна · без автосписаний'
+                            : isTrialActive
+                              ? `7 дней бесплатно: осталось ${trialDaysLeft} дн. · дальше 99 звёзд вручную`
+                              : 'Бесплатные 7 дней истекли · оформите за 99 звёзд вручную'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDonateTargetTrack(null);
+                          setDonateTargetPlaylist(null);
+                          setGramModalMode('subscription');
+                        }}
+                        className={`px-3.5 py-2 rounded-full text-xs font-semibold shrink-0 ${accent.button}`}
+                      >
+                        {hasPlusAccess ? 'Активна' : '99 звёзд'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="p-5 rounded-2xl bg-white/[0.04] space-y-5">
+                    <div className="space-y-3">
+                      <div>
+                        <h2 className="text-base font-bold text-white">Кроссфейд треков</h2>
+                        <p className="text-xs text-zinc-400">
+                          Чистое оригинальное звучание без искажений и плавный переход между треками
+                        </p>
+                      </div>
+                      <CrossfadePanel
+                        crossfadeSec={crossfadeSec}
+                        onChangeCrossfade={handleChangeCrossfade}
+                      />
+                    </div>
+
+                    <div className="pt-4 border-t border-white/10 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <KeyRound className="w-4 h-4 text-sky-400 shrink-0" />
+                          <h3 className="text-sm font-bold text-white">Промокод · Monq Plus навсегда</h3>
+                        </div>
+                        {promoLifetimeReceipt && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 text-[10px]">
+                            <CheckCircle2 className="w-3 h-3" />
+                            Активирован
+                          </span>
+                        )}
+                      </div>
+
+                      {promoLifetimeReceipt ? (
+                        <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-200 leading-relaxed">
+                          Пожизненный доступ Monq Plus активирован по промокоду и закреплён за вашим профилем навсегда.
+                        </div>
+                      ) : promoStep === 'code' ? (
+                        <form onSubmit={handleCheckPromoCode} className="space-y-2.5">
+                          <p className="text-xs text-zinc-400">
+                            Введите секретный промокод, чтобы открыть контрольный вопрос и получить Monq Plus навсегда.
+                          </p>
+                          <div className="flex flex-col sm:flex-row gap-2">
+                            <input
+                              type="text"
+                              value={promoCodeInput}
+                              onChange={(e) => {
+                                setPromoCodeInput(e.target.value);
+                                if (promoError) setPromoError('');
+                              }}
+                              placeholder="Введите промокод"
+                              className="flex-1 min-w-0 bg-black/40 border border-white/10 rounded-xl px-3.5 py-2.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-sky-400"
+                            />
+                            <button
+                              type="submit"
+                              disabled={promoLoading}
+                              className={`px-4 py-2.5 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-60 ${accent.button}`}
+                            >
+                              {promoLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                              Проверить
+                            </button>
+                          </div>
+                          {promoError && <p className="text-xs text-rose-400">{promoError}</p>}
+                        </form>
+                      ) : (
+                        <form onSubmit={handleRedeemPromoCode} className="space-y-2.5">
+                          <div className="p-3 rounded-xl bg-sky-500/10 border border-sky-500/25 text-xs text-zinc-100">
+                            <span className="text-sky-300 block text-[11px] mb-0.5">Контрольный вопрос</span>
+                            <strong>{promoQuestion}</strong>
+                          </div>
+                          <div className="flex flex-col sm:flex-row gap-2">
+                            <input
+                              type="text"
+                              value={promoAnswerInput}
+                              onChange={(e) => {
+                                setPromoAnswerInput(e.target.value);
+                                if (promoError) setPromoError('');
+                              }}
+                              placeholder="Ваш ответ"
+                              autoFocus
+                              className="flex-1 min-w-0 bg-black/40 border border-white/10 rounded-xl px-3.5 py-2.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-sky-400"
+                            />
+                            <button
+                              type="submit"
+                              disabled={promoLoading}
+                              className={`px-4 py-2.5 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-60 ${accent.button}`}
+                            >
+                              {promoLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                              Активировать
+                            </button>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            {promoError ? (
+                              <p className="text-xs text-rose-400">{promoError}</p>
+                            ) : (
+                              <span />
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPromoStep('code');
+                                setPromoError('');
+                                setPromoAnswerInput('');
+                              }}
+                              className="text-[11px] text-zinc-400 hover:text-white"
+                            >
+                              ← Другой промокод
+                            </button>
+                          </div>
+                        </form>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="p-5 rounded-2xl bg-white/[0.04] space-y-4">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <h2 className="text-base font-bold text-white">Обои и стиль приложения</h2>
+                        <p className="text-xs text-zinc-400">
+                          Чистый обсидиан или ваша собственная галерея обоев
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setCustomizationOpen(true)}
+                        className="px-3.5 py-2 rounded-full bg-white/10 text-xs font-medium text-zinc-100 hover:bg-white/15 flex items-center gap-1.5"
+                      >
+                        <Palette className="w-3.5 h-3.5" />
+                        Свои обои
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2.5">
+                      {WALLPAPER_PRESETS.map((wp) => {
+                        const selected = activeWallpaper === wp.url;
+                        return (
+                          <button
+                            key={wp.id}
+                            type="button"
+                            onClick={() =>
+                              handleSaveCustomization({
+                                customWallpaperUrl: wp.url,
+                                savedWallpapers: activeSavedWallpapers,
+                                wallpaperBlur: activeBlur,
+                                wallpaperDim: activeDim,
+                                accentPreset: activeAccent,
+                              })
+                            }
+                            className={`rounded-xl overflow-hidden border-2 text-left transition-all ${
+                              selected ? 'border-sky-400' : 'border-transparent hover:border-white/25'
+                            }`}
+                          >
+                            <div className="h-14 bg-black" />
+                            <div className="px-2 py-1 text-[11px] font-medium text-zinc-200 truncate bg-black/50">
+                              {wp.label}
+                            </div>
+                          </button>
+                        );
+                      })}
+
+                      {activeSavedWallpapers.map((url, idx) => {
+                        const selected = activeWallpaper === url;
+                        return (
+                          <div
+                            key={url}
+                            onClick={() =>
+                              handleSaveCustomization({
+                                customWallpaperUrl: url,
+                                savedWallpapers: activeSavedWallpapers,
+                                wallpaperBlur: activeBlur,
+                                wallpaperDim: activeDim,
+                                accentPreset: activeAccent,
+                              })
+                            }
+                            role="button"
+                            tabIndex={0}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                void handleSaveCustomization({
+                                  customWallpaperUrl: url,
+                                  savedWallpapers: activeSavedWallpapers,
+                                  wallpaperBlur: activeBlur,
+                                  wallpaperDim: activeDim,
+                                  accentPreset: activeAccent,
+                                });
+                              }
+                            }}
+                            className={`relative group rounded-xl overflow-hidden border-2 text-left transition-all cursor-pointer ${
+                              selected ? 'border-sky-400' : 'border-transparent hover:border-white/25'
+                            }`}
+                          >
+                            <div className="h-14 bg-black">
+                              <img src={url} alt={`Мои обои ${idx + 1}`} className="w-full h-full object-cover" />
+                            </div>
+                            <div className="px-2 py-1 text-[11px] font-medium text-zinc-200 truncate bg-black/50">
+                              Мои #{idx + 1}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const nextGallery = activeSavedWallpapers.filter((item) => item !== url);
+                                void handleSaveCustomization({
+                                  customWallpaperUrl: activeWallpaper === url ? '' : activeWallpaper,
+                                  savedWallpapers: nextGallery,
+                                  wallpaperBlur: activeBlur,
+                                  wallpaperDim: activeDim,
+                                  accentPreset: activeAccent,
+                                });
+                              }}
+                              aria-label="Удалить обои"
+                              className="absolute top-1 right-1 w-5 h-5 rounded-full bg-black/80 text-zinc-300 hover:text-rose-400 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      {(Object.keys(ACCENT_THEMES) as AccentPreset[]).map((key) => (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() =>
+                            handleSaveCustomization({
+                              customWallpaperUrl: activeWallpaper,
+                              savedWallpapers: activeSavedWallpapers,
+                              wallpaperBlur: activeBlur,
+                              wallpaperDim: activeDim,
+                              accentPreset: key,
+                            })
+                          }
+                          className={`px-3 py-1.5 rounded-full text-xs font-medium flex items-center gap-1.5 transition-colors ${
+                            activeAccent === key
+                              ? 'bg-white/20 text-white'
+                              : 'bg-white/[0.05] text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          <span className={`w-2 h-2 rounded-full ${ACCENT_THEMES[key].bar}`} />
+                          {ACCENT_THEMES[key].label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-sm font-semibold text-white">
+                        Мои загруженные треки ({userTracks.length})
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={() => setCreateMusicOpen(true)}
+                        className="text-xs font-medium text-sky-400 hover:text-sky-300 inline-flex items-center gap-1"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        Загрузить
+                      </button>
+                    </div>
+                    {userTracks.length === 0 ? (
+                      <p className="text-xs text-zinc-500 p-4 rounded-xl bg-white/[0.03]">
+                        Загрузите свой аудиофайл или импортируйте трек по ссылке с YouTube.
+                      </p>
+                    ) : (
+                      <TwoColTrackGrid
+                        tracks={userTracks}
+                        currentTrackId={currentTrack?.id}
+                        isPlaying={isPlaying}
+                        likedSet={likedTrackSet}
+                        onPlay={(t) => playTrack(t, userTracks)}
+                        onToggleLike={handleToggleLike}
+                        onDonate={(t) => {
+                          void openDonationModal({ track: t });
+                        }}
+                      />
+                    )}
+                  </div>
+
+                  <div className="space-y-3">
+                    <h3 className="text-sm font-semibold text-white">
+                      История донатов в Звёздах ({donations.length})
+                    </h3>
+                    {donations.length === 0 ? (
+                      <div className="p-4 rounded-xl bg-white/[0.03] text-xs text-zinc-500 flex items-center gap-2">
+                        <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                        Все отправленные и полученные донаты авторам фиксируются здесь.
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-white/5 rounded-xl bg-white/[0.03]">
+                        {donations.map((d) => (
+                          <div key={d.id} className="px-4 py-2.5 flex items-center justify-between text-xs">
+                            <span className="text-zinc-200 truncate pr-3">
+                              {d.fromTelegram} → {d.toTelegram} · {d.trackTitle}
+                            </span>
+                            <span className="font-mono-nums font-semibold text-amber-300 shrink-0">
+                              {d.amountStars ?? d.amountGram ?? 0} зв.
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </main>
+
+        {/* Bottom Player Bar (on Browsing Tabs like Yandex Music 00:09–00:29) */}
+        {!isWaveScreen && (
+          <div className="px-5 sm:px-8 pb-3 pt-2 shrink-0">
+            <BottomPlayerBar
+              currentTrack={currentTrack}
+              isPlaying={isPlaying}
+              currentTime={currentTime}
+              duration={duration}
+              volume={volume}
+              crossfadeSec={crossfadeSec}
+              isLiked={currentTrack ? likedTrackSet.has(currentTrack.id) : false}
+              accentPreset={activeAccent}
+              onTogglePlay={() => setIsPlaying((p) => !p)}
+              onNext={handleNext}
+              onPrev={handlePrev}
+              onSeek={handleSeek}
+              onVolumeChange={setVolume}
+              onChangeCrossfade={handleChangeCrossfade}
+              onToggleLike={() => currentTrack && handleToggleLike(currentTrack)}
+              onOpenDonate={(track) => {
+                void openDonationModal({ track });
+              }}
+              onOpenAddToPlaylist={(track) => setAddToPlaylistTrack(track)}
+            />
+          </div>
+        )}
+        </div>
+      </div>
+
+      {/* Modals */}
+      <CreateMusicModal
+        isOpen={createMusicOpen}
+        onClose={() => setCreateMusicOpen(false)}
+        userPlaylists={userPlaylists}
+        accentPreset={activeAccent}
+        isAuthenticated={Boolean(authUser)}
+        onRequireAuth={() => {
+          setCreateMusicOpen(false);
+          setTelegramModalOpen(true);
+        }}
+        onCreateTrack={handleCreateTrack}
+        onBulkImportTracks={handleBulkImportTracks}
+      />
+
+      <PlaylistModal
+        isOpen={playlistModalOpen}
+        onClose={() => setPlaylistModalOpen(false)}
+        editingPlaylist={editingPlaylist}
+        availableTracks={allTracks}
+        accentPreset={activeAccent}
+        isAuthenticated={Boolean(authUser)}
+        onRequireAuth={() => {
+          setPlaylistModalOpen(false);
+          setTelegramModalOpen(true);
+        }}
+        onSavePlaylist={handleSavePlaylist}
+      />
+
+      <GramModal
+        mode={gramModalMode}
+        targetTrack={donateTargetTrack}
+        targetPlaylist={donateTargetPlaylist}
+        subscriptionActive={hasPlusAccess}
+        trialDaysLeft={trialDaysLeft}
+        isTrialExpired={isTrialExpired}
+        accentPreset={activeAccent}
+        isAuthenticated={Boolean(authUser || detectedTgUser)}
+        userUid={authUser?.uid || (detectedTgUser ? `tg_${detectedTgUser.id}` : undefined)}
+        telegramHandle={
+          profile?.telegramHandle ||
+          (detectedTgUser?.username
+            ? `@${detectedTgUser.username}`
+            : detectedTgUser
+              ? `@tg_${detectedTgUser.id}`
+              : undefined)
+        }
+        telegramId={profile?.telegramId || (detectedTgUser?.id ? String(detectedTgUser.id) : undefined)}
+        onRequireAuth={() => {
+          setGramModalMode(null);
+          setTelegramModalOpen(true);
+        }}
+        onClose={() => {
+          setGramModalMode(null);
+          setDonateTargetTrack(null);
+          setDonateTargetPlaylist(null);
+        }}
+        onActivateSubscription={handleActivateSubscription}
+        onSendDonation={handleSendDonation}
+      />
+
+      <CreatorModal
+        isOpen={creatorModalOpen}
+        onClose={() => setCreatorModalOpen(false)}
+        accentPreset={activeAccent}
+        isAuthenticated={Boolean(authUser || detectedTgUser)}
+        userUid={authUser?.uid || (detectedTgUser ? `tg_${detectedTgUser.id}` : undefined)}
+        telegramHandle={
+          profile?.telegramHandle ||
+          (detectedTgUser?.username
+            ? `@${detectedTgUser.username}`
+            : detectedTgUser
+              ? `@tg_${detectedTgUser.id}`
+              : undefined)
+        }
+        onRequireAuth={() => {
+          setCreatorModalOpen(false);
+          setTelegramModalOpen(true);
+        }}
+      />
+
+      <CustomizationModal
+        isOpen={customizationOpen}
+        onClose={() => setCustomizationOpen(false)}
+        profile={profile}
+        localWallpaper={guestWallpaper}
+        localSavedWallpapers={guestSavedWallpapers}
+        localBlur={guestBlur}
+        localDim={guestDim}
+        localAccent={guestAccent}
+        onSaveCustomization={handleSaveCustomization}
+      />
+
+      <TelegramLinkModal
+        isOpen={telegramModalOpen}
+        onClose={() => setTelegramModalOpen(false)}
+        isSignedIn={Boolean(authUser)}
+        isPermanentlyLinked={isTelegramPermanentlyLinked}
+        detectedTgUser={detectedTgUser}
+        currentTelegramHandle={profile?.telegramHandle}
+        currentTelegramId={profile?.telegramId}
+        botUsername={botUsername}
+        accentPreset={activeAccent}
+        onGoogleSignIn={handleGoogleSignIn}
+        onBindTelegram={handleBindTelegram}
+      />
+
+      <AddToPlaylistModal
+        track={addToPlaylistTrack}
+        playlists={userPlaylists}
+        accentPreset={activeAccent}
+        onClose={() => setAddToPlaylistTrack(null)}
+        onToggleTrackInPlaylist={handleToggleTrackInPlaylist}
+        onCreateNewPlaylist={() => {
+          setEditingPlaylist(null);
+          setPlaylistModalOpen(true);
+        }}
+      />
+
+      <DuoWaveModal
+        isOpen={duoWaveOpen}
+        onClose={() => setDuoWaveOpen(false)}
+        activeRoom={activeRoom}
+        currentTrack={currentTrack}
+        isAuthenticated={Boolean(authUser)}
+        subscriptionActive={hasPlusAccess}
+        onRequireAuth={() => {
+          setDuoWaveOpen(false);
+          setTelegramModalOpen(true);
+        }}
+        onOpenPlus={() => {
+          setDonateTargetTrack(null);
+          setDonateTargetPlaylist(null);
+          setGramModalMode('subscription');
+        }}
+        onCreateRoom={handleCreateDuoRoom}
+        onJoinRoom={handleJoinDuoRoom}
+        onLeaveRoom={() => {
+          setActiveRoomId(null);
+          setActiveRoom(null);
+          showToast('Вы вышли из комнаты «Слушать вдвоём»');
+        }}
+        onSendReaction={handleSendRoomReaction}
+      />
+
+      <ShareCardModal track={shareTrack} onClose={() => setShareTrack(null)} />
+
+      <TrialDisclaimerModal
+        isOpen={trialDisclaimerOpen}
+        onConfirm={dismissTrialDisclaimer}
+        onOpenPlus={() => {
+          dismissTrialDisclaimer();
+          setDonateTargetTrack(null);
+          setDonateTargetPlaylist(null);
+          setGramModalMode('subscription');
+        }}
+      />
+
+      <AnimatePresence>
+        {showSplash && <SplashLoader onComplete={handleSplashComplete} />}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {toast && (
+          <motion.div
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 12 }}
+            className="fixed bottom-4 right-4 z-50 max-w-sm px-4 py-2.5 rounded-xl bg-black/95 border border-white/15 backdrop-blur-xl text-xs font-medium text-zinc-100 shadow-2xl"
+          >
+            {toast}
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+function SquarePlaylistCard({ playlist, onOpen }: { playlist: Playlist; onOpen: () => void }) {
+  return (
+    <button type="button" onClick={onOpen} className="group text-left space-y-2 w-full">
+      <div className="aspect-square rounded-2xl overflow-hidden bg-zinc-900 relative">
+        <img
+          src={playlist.coverUrl}
+          alt={playlist.title}
+          referrerPolicy="no-referrer"
+          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+        />
+        <span className="absolute top-2 right-2 w-6 h-6 rounded-full bg-black/70 backdrop-blur-sm flex items-center justify-center text-zinc-200">
+          {playlist.isPublic ? (
+            <Globe className="w-3.5 h-3.5 text-sky-400" />
+          ) : (
+            <Lock className="w-3.5 h-3.5 text-zinc-400" />
+          )}
+        </span>
+        {playlist.isPublic && (playlist.totalDonatedStars ?? playlist.totalDonatedGram ?? 0) > 0 && (
+          <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded-full bg-black/75 backdrop-blur-sm font-mono-nums text-[10px] font-semibold text-amber-300">
+            {playlist.totalDonatedStars ?? playlist.totalDonatedGram ?? 0} зв.
+          </span>
+        )}
+      </div>
+      <div className="min-w-0">
+        <p className="text-xs font-semibold text-white truncate">{playlist.title}</p>
+        <p className="text-[11px] text-zinc-400 truncate">
+          {playlist.ownerTelegram} · {playlist.trackIds.length} треков
+        </p>
+      </div>
+    </button>
+  );
+}
+
+function CompactPlaylistCard({ playlist, onOpen }: { playlist: Playlist; onOpen: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      className="group text-left rounded-2xl bg-white/[0.04] hover:bg-white/[0.08] transition-colors overflow-hidden flex items-center gap-3 p-2.5"
+    >
+      <img
+        src={playlist.coverUrl}
+        alt={playlist.title}
+        referrerPolicy="no-referrer"
+        className="w-14 h-14 rounded-xl object-cover shrink-0"
+      />
+      <div className="min-w-0 flex-1">
+        <h3 className="text-sm font-semibold text-white truncate">{playlist.title}</h3>
+        <p className="text-xs text-zinc-400 truncate">
+          {playlist.primaryGenre} · {playlist.trackIds.length} треков
+        </p>
+      </div>
+    </button>
+  );
+}
+
+function TwoColTrackGrid({
+  tracks,
+  currentTrackId,
+  isPlaying,
+  likedSet,
+  onPlay,
+  onToggleLike,
+  onDonate,
+}: {
+  tracks: Track[];
+  currentTrackId?: string;
+  isPlaying: boolean;
+  likedSet: Set<string>;
+  onPlay: (track: Track) => void;
+  onToggleLike: (track: Track) => void;
+  onDonate: (track: Track) => void;
+}) {
+  return (
+    <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-1">
+      {tracks.map((track) => {
+        const active = currentTrackId === track.id;
+        const liked = likedSet.has(track.id);
+
+        return (
+          <div
+            key={track.id}
+            className={`group flex items-center justify-between gap-3 px-2.5 py-2 rounded-xl hover:bg-white/[0.06] transition-colors ${
+              active ? 'bg-white/[0.07]' : ''
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => onPlay(track)}
+              className="flex items-center gap-3 min-w-0 flex-1 text-left"
+            >
+              <div className="relative w-11 h-11 rounded-lg overflow-hidden bg-zinc-900 shrink-0">
+                <img
+                  src={track.coverUrl}
+                  alt={track.title}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+                <div
+                  className={`absolute inset-0 flex items-center justify-center bg-black/50 transition-opacity ${
+                    active ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                  }`}
+                >
+                  {active && isPlaying ? (
+                    <Pause className="w-4 h-4 text-white fill-current" />
+                  ) : (
+                    <Play className="w-4 h-4 text-white fill-current ml-0.5" />
+                  )}
+                </div>
+              </div>
+
+              <div className="min-w-0">
+                <p className={`text-sm font-medium truncate ${active ? 'text-sky-400' : 'text-white'}`}>
+                  {track.title}
+                </p>
+                <p className="text-xs text-zinc-400 truncate">
+                  {track.artist} · {track.creatorTelegram}
+                </p>
+              </div>
+            </button>
+
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => onToggleLike(track)}
+                aria-label="Мне нравится"
+                className={`p-1.5 rounded-lg transition-opacity ${
+                  liked
+                    ? 'text-rose-400 opacity-100'
+                    : 'text-zinc-400 opacity-0 group-hover:opacity-100 hover:text-white'
+                }`}
+              >
+                <Heart className={`w-3.5 h-3.5 ${liked ? 'fill-current' : ''}`} />
+              </button>
+              <button
+                type="button"
+                onClick={() => onDonate(track)}
+                aria-label="Донат Звёздами Telegram"
+                className="p-1.5 rounded-lg text-zinc-400 opacity-0 group-hover:opacity-100 hover:text-amber-400 transition-opacity"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+              </button>
+              <span className="font-mono-nums text-xs text-zinc-500 ml-1">
+                {formatTime(track.durationSec)}
+              </span>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <MonqWorkspace />
+    </ErrorBoundary>
+  );
+}
