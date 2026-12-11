@@ -129,9 +129,14 @@ export function CreateMusicModal({
   // Search results & inline preview state
   const [searchResults, setSearchResults] = useState<SearchTrackCandidate[]>([]);
   const [searchingTracks, setSearchingTracks] = useState(false);
+  const [lastSearchedQuery, setLastSearchedQuery] = useState('');
   const [previewPlayingId, setPreviewPlayingId] = useState<string | null>(null);
   const [previewLoadingId, setPreviewLoadingId] = useState<string | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const searchCacheRef = useRef<Map<string, SearchTrackCandidate[]>>(new Map());
+  const searchAbortRef = useRef<AbortController | null>(null);
+  const debounceTimerRef = useRef<number | null>(null);
+  const skipNextDebounceRef = useRef(false);
 
   // Bulk import state
   const [bulkSourceMode, setBulkSourceMode] = useState<'url' | 'text'>('url');
@@ -165,17 +170,156 @@ export function CreateMusicModal({
     setPreviewLoadingId(null);
   };
 
+  const cancelActiveSearch = () => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    if (searchAbortRef.current) {
+      searchAbortRef.current.abort();
+      searchAbortRef.current = null;
+    }
+  };
+
+  const runTrackSearch = async (queryText: string, forceRefresh = false) => {
+    const raw = queryText.trim();
+    if (raw.length < 2 || /^https?:\/\//i.test(raw)) return;
+
+    const cacheKey = raw.toLowerCase();
+    if (!forceRefresh) {
+      const cached = searchCacheRef.current.get(cacheKey);
+      if (cached) {
+        cancelActiveSearch();
+        setSearchingTracks(false);
+        setError('');
+        setSearchResults(cached);
+        setLastSearchedQuery(raw);
+        if (cached.length === 0) {
+          setStatusNote('Ничего не найдено по этому запросу. Попробуйте указать исполнителя и название.');
+        } else {
+          setStatusNote('');
+        }
+        return;
+      }
+    }
+
+    if (searchAbortRef.current) {
+      searchAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+
+    setSearchingTracks(true);
+    setError('');
+    try {
+      const resp = await fetch('/api/search-tracks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: raw }),
+        signal: controller.signal,
+      });
+      const parsed = await parseJsonSafe<{
+        items?: SearchTrackCandidate[];
+      }>(resp, 'Не удалось выполнить поиск треков');
+
+      if (controller.signal.aborted) return;
+
+      if (!parsed.ok || !parsed.data || !Array.isArray(parsed.data.items)) {
+        throw new Error(parsed.errorMessage || 'Не удалось выполнить поиск треков');
+      }
+
+      const items = parsed.data.items;
+      if (items.length > 0) {
+        if (searchCacheRef.current.size >= 80) {
+          const oldest = searchCacheRef.current.keys().next().value;
+          if (oldest) searchCacheRef.current.delete(oldest);
+        }
+        searchCacheRef.current.set(cacheKey, items);
+      }
+
+      setSearchResults(items);
+      setLastSearchedQuery(raw);
+      if (items.length === 0) {
+        setStatusNote('Ничего не найдено по этому запросу. Попробуйте указать исполнителя и название.');
+      } else {
+        setStatusNote('');
+      }
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError' || controller.signal.aborted) {
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Ошибка поиска треков');
+    } finally {
+      if (searchAbortRef.current === controller) {
+        searchAbortRef.current = null;
+        setSearchingTracks(false);
+      }
+    }
+  };
+
   useEffect(() => {
     if (!isOpen) {
       stopPreview();
+      cancelActiveSearch();
+      setSearchingTracks(false);
     }
   }, [isOpen]);
 
   useEffect(() => {
     return () => {
       stopPreview();
+      cancelActiveSearch();
     };
   }, []);
+
+  useEffect(() => {
+    if (!isOpen || mode !== 'link') return;
+
+    const raw = importQueryOrUrl.trim();
+    if (/^https?:\/\//i.test(raw)) {
+      cancelActiveSearch();
+      setSearchingTracks(false);
+      return;
+    }
+
+    if (raw.length < 2) {
+      cancelActiveSearch();
+      setSearchingTracks(false);
+      setSearchResults([]);
+      setLastSearchedQuery('');
+      return;
+    }
+
+    if (skipNextDebounceRef.current) {
+      skipNextDebounceRef.current = false;
+      return;
+    }
+
+    const cached = searchCacheRef.current.get(raw.toLowerCase());
+    if (cached) {
+      cancelActiveSearch();
+      setSearchingTracks(false);
+      setError('');
+      setSearchResults(cached);
+      setLastSearchedQuery(raw);
+      return;
+    }
+
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+    }
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = null;
+      void runTrackSearch(raw);
+    }, 260);
+
+    return () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
+  }, [importQueryOrUrl, mode, isOpen]);
 
   if (!isOpen) return null;
   const accent = ACCENT_THEMES[accentPreset];
@@ -319,39 +463,18 @@ export function CreateMusicModal({
     setStatusNote('');
 
     if (!/^https?:\/\//i.test(raw)) {
-      // Search engine mode
-      setSearchingTracks(true);
-      setSearchResults([]);
-      try {
-        const resp = await fetch('/api/search-tracks', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ query: raw }),
-        });
-        const parsed = await parseJsonSafe<{
-          items?: SearchTrackCandidate[];
-        }>(resp, 'Не удалось выполнить поиск треков');
-        if (!parsed.ok || !parsed.data || !Array.isArray(parsed.data.items)) {
-          throw new Error(parsed.errorMessage || 'Не удалось выполнить поиск треков');
-        }
-        const items = parsed.data.items;
-        setSearchResults(items);
-        if (items.length === 0) {
-          setStatusNote('Ничего не найдено по этому запросу. Попробуйте указать исполнителя и название.');
-        } else {
-          setStatusNote(
-            `Найдено ${items.length} вариант(ов): послушайте превью и нажмите «Выбрать» нужный трек.`
-          );
-        }
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Ошибка поиска треков');
-      } finally {
-        setSearchingTracks(false);
+      if (raw.length < 2) {
+        setError('Введите минимум 2 символа для поиска трека или артиста');
+        return;
       }
+      skipNextDebounceRef.current = true;
+      cancelActiveSearch();
+      await runTrackSearch(raw, lastSearchedQuery.toLowerCase() === raw.toLowerCase());
       return;
     }
 
     // Direct URL import mode
+    cancelActiveSearch();
     setImportingLink(true);
     setNeedsAudioResolve(false);
     setSearchResults([]);
@@ -806,7 +929,11 @@ export function CreateMusicModal({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-5 space-y-5">
+        <form
+          id="create-music-form"
+          onSubmit={handleSubmit}
+          className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-5 space-y-5"
+        >
           {/* 3-Mode Segmented Control */}
           <div className="grid grid-cols-3 gap-1 p-1 bg-[#0a0a0a] border border-white/10 rounded-xl">
             <button
@@ -1108,31 +1235,56 @@ export function CreateMusicModal({
               ) : (
                 <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2 text-xs text-zinc-400">
-                    <span className="truncate">Введите название трека или вставьте ссылку</span>
-                    {importedPlatform && (
+                    <span className="truncate">Введите название трека, артиста или ссылку</span>
+                    {importedPlatform ? (
                       <span className="text-sky-400 shrink-0">
                         {PLATFORM_LABELS[importedPlatform] || importedPlatform}
                       </span>
-                    )}
+                    ) : searchingTracks ? (
+                      <span className="text-sky-400 shrink-0 flex items-center gap-1.5">
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        Ищем...
+                      </span>
+                    ) : null}
                   </div>
                   <div className="flex flex-col sm:flex-row gap-2">
-                    <input
-                      type="text"
-                      value={importQueryOrUrl}
-                      onChange={(e) => setImportQueryOrUrl(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          void handleSearchOrLinkAction();
-                        }
-                      }}
-                      placeholder="Miyagi Minor или https://music.yandex.ru/..."
-                      className="flex-1 min-w-0 bg-[#0a0a0a] border border-white/10 rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-sky-400"
-                    />
+                    <div className="relative flex-1 min-w-0">
+                      <input
+                        type="text"
+                        value={importQueryOrUrl}
+                        onChange={(e) => setImportQueryOrUrl(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleSearchOrLinkAction();
+                          }
+                        }}
+                        placeholder="Unki, Miyagi или https://music.yandex.ru/..."
+                        className="w-full min-w-0 bg-[#0a0a0a] border border-white/10 rounded-xl pl-3.5 pr-9 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-sky-400"
+                      />
+                      {importQueryOrUrl && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            cancelActiveSearch();
+                            setImportQueryOrUrl('');
+                            setSearchResults([]);
+                            setLastSearchedQuery('');
+                            setStatusNote('');
+                            setError('');
+                            setSearchingTracks(false);
+                          }}
+                          aria-label="Очистить поиск"
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 w-6 h-6 flex items-center justify-center rounded-md text-zinc-500 hover:text-zinc-200 transition-colors"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
                     <button
                       type="button"
                       onClick={() => void handleSearchOrLinkAction()}
-                      disabled={importingLink || searchingTracks}
+                      disabled={importingLink}
                       className={`px-4 py-2.5 rounded-xl text-xs whitespace-nowrap shrink-0 flex items-center justify-center gap-2 disabled:opacity-60 ${accent.button}`}
                     >
                       {(importingLink || searchingTracks) ? (
@@ -1145,15 +1297,27 @@ export function CreateMusicModal({
                   </div>
 
                   {searchResults.length > 0 && (
-                    <div className="space-y-1.5">
-                      <p className="text-[11px] text-zinc-400">
-                        Нажмите play для прослушивания и выберите подходящий трек:
-                      </p>
-                      <div className="max-h-60 overflow-y-auto rounded-xl border border-white/10 bg-[#0a0a0a] divide-y divide-white/5">
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+                        <span className="truncate">
+                          Найдено <span className="text-zinc-100">{searchResults.length}</span> трек(ов)
+                          {lastSearchedQuery ? ` по «${lastSearchedQuery}»` : ''}
+                        </span>
+                        <span className="shrink-0 text-zinc-500">Нажмите play или выберите</span>
+                      </div>
+                      <div
+                        className={`max-h-[42vh] sm:max-h-72 overflow-y-auto rounded-xl border border-white/10 bg-[#0a0a0a] divide-y divide-white/5 transition-opacity ${
+                          searchingTracks ? 'opacity-70' : 'opacity-100'
+                        }`}
+                      >
                         {searchResults.map((cand) => {
                           const isSelected = audioUrl === cand.audioUrl;
                           const isPreviewPlaying = previewPlayingId === cand.id;
                           const isPreviewBusy = previewLoadingId === cand.id;
+                          const sourceLabel =
+                            cand.id.startsWith('au_')
+                              ? 'Audius'
+                              : PLATFORM_LABELS[cand.sourceType] || 'Каталог';
                           return (
                             <div
                               key={cand.id}
@@ -1184,6 +1348,8 @@ export function CreateMusicModal({
                                 <img
                                   src={cand.coverUrl}
                                   alt={cand.title}
+                                  loading="lazy"
+                                  referrerPolicy="no-referrer"
                                   className="w-10 h-10 rounded-lg object-cover shrink-0 bg-zinc-900"
                                 />
                               ) : (
@@ -1195,7 +1361,7 @@ export function CreateMusicModal({
                               <div className="min-w-0 flex-1">
                                 <p className="text-xs text-zinc-100 truncate">{cand.title}</p>
                                 <p className="text-[11px] text-zinc-400 truncate">
-                                  {cand.artist} · {formatDurationCompact(cand.durationSec)}
+                                  {cand.artist} · {formatDurationCompact(cand.durationSec)} · {sourceLabel}
                                 </p>
                               </div>
 
@@ -1393,14 +1559,17 @@ export function CreateMusicModal({
             </div>
           )}
 
-          {error && <p className="text-xs text-rose-400 leading-relaxed">{error}</p>}
+        </form>
 
-          <div className="flex items-center justify-end gap-3 pt-3 pb-4 sm:pb-1">
+        <div className="shrink-0 border-t border-white/10 bg-black px-4 sm:px-6 py-3.5 space-y-2.5">
+          {error && <p className="text-xs text-rose-400 leading-relaxed">{error}</p>}
+          <div className="flex items-center justify-end gap-3">
             <button
               type="button"
               disabled={bulkRunning || saving}
               onClick={() => {
                 stopPreview();
+                cancelActiveSearch();
                 onClose();
               }}
               className="px-4 py-2.5 rounded-xl text-xs sm:text-sm text-zinc-400 hover:text-zinc-200 transition-colors disabled:opacity-40"
@@ -1409,6 +1578,7 @@ export function CreateMusicModal({
             </button>
             <button
               type="submit"
+              form="create-music-form"
               disabled={saving || bulkRunning || uploadingCover || uploadingAudio}
               className={`px-5 py-2.5 rounded-xl text-xs sm:text-sm flex items-center gap-2 disabled:opacity-60 ${accent.button}`}
             >
@@ -1418,7 +1588,7 @@ export function CreateMusicModal({
                 : 'Сохранить трек'}
             </button>
           </div>
-        </form>
+        </div>
       </div>
     </div>
   );

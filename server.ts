@@ -445,58 +445,76 @@ function decodeHtmlEntities(str: string): string {
 
 let cachedScClientId = '';
 let cachedScClientIdAt = 0;
+let scClientIdInFlight: Promise<string> | null = null;
 
 async function ensureSoundCloudClientId(htmlHint?: string, forceRefresh = false): Promise<string> {
   if (!forceRefresh && cachedScClientId && Date.now() - cachedScClientIdAt < 6 * 3600 * 1000) {
     return cachedScClientId;
   }
-  const inspectHtml = async (html: string): Promise<string> => {
-    const inlineMatch = html.match(/"client_id":"([a-zA-Z0-9]{20,40})"/);
-    if (inlineMatch?.[1]) return inlineMatch[1];
-    const scriptMatches = Array.from(
-      html.matchAll(/src="(https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js)"/g)
-    ).map((m) => m[1]);
-    for (const jsUrl of scriptMatches.slice(-4)) {
-      try {
-        const jsResp = await fetch(jsUrl, { signal: AbortSignal.timeout(4000) });
-        if (!jsResp.ok) continue;
-        const js = await jsResp.text();
-        const cidMatch = js.match(/client_id\s*:\s*"([a-zA-Z0-9]{20,40})"/);
-        if (cidMatch?.[1]) return cidMatch[1];
-      } catch {
-        // Ignore script fetch failure
-      }
-    }
-    return '';
-  };
-
-  if (htmlHint) {
-    const found = await inspectHtml(htmlHint);
-    if (found) {
-      cachedScClientId = found;
-      cachedScClientIdAt = Date.now();
-      return cachedScClientId;
-    }
+  if (!forceRefresh && !htmlHint && scClientIdInFlight) {
+    return scClientIdInFlight;
   }
 
-  try {
-    const pageResp = await fetch('https://soundcloud.com/discover', {
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-      signal: AbortSignal.timeout(4500),
-    });
-    if (pageResp.ok) {
-      const html = await pageResp.text();
-      const found = await inspectHtml(html);
+  const runLookup = async (): Promise<string> => {
+    const inspectHtml = async (html: string): Promise<string> => {
+      const inlineMatch = html.match(/"client_id":"([a-zA-Z0-9]{20,40})"/);
+      if (inlineMatch?.[1]) return inlineMatch[1];
+      const scriptMatches = Array.from(
+        html.matchAll(/src="(https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js)"/g)
+      ).map((m) => m[1]);
+      if (scriptMatches.length === 0) return '';
+      try {
+        return await Promise.any(
+          scriptMatches.slice(-6).map(async (jsUrl) => {
+            const jsResp = await fetch(jsUrl, { signal: AbortSignal.timeout(2500) });
+            if (!jsResp.ok) throw new Error('bad status');
+            const js = await jsResp.text();
+            const cidMatch = js.match(/client_id\s*:\s*"([a-zA-Z0-9]{20,40})"/);
+            if (cidMatch?.[1]) return cidMatch[1];
+            throw new Error('no client_id');
+          })
+        );
+      } catch {
+        return '';
+      }
+    };
+
+    if (htmlHint) {
+      const found = await inspectHtml(htmlHint);
       if (found) {
         cachedScClientId = found;
         cachedScClientIdAt = Date.now();
         return cachedScClientId;
       }
     }
-  } catch {
-    // Non-fatal
+
+    try {
+      const pageResp = await fetch('https://soundcloud.com', {
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(2800),
+      });
+      if (pageResp.ok) {
+        const html = await pageResp.text();
+        const found = await inspectHtml(html);
+        if (found) {
+          cachedScClientId = found;
+          cachedScClientIdAt = Date.now();
+          return cachedScClientId;
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+    return cachedScClientId;
+  };
+
+  if (!htmlHint && !forceRefresh) {
+    scClientIdInFlight = runLookup().finally(() => {
+      scClientIdInFlight = null;
+    });
+    return scClientIdInFlight;
   }
-  return cachedScClientId;
+  return runLookup();
 }
 
 async function getSoundCloudClientId(htmlHint?: string): Promise<string> {
@@ -531,6 +549,7 @@ interface ScApiTrackItem {
   artwork_url?: string | null;
   permalink_url?: string;
   track_authorization?: string;
+  playback_count?: number;
   user?: { username?: string; avatar_url?: string | null };
   media?: {
     transcodings?: Array<{
@@ -544,21 +563,75 @@ interface ScApiTrackItem {
 
 const scTrackMetaCache = new Map<string, { item: ScApiTrackItem; cachedAt: number }>();
 
+function mapScItemsToCandidates(list: ScApiTrackItem[], limitCount: number): ResolvedTrackCandidate[] {
+  const playable = list.filter((t) => {
+    if (!t?.id || !t.title) return false;
+    const trans = t.media?.transcodings || [];
+    return trans.some(
+      (tr) =>
+        !tr.snipped &&
+        tr.url &&
+        (tr.format?.protocol === 'progressive' ||
+          tr.format?.mime_type?.includes('mp4') ||
+          tr.format?.mime_type?.includes('mpeg'))
+    );
+  });
+  const fallbackPool =
+    playable.length > 0
+      ? playable
+      : list.filter((t) => t?.id && t.title && (t.media?.transcodings?.length || 0) > 0);
+
+  const sorted = [...fallbackPool].sort((a, b) => {
+    const aFull = (a.full_duration || a.duration || 0) >= 45_000 ? 1 : 0;
+    const bFull = (b.full_duration || b.duration || 0) >= 45_000 ? 1 : 0;
+    if (bFull !== aFull) return bFull - aFull;
+    return (b.playback_count || 0) - (a.playback_count || 0);
+  });
+
+  const out: ResolvedTrackCandidate[] = [];
+  for (const item of sorted.slice(0, limitCount)) {
+    const idStr = String(item.id);
+    scTrackMetaCache.set(idStr, { item, cachedAt: Date.now() });
+    if (scTrackMetaCache.size > 800) {
+      const oldest = scTrackMetaCache.keys().next().value;
+      if (oldest) scTrackMetaCache.delete(oldest);
+    }
+    const ms = item.full_duration || item.duration || 180_000;
+    const durationSec = Math.min(7200, Math.max(15, Math.round(ms / 1000)));
+    const cover =
+      upgradeScArtworkUrl(item.artwork_url) ||
+      upgradeScArtworkUrl(item.user?.avatar_url);
+
+    out.push({
+      id: `sc_${idStr}`,
+      title: decodeHtmlEntities(String(item.title || '')).slice(0, 140),
+      artist: decodeHtmlEntities(String(item.user?.username || 'SoundCloud Artist')).slice(0, 140),
+      durationSec,
+      coverUrl: cover,
+      audioUrl: `/api/stream-sc/${idStr}`,
+      sourceType: 'soundcloud',
+      ...(item.permalink_url ? { trackUrl: item.permalink_url } : {}),
+    });
+  }
+  return out;
+}
+
 async function searchSoundCloudTracks(
   searchQuery: string,
-  limitCount = 6
+  limitCount = 20
 ): Promise<ResolvedTrackCandidate[]> {
   const cleanQuery = searchQuery.trim().slice(0, 120);
   if (!cleanQuery) return [];
   let cid = await ensureSoundCloudClientId();
   if (!cid) return [];
 
+  const reqLimit = Math.min(50, Math.max(6, limitCount));
   const runSearch = async (clientId: string) =>
     fetch(
-      `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(cleanQuery)}&client_id=${encodeURIComponent(clientId)}&limit=${Math.min(15, Math.max(4, limitCount + 4))}`,
+      `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(cleanQuery)}&client_id=${encodeURIComponent(clientId)}&limit=${reqLimit}`,
       {
         headers: { 'User-Agent': 'Mozilla/5.0' },
-        signal: AbortSignal.timeout(5500),
+        signal: AbortSignal.timeout(3500),
       }
     );
 
@@ -572,51 +645,188 @@ async function searchSoundCloudTracks(
   try {
     const json = (await resp.json()) as { collection?: ScApiTrackItem[] };
     const list = Array.isArray(json.collection) ? json.collection : [];
-    const playable = list.filter((t) => {
-      if (!t?.id || !t.title) return false;
-      const trans = t.media?.transcodings || [];
-      return trans.some(
-        (tr) =>
-          !tr.snipped &&
-          tr.url &&
-          (tr.format?.protocol === 'progressive' ||
-            tr.format?.mime_type?.includes('mp4') ||
-            tr.format?.mime_type?.includes('mpeg'))
-      );
-    });
-    const fallbackPool = playable.length > 0 ? playable : list.filter((t) => t?.id && t.title && (t.media?.transcodings?.length || 0) > 0);
+    return mapScItemsToCandidates(list, limitCount);
+  } catch {
+    return [];
+  }
+}
 
-    // Sort full-length tracks (>45s) ahead of short clips
-    const sorted = [...fallbackPool].sort((a, b) => {
-      const aFull = (a.full_duration || a.duration || 0) >= 45_000 ? 1 : 0;
-      const bFull = (b.full_duration || b.duration || 0) >= 45_000 ? 1 : 0;
-      return bFull - aFull;
-    });
+async function searchSoundCloudCatalogWide(
+  searchQuery: string
+): Promise<ResolvedTrackCandidate[]> {
+  const cleanQuery = searchQuery.trim().slice(0, 120);
+  if (!cleanQuery) return [];
+  let cid = await ensureSoundCloudClientId();
+  if (!cid) return [];
 
-    const out: ResolvedTrackCandidate[] = [];
-    for (const item of sorted.slice(0, limitCount)) {
-      const idStr = String(item.id);
-      scTrackMetaCache.set(idStr, { item, cachedAt: Date.now() });
-      if (scTrackMetaCache.size > 400) {
-        const oldest = scTrackMetaCache.keys().next().value;
-        if (oldest) scTrackMetaCache.delete(oldest);
+  const fetchJson = async (url: string): Promise<Record<string, unknown> | null> => {
+    const resp = await fetch(url, {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(3200),
+    }).catch(() => null);
+    if (resp && (resp.status === 401 || resp.status === 403)) {
+      cid = await ensureSoundCloudClientId(undefined, true);
+      return null;
+    }
+    if (!resp?.ok) return null;
+    return (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+  };
+
+  // Run 2 track pages (up to 100 tracks) + artist user search in parallel
+  let [p1, p2, usersJson] = await Promise.all([
+    fetchJson(
+      `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(cleanQuery)}&client_id=${encodeURIComponent(cid)}&limit=50`
+    ),
+    fetchJson(
+      `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(cleanQuery)}&client_id=${encodeURIComponent(cid)}&limit=50&offset=50`
+    ),
+    fetchJson(
+      `https://api-v2.soundcloud.com/search/users?q=${encodeURIComponent(cleanQuery)}&client_id=${encodeURIComponent(cid)}&limit=4`
+    ),
+  ]);
+
+  if (!p1 && cid) {
+    [p1, p2, usersJson] = await Promise.all([
+      fetchJson(
+        `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(cleanQuery)}&client_id=${encodeURIComponent(cid)}&limit=50`
+      ),
+      fetchJson(
+        `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(cleanQuery)}&client_id=${encodeURIComponent(cid)}&limit=50&offset=50`
+      ),
+      fetchJson(
+        `https://api-v2.soundcloud.com/search/users?q=${encodeURIComponent(cleanQuery)}&client_id=${encodeURIComponent(cid)}&limit=4`
+      ),
+    ]);
+  }
+
+  const allScItems: ScApiTrackItem[] = [];
+  if (Array.isArray(p1?.collection)) allScItems.push(...(p1.collection as ScApiTrackItem[]));
+  if (Array.isArray(p2?.collection)) allScItems.push(...(p2.collection as ScApiTrackItem[]));
+
+  // Pull full artist discographies for matching SoundCloud artists (up to top 2 matching profiles)
+  const usersList = Array.isArray(usersJson?.collection)
+    ? (usersJson.collection as Array<{ id?: number; username?: string; track_count?: number }>)
+    : [];
+  const lowerQ = cleanQuery.toLowerCase();
+  const matchingUsers = usersList
+    .filter((u) => {
+      if (!u?.id || (u.track_count || 0) < 2) return false;
+      const uname = (u.username || '').toLowerCase();
+      return uname.includes(lowerQ) || lowerQ.includes(uname);
+    })
+    .slice(0, 2);
+
+  if (matchingUsers.length > 0 && cid) {
+    const userTrackPages = await Promise.all(
+      matchingUsers.map((u) =>
+        fetchJson(
+          `https://api-v2.soundcloud.com/users/${u.id}/tracks?client_id=${encodeURIComponent(cid)}&limit=80`
+        )
+      )
+    );
+    for (const page of userTrackPages) {
+      if (Array.isArray(page?.collection)) {
+        allScItems.push(...(page.collection as ScApiTrackItem[]));
       }
-      const ms = item.full_duration || item.duration || 180_000;
-      const durationSec = Math.min(7200, Math.max(15, Math.round(ms / 1000)));
-      const cover =
-        upgradeScArtworkUrl(item.artwork_url) ||
-        upgradeScArtworkUrl(item.user?.avatar_url);
+    }
+  }
 
-      out.push({
-        id: `sc_${idStr}`,
-        title: decodeHtmlEntities(String(item.title || '')).slice(0, 140),
-        artist: decodeHtmlEntities(String(item.user?.username || 'SoundCloud Artist')).slice(0, 140),
-        durationSec,
-        coverUrl: cover,
-        audioUrl: `/api/stream-sc/${idStr}`,
-        sourceType: 'soundcloud',
-        ...(item.permalink_url ? { trackUrl: item.permalink_url } : {}),
-      });
+  // Deduplicate by SoundCloud numeric ID before mapping
+  const uniqueById = new Map<number, ScApiTrackItem>();
+  for (const item of allScItems) {
+    if (item?.id && !uniqueById.has(item.id)) {
+      uniqueById.set(item.id, item);
+    }
+  }
+  return mapScItemsToCandidates(Array.from(uniqueById.values()), 140);
+}
+
+function parseClockDurationToSec(rawText?: string): number {
+  if (!rawText) return 180;
+  const parts = rawText.trim().split(':').map((p) => parseInt(p, 10));
+  if (parts.some((n) => Number.isNaN(n) || n < 0)) return 180;
+  if (parts.length === 2) return Math.min(7200, Math.max(15, parts[0] * 60 + parts[1]));
+  if (parts.length === 3) return Math.min(7200, Math.max(15, parts[0] * 3600 + parts[1] * 60 + parts[2]));
+  return 180;
+}
+
+async function searchYouTubeTrackList(
+  searchQuery: string,
+  limitCount = 24
+): Promise<ResolvedTrackCandidate[]> {
+  const cleanQuery = searchQuery.trim().slice(0, 120);
+  if (!cleanQuery) return [];
+  try {
+    const resp = await fetch(
+      `https://www.youtube.com/results?search_query=${encodeURIComponent(`${cleanQuery} audio`)}&sp=EgIQAQ%253D%253D`,
+      {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.8',
+        },
+        signal: AbortSignal.timeout(3000),
+      }
+    );
+    if (!resp.ok) return [];
+    const html = await resp.text();
+    const match = html.match(/var ytInitialData\s*=\s*(\{.+?\});<\/script>/);
+    if (!match?.[1]) return [];
+    const data = JSON.parse(match[1]) as {
+      contents?: {
+        twoColumnSearchResultsRenderer?: {
+          primaryContents?: {
+            sectionListRenderer?: {
+              contents?: Array<{
+                itemSectionRenderer?: {
+                  contents?: Array<{
+                    videoRenderer?: {
+                      videoId?: string;
+                      title?: { runs?: Array<{ text?: string }>; simpleText?: string };
+                      ownerText?: { runs?: Array<{ text?: string }> };
+                      lengthText?: { simpleText?: string };
+                    };
+                  }>;
+                };
+              }>;
+            };
+          };
+        };
+      };
+    };
+
+    const sections =
+      data?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
+    const out: ResolvedTrackCandidate[] = [];
+    for (const sec of sections) {
+      const items = sec?.itemSectionRenderer?.contents || [];
+      for (const item of items) {
+        const vr = item.videoRenderer;
+        if (!vr?.videoId || !/^[a-zA-Z0-9_-]{11}$/.test(vr.videoId)) continue;
+        const rawTitle =
+          vr.title?.runs?.map((r) => r.text || '').join('') || vr.title?.simpleText || '';
+        const cleanTitle = decodeHtmlEntities(rawTitle).trim();
+        if (!cleanTitle) continue;
+        const durationSec = parseClockDurationToSec(vr.lengthText?.simpleText);
+        // Skip ultra-long mixes > 20 mins in single-track search
+        if (durationSec > 1200) continue;
+        const channelName = decodeHtmlEntities(
+          vr.ownerText?.runs?.map((r) => r.text || '').join('') || 'YouTube'
+        )
+          .replace(/\s*-\s*Topic$/i, '')
+          .trim();
+
+        out.push({
+          id: `yt_${vr.videoId}`,
+          title: cleanTitle.slice(0, 140),
+          artist: (channelName || 'YouTube').slice(0, 140),
+          durationSec,
+          coverUrl: `https://i.ytimg.com/vi/${vr.videoId}/hqdefault.jpg`,
+          audioUrl: `/api/stream-youtube/${vr.videoId}`,
+          sourceType: 'youtube',
+          youtubeId: vr.videoId,
+        });
+        if (out.length >= limitCount) return out;
+      }
     }
     return out;
   } catch {
@@ -626,14 +836,14 @@ async function searchSoundCloudTracks(
 
 async function searchAudiusTracks(
   searchQuery: string,
-  limitCount = 4
+  limitCount = 20
 ): Promise<ResolvedTrackCandidate[]> {
   const cleanQuery = searchQuery.trim().slice(0, 120);
   if (!cleanQuery) return [];
   try {
     const resp = await fetch(
       `https://discoveryprovider.audius.co/v1/tracks/search?query=${encodeURIComponent(cleanQuery)}&app_name=monq`,
-      { signal: AbortSignal.timeout(4500) }
+      { signal: AbortSignal.timeout(3000) }
     );
     if (!resp.ok) return [];
     const json = (await resp.json()) as {
@@ -1321,6 +1531,14 @@ async function handleTrackImportRequest(req: express.Request, res: express.Respo
 app.post('/api/import-track', handleTrackImportRequest);
 app.post('/api/import-youtube', handleTrackImportRequest);
 
+type SearchTrackResponseItem = ResolvedTrackCandidate & {
+  genre: string;
+  mood: string;
+  bpm: number;
+};
+
+const searchResultsCache = new Map<string, { items: SearchTrackResponseItem[]; cachedAt: number }>();
+
 app.post('/api/search-tracks', async (req, res) => {
   const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim().slice(0, 120) : '';
   if (rawQuery.length < 2) {
@@ -1328,51 +1546,100 @@ app.post('/api/search-tracks', async (req, res) => {
     return;
   }
 
+  const cacheKey = rawQuery.toLowerCase();
+  const cached = searchResultsCache.get(cacheKey);
+  if (cached && Date.now() - cached.cachedAt < 5 * 60 * 1000) {
+    res.json({ items: cached.items });
+    return;
+  }
+
   try {
-    const [scResults, dzResults] = await Promise.all([
-      searchSoundCloudTracks(rawQuery, 8),
-      fetchDeezerMetaMatches(rawQuery, 6),
+    let scResults: ResolvedTrackCandidate[] = [];
+    let ytResults: ResolvedTrackCandidate[] = [];
+    let audiusResults: ResolvedTrackCandidate[] = [];
+    let dzResults: Awaited<ReturnType<typeof fetchDeezerMetaMatches>> = [];
+
+    const gatherPromise = Promise.allSettled([
+      searchSoundCloudCatalogWide(rawQuery).then((r) => {
+        scResults = r;
+      }),
+      searchYouTubeTrackList(rawQuery, 24).then((r) => {
+        ytResults = r;
+      }),
+      searchAudiusTracks(rawQuery, 20).then((r) => {
+        audiusResults = r;
+      }),
+      fetchDeezerMetaMatches(rawQuery, 25).then((r) => {
+        dzResults = r;
+      }),
     ]);
 
-    let items: Array<ResolvedTrackCandidate & { genre: string; mood: string; bpm: number }> = [];
+    // Hard 5.2s cap so Vercel serverless never exceeds its 10s limit
+    await Promise.race([
+      gatherPromise,
+      new Promise<void>((resolve) => setTimeout(resolve, 5200)),
+    ]);
 
-    if (scResults.length > 0) {
-      items = scResults.map((sc, idx) => {
-        // Match best artwork from Deezer if SoundCloud artwork is missing
-        const lowerScTitle = sc.title.toLowerCase();
-        const dzMatch =
-          dzResults.find((d) => lowerScTitle.includes(d.title.toLowerCase())) || dzResults[idx];
-        const coverUrl = sc.coverUrl || dzMatch?.coverUrl || '';
-        const inferred = inferGenreFromTitle(`${sc.artist} ${sc.title}`);
-        return {
-          ...sc,
+    const dzByTitle = new Map<string, string>();
+    for (const d of dzResults) {
+      if (d.coverUrl) {
+        dzByTitle.set(d.title.toLowerCase().trim(), d.coverUrl);
+      }
+    }
+
+    const qLower = cacheKey;
+    const qTokens = qLower.split(/\s+/).filter((t: string) => t.length >= 2);
+    const seenIds = new Set<string>();
+    const seenArtistTitle = new Set<string>();
+
+    const mergedPool: Array<{ item: SearchTrackResponseItem; score: number }> = [];
+
+    const pushCandidate = (cand: ResolvedTrackCandidate, baseScore: number) => {
+      if (!cand.id || !cand.title || seenIds.has(cand.id)) return;
+      seenIds.add(cand.id);
+
+      const normTitle = cand.title.toLowerCase().replace(/\s+/g, ' ').trim();
+      const normArtist = cand.artist.toLowerCase().replace(/\s+/g, ' ').trim();
+      const dedupeKey = `${normArtist}::${normTitle}`;
+      if (seenArtistTitle.has(dedupeKey)) return;
+      seenArtistTitle.add(dedupeKey);
+
+      const coverUrl = cand.coverUrl || dzByTitle.get(normTitle) || '';
+      const inferred = inferGenreFromTitle(`${cand.artist} ${cand.title}`);
+
+      let score = baseScore;
+      if (normArtist === qLower) score += 120;
+      else if (normArtist.includes(qLower)) score += 75;
+      if (normTitle === qLower) score += 110;
+      else if (normTitle.includes(qLower)) score += 60;
+      for (const tok of qTokens) {
+        if (normArtist.includes(tok) || normTitle.includes(tok)) score += 18;
+      }
+      if (cand.durationSec >= 45) score += 45;
+      else score -= 30;
+      if (coverUrl) score += 12;
+
+      mergedPool.push({
+        score,
+        item: {
+          ...cand,
           coverUrl,
           genre: inferred.genre,
           mood: inferred.mood,
           bpm: inferred.bpm,
-        };
+        },
       });
-    } else {
-      const audiusResults = await searchAudiusTracks(rawQuery, 6);
-      items = audiusResults.map((au, idx) => {
-        const inferred = inferGenreFromTitle(`${au.artist} ${au.title}`);
-        return {
-          ...au,
-          coverUrl: au.coverUrl || dzResults[idx]?.coverUrl || '',
-          genre: inferred.genre,
-          mood: inferred.mood,
-          bpm: inferred.bpm,
-        };
-      });
-    }
+    };
 
-    if (items.length === 0 && dzResults.length > 0) {
-      items = dzResults
-        .filter((d) => d.previewUrl)
-        .slice(0, 5)
-        .map((d, i) => {
-          const inferred = inferGenreFromTitle(`${d.artist} ${d.title}`);
-          return {
+    scResults.forEach((sc) => pushCandidate(sc, 35));
+    audiusResults.forEach((au) => pushCandidate(au, 25));
+    ytResults.forEach((yt) => pushCandidate(yt, 15));
+
+    if (mergedPool.length < 15 && dzResults.length > 0) {
+      dzResults.forEach((d, i) => {
+        if (!d.previewUrl) return;
+        pushCandidate(
+          {
             id: `dz_${Date.now()}_${i}`,
             title: d.title,
             artist: d.artist,
@@ -1380,11 +1647,23 @@ app.post('/api/search-tracks', async (req, res) => {
             coverUrl: d.coverUrl,
             audioUrl: d.previewUrl,
             sourceType: 'catalog',
-            genre: inferred.genre,
-            mood: inferred.mood,
-            bpm: inferred.bpm,
-          };
-        });
+          },
+          5
+        );
+      });
+    }
+
+    const items = mergedPool
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 150)
+      .map((entry) => entry.item);
+
+    if (items.length > 0) {
+      if (searchResultsCache.size >= 120) {
+        const oldest = searchResultsCache.keys().next().value;
+        if (oldest) searchResultsCache.delete(oldest);
+      }
+      searchResultsCache.set(cacheKey, { items, cachedAt: Date.now() });
     }
 
     res.json({ items });
