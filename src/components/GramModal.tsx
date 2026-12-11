@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Check, ExternalLink, Loader2, ShieldCheck, Sparkles, Star, X } from 'lucide-react';
 import { ACCENT_THEMES, AccentPreset, Playlist, Track } from '../types';
+import { parseJsonSafe } from '../utils/api';
 
 interface StarsInvoiceClient {
   invoiceId: string;
@@ -140,9 +141,9 @@ export function GramModal({
       }),
     })
       .then(async (res) => {
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Не удалось создать счёт на оплату Звёздами');
-        if (!cancelled) setInvoice(data as StarsInvoiceClient);
+        const parsed = await parseJsonSafe<StarsInvoiceClient>(res, 'Не удалось создать счёт на оплату Звёздами');
+        if (!parsed.ok || !parsed.data) throw new Error(parsed.errorMessage);
+        if (!cancelled) setInvoice(parsed.data);
       })
       .catch((err) => {
         if (!cancelled) {
@@ -166,13 +167,14 @@ export function GramModal({
           : `/api/payment/check/${encodeURIComponent(invoiceId)}`;
       try {
         const res = await fetch(endpoint);
-        if (!res.ok) return false;
-        const data = (await res.json()) as {
+        const parsed = await parseJsonSafe<{
           paid?: boolean;
           status?: string;
           txHash?: string;
           amountStars?: number;
-        };
+        }>(res);
+        if (!parsed.ok || !parsed.data) return false;
+        const data = parsed.data;
         if (data.paid && data.txHash) {
           await handleConfirmInvoice(data.txHash, data.amountStars);
           return true;
@@ -258,11 +260,11 @@ export function GramModal({
           amountStars: parsedStars,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Не удалось создать счёт Telegram Stars');
+      const parsed = await parseJsonSafe<StarsInvoiceClient>(res, 'Не удалось создать счёт Telegram Stars');
+      if (!parsed.ok || !parsed.data) {
+        throw new Error(parsed.errorMessage);
       }
-      const created = data as StarsInvoiceClient;
+      const created = parsed.data;
       setInvoice(created);
       openNativeStarsCheckout(created);
     } catch (err) {
@@ -352,7 +354,7 @@ export function GramModal({
                 onClick={onRequireAuth}
                 className={`w-full py-3 px-4 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 ${accent.button}`}
               >
-                Войти через Telegram и оплатить {MONQ_PLUS_STARS} звёзд
+                Подключить профиль и оплатить {MONQ_PLUS_STARS} звёзд
               </button>
             ) : creatingInvoice ? (
               <div className="py-4 flex items-center justify-center gap-2 text-xs text-zinc-400">

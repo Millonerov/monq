@@ -7,6 +7,7 @@ import {
   VALIDATION_LIMITS,
   WALLPAPER_PRESETS,
 } from '../types';
+import { compressImageFileToDataUrl, parseJsonSafe } from '../utils/api';
 
 interface CustomizationModalProps {
   isOpen: boolean;
@@ -75,21 +76,36 @@ export function CustomizationModal({
       const formData = new FormData();
       formData.append('image', file);
       const resp = await fetch('/api/upload-image', { method: 'POST', body: formData });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Ошибка загрузки изображения');
+      const parsed = await parseJsonSafe<{ imageUrl?: string }>(resp, 'Ошибка загрузки изображения');
+      const finalUrl =
+        parsed.ok && parsed.data?.imageUrl
+          ? String(parsed.data.imageUrl)
+          : await compressImageFileToDataUrl(file, 1280, 0.82);
+
       if (target === 'wallpaper') {
-        const nextUrl = String(data.imageUrl || '');
-        setWallpaperUrl(nextUrl);
-        if (nextUrl) {
+        setWallpaperUrl(finalUrl);
+        if (finalUrl) {
           setGalleryWallpapers((prev) =>
-            [nextUrl, ...prev.filter((u) => u !== nextUrl)].slice(0, 20)
+            [finalUrl, ...prev.filter((u) => u !== finalUrl)].slice(0, 20)
           );
         }
       } else {
-        setAvatarUrl(data.imageUrl);
+        setAvatarUrl(finalUrl);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Ошибка загрузки');
+      try {
+        const finalUrl = await compressImageFileToDataUrl(file, 1280, 0.82);
+        if (target === 'wallpaper') {
+          setWallpaperUrl(finalUrl);
+          setGalleryWallpapers((prev) =>
+            [finalUrl, ...prev.filter((u) => u !== finalUrl)].slice(0, 20)
+          );
+        } else {
+          setAvatarUrl(finalUrl);
+        }
+      } catch {
+        setError(err instanceof Error ? err.message : 'Ошибка загрузки');
+      }
     } finally {
       setUploading(false);
     }

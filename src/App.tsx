@@ -3,7 +3,6 @@ import type React from 'react';
 import {
   User as FirebaseUser,
   onAuthStateChanged,
-  signOut,
 } from 'firebase/auth';
 import {
   collection,
@@ -89,7 +88,7 @@ import {
 } from './types';
 import {
   AccountWorkspace,
-  clearTgSessionLocal,
+  getOrCreateAutoWebUid,
   ManualTelegramSession,
   readAccountWorkspaceLocal,
   readPublicCatalogLocal,
@@ -102,6 +101,7 @@ import {
   writeTgSessionLocal,
   writeTrackCommentsLocal,
 } from './utils/accountStore';
+import { parseJsonSafe } from './utils/api';
 import { checkCommentAntiSpam } from './utils/antiSpam';
 import {
   CrossfadeSec,
@@ -159,7 +159,7 @@ function MonqWorkspace() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [authUser, setAuthUser] = useState<FirebaseUser | null>(null);
-  const [authReady, setAuthReady] = useState(false);
+  const [autoWebUid] = useState<string>(() => getOrCreateAutoWebUid());
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [manualTgSession, setManualTgSession] = useState<ManualTelegramSession | null>(() =>
     readTgSessionLocal()
@@ -387,7 +387,6 @@ function MonqWorkspace() {
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
       setAuthUser(user);
-      setAuthReady(true);
     });
     return unsub;
   }, []);
@@ -396,8 +395,8 @@ function MonqWorkspace() {
     if (detectedTgUser?.id) return `tg_${detectedTgUser.id}`;
     if (manualTgSession?.uid) return manualTgSession.uid;
     if (authUser?.uid) return authUser.uid;
-    return '';
-  }, [detectedTgUser?.id, manualTgSession?.uid, authUser?.uid]);
+    return autoWebUid;
+  }, [detectedTgUser?.id, manualTgSession?.uid, authUser?.uid, autoWebUid]);
 
   const activeUidRef = useRef(activeUid);
   activeUidRef.current = activeUid;
@@ -521,13 +520,6 @@ function MonqWorkspace() {
 
   useEffect(() => {
     if (!activeUid) {
-      if (authReady && !authUser) {
-        setProfile(null);
-        setUserTracks([]);
-        setUserPlaylists([]);
-        setLikes([]);
-        setDonations([]);
-      }
       return;
     }
 
@@ -536,10 +528,11 @@ function MonqWorkspace() {
 
     const buildProfileFromIdentity = (): UserProfile => {
       const tgUser = detectedTgUser || manualTgSession?.user || null;
-      const rawUsername =
-        tgUser?.username || (tgUser?.id ? `tg_${tgUser.id}` : `monq_${uid.slice(0, 6)}`);
+      const rawUsername = tgUser
+        ? tgUser.username || `id_${tgUser.id}`
+        : `monq_${uid.replace(/^web_/, '').slice(0, 6)}`;
       const cleanUsername =
-        rawUsername.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 28) || `monq_${uid.slice(0, 5)}`;
+        rawUsername.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 28) || `id_${uid.slice(0, 6)}`;
       const paddedUsername = cleanUsername.length < 3 ? `${cleanUsername}_tg` : cleanUsername;
       const tgHandle = `@${paddedUsername}`;
       const displayName = (
@@ -576,7 +569,9 @@ function MonqWorkspace() {
           ...localWs.profile,
           uid,
           ...(detectedTgUser?.id ? { telegramId: String(detectedTgUser.id) } : {}),
-          ...(detectedTgUser?.username && localWs.profile.telegramHandle.startsWith('@monq_')
+          ...(detectedTgUser?.username &&
+          (localWs.profile.telegramHandle.startsWith('@monq_') ||
+            localWs.profile.telegramHandle.startsWith('@id_'))
             ? { telegramHandle: `@${detectedTgUser.username}` }
             : {}),
           ...(detectedTgUser?.photo_url && !localWs.profile.avatarUrl
@@ -688,7 +683,7 @@ function MonqWorkspace() {
     return () => {
       cancelled = true;
     };
-  }, [activeUid, authReady, authUser, detectedTgUser?.id, detectedTgUser?.username, detectedTgUser?.photo_url]);
+  }, [activeUid, authUser, detectedTgUser?.id, detectedTgUser?.username, detectedTgUser?.photo_url]);
 
   const allTracks = useMemo(() => {
     const map = new Map<string, Track>();
@@ -1289,66 +1284,8 @@ function MonqWorkspace() {
   };
 
   const isTelegramPermanentlyLinked = Boolean(
-    profile?.telegramId ||
-      detectedTgUser?.id ||
-      manualTgSession?.uid ||
-      (profile && !profile.telegramHandle.startsWith('@monq_'))
+    profile?.telegramId || detectedTgUser?.id || manualTgSession?.uid
   );
-
-  const handleBindTelegram = async (handle: string, telegramId?: string) => {
-    if (isTelegramPermanentlyLinked) {
-      throw new Error('Telegram уже привязан к этому аккаунту раз и навсегда');
-    }
-    const handleKey = handle.replace(/^@/, '').toLowerCase();
-    const cleanId = telegramId?.trim();
-    const uid = cleanId && /^\d{3,32}$/.test(cleanId) ? `tg_${cleanId}` : `tg_handle_${handleKey}`;
-    const tgUserObj: TelegramWebAppUser = {
-      id: cleanId && /^\d{3,32}$/.test(cleanId) ? Number(cleanId) : Date.now(),
-      first_name: profile?.displayName || handle.replace(/^@/, ''),
-      username: handle.replace(/^@/, ''),
-    };
-    const sess: ManualTelegramSession = {
-      uid,
-      user: tgUserObj,
-      linkedAt: Date.now(),
-    };
-    writeTgSessionLocal(sess);
-    setManualTgSession(sess);
-    setDetectedTgUser(tgUserObj);
-
-    const nextProfile: UserProfile = {
-      ...(profile || {
-        uid,
-        telegramHandle: handle,
-        displayName: tgUserObj.first_name,
-        starsBalance: 0,
-        subscriptionActive: Boolean(tgSubscriptionActive || promoLifetimeReceipt),
-        subscriptionPlanStars: 99,
-        customWallpaperUrl: guestWallpaper,
-        savedWallpapers: guestSavedWallpapers,
-        wallpaperBlur: guestBlur,
-        wallpaperDim: guestDim,
-        accentPreset: guestAccent,
-        likedGenres: [],
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      }),
-      uid,
-      telegramHandle: handle,
-      telegramId: cleanId || `handle_${handleKey}`,
-      updatedAt: Date.now(),
-    };
-    setProfile(nextProfile);
-    pushWorkspaceSync(uid, {
-      profile: nextProfile,
-      userTracks,
-      userPlaylists,
-      likes,
-      donations,
-      updatedAt: Date.now(),
-    });
-    showToast(`Telegram ${handle} закреплён за вашим профилем`);
-  };
 
   const handleToggleLike = async (track: Track) => {
     if (!activeUid) {
@@ -1791,7 +1728,10 @@ function MonqWorkspace() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code }),
       });
-      const data = (await res.json()) as { ok?: boolean; question?: string; error?: string };
+      const data = await parseJsonSafe<{ ok?: boolean; question?: string; error?: string }>(
+        res,
+        'Сервер проверки промокодов временно недоступен'
+      );
       if (!res.ok || !data.ok) {
         setPromoError(data.error || 'Неверный промокод');
         return;
@@ -1799,8 +1739,8 @@ function MonqWorkspace() {
       setPromoQuestion(data.question || 'Как зовут владельца Monq Music?');
       setPromoStep('question');
       setPromoAnswerInput('');
-    } catch {
-      setPromoError('Не удалось проверить промокод');
+    } catch (err) {
+      setPromoError(err instanceof Error ? err.message : 'Не удалось проверить промокод');
     } finally {
       setPromoLoading(false);
     }
@@ -1826,13 +1766,13 @@ function MonqWorkspace() {
           uid: activeUid || '',
         }),
       });
-      const data = (await res.json()) as {
+      const data = await parseJsonSafe<{
         ok?: boolean;
         lifetime?: boolean;
         txHash?: string;
         signature?: string;
         error?: string;
-      };
+      }>(res, 'Сервер активации промокодов временно недоступен');
       if (!res.ok || !data.ok || !data.txHash || !data.signature) {
         setPromoError(data.error || 'Неверный ответ');
         return;
@@ -2094,7 +2034,10 @@ function MonqWorkspace() {
     if (!res.ok) {
       throw new Error('Комната не найдена или уже закрыта');
     }
-    const data = (await res.json()) as { room?: ListeningRoom };
+    const data = await parseJsonSafe<{ room?: ListeningRoom }>(
+      res,
+      'Комната не найдена или уже закрыта'
+    );
     if (!data.room) {
       throw new Error('Комната не найдена или уже закрыта');
     }
@@ -2310,26 +2253,20 @@ function MonqWorkspace() {
 
             <button
               type="button"
-              onClick={() => {
-                if (activeUid || detectedTgUser) {
-                  setActiveSection('settings');
-                } else {
-                  setTelegramModalOpen(true);
-                }
-              }}
+              onClick={() => setActiveSection('settings')}
               aria-label={
                 profile
                   ? `Аккаунт ${profile.telegramHandle}`
                   : detectedTgUser
                     ? `Telegram @${detectedTgUser.username || detectedTgUser.first_name}`
-                    : 'Подключить Telegram'
+                    : 'Профиль Monq'
               }
               title={
                 profile
                   ? `${profile.displayName} (${profile.telegramHandle})`
                   : detectedTgUser
                     ? `Telegram подключён: ${detectedTgUser.first_name}${detectedTgUser.username ? ` (@${detectedTgUser.username})` : ''}`
-                    : 'Подключить Telegram'
+                    : 'Профиль и настройки Monq'
               }
               className="w-7 h-7 sm:w-8 sm:h-8 rounded-full overflow-hidden border border-white/20 bg-black flex items-center justify-center hover:border-white/40 transition-colors shrink-0 sm:ml-1"
             >
@@ -2576,7 +2513,9 @@ function MonqWorkspace() {
                 }}
                 className="w-full py-2.5 px-4 rounded-xl bg-white/[0.06] text-xs font-medium text-zinc-200 text-center"
               >
-                {profile ? `Telegram · ${profile.telegramHandle}` : 'Подключить Telegram'}
+                {isTelegramPermanentlyLinked && profile
+                  ? `Telegram · ${profile.telegramHandle}`
+                  : 'Синхронизация с Telegram'}
               </button>
             </motion.aside>
           </div>
@@ -3114,7 +3053,7 @@ function MonqWorkspace() {
                                   ? [detectedTgUser.first_name, detectedTgUser.last_name]
                                       .filter(Boolean)
                                       .join(' ')
-                                  : 'Гость Monq')}
+                                  : 'Слушатель Monq')}
                             </h2>
                             {profile?.isSupporter && (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-400/15 text-amber-300 text-[10px] font-semibold">
@@ -3125,11 +3064,14 @@ function MonqWorkspace() {
                           </div>
                           <p className="text-xs text-zinc-400 flex items-center gap-1.5 flex-wrap">
                             <span>
-                              {profile
-                                ? profile.telegramHandle
-                                : detectedTgUser
-                                  ? `${detectedTgUser.username ? `@${detectedTgUser.username}` : `ID ${detectedTgUser.id}`}`
-                                  : 'Telegram ещё не привязан'}
+                              {isTelegramPermanentlyLinked
+                                ? profile?.telegramHandle ||
+                                  (detectedTgUser?.username
+                                    ? `@${detectedTgUser.username}`
+                                    : detectedTgUser
+                                      ? `@id_${detectedTgUser.id}`
+                                      : profile?.telegramHandle)
+                                : 'Веб-профиль Monq (без входа)'}
                             </span>
                             {(isTelegramPermanentlyLinked || Boolean(detectedTgUser)) && (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 text-[10px]">
@@ -3140,21 +3082,6 @@ function MonqWorkspace() {
                           </p>
                         </div>
                       </div>
-                      {(authUser || manualTgSession) && !window.Telegram?.WebApp?.initDataUnsafe?.user && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            clearTgSessionLocal();
-                            setManualTgSession(null);
-                            setDetectedTgUser(null);
-                            setProfile(null);
-                            if (authUser) void signOut(auth);
-                          }}
-                          className="text-xs text-zinc-400 hover:text-white"
-                        >
-                          Выйти
-                        </button>
-                      )}
                     </div>
 
                     <div className="flex flex-wrap gap-2">
@@ -3170,9 +3097,7 @@ function MonqWorkspace() {
                         )}
                         {isTelegramPermanentlyLinked
                           ? 'Telegram закреплён'
-                          : profile || detectedTgUser
-                            ? 'Привязать навсегда'
-                            : 'Войти через Telegram'}
+                          : 'Синхронизация с ботом'}
                       </button>
 
                       <button
@@ -3656,7 +3581,6 @@ function MonqWorkspace() {
         botUsername={botUsername}
         accentPreset={activeAccent}
         onTelegramSessionLogin={handleTelegramSessionLogin}
-        onBindTelegram={handleBindTelegram}
       />
 
       <AddToPlaylistModal

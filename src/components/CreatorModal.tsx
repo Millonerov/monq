@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Loader2, ShieldCheck, Sparkles, Star, X } from 'lucide-react';
 import { ACCENT_THEMES, AccentPreset } from '../types';
+import { parseJsonSafe } from '../utils/api';
 
 interface CreatorStarTipItem {
   id: string;
@@ -43,7 +44,7 @@ export function CreatorModal({
     if (telegramHandle) params.set('handle', telegramHandle);
 
     fetch(`/api/creator/stars?${params.toString()}`)
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => (res.ok ? parseJsonSafe<any>(res) : null))
       .then((data) => {
         if (!cancelled && data) {
           setTotalStarsReceived(Number(data.totalStarsReceived || 0));
@@ -98,7 +99,7 @@ export function CreatorModal({
               onClick={onRequireAuth}
               className={`w-full py-3 px-4 rounded-xl text-sm font-semibold ${accent.button}`}
             >
-              Войти и закрепить Telegram-аккаунт
+              Подключить Telegram-аккаунт
             </button>
           ) : (
             <>

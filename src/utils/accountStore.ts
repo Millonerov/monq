@@ -35,6 +35,21 @@ const WORKSPACE_KEY_PREFIX = 'monq_account_ws_v2:';
 const PUBLIC_CATALOG_KEY = 'monq_public_catalog_v2';
 const COMMENTS_KEY_PREFIX = 'monq_comments_v2:';
 const TG_SESSION_KEY = 'monq_tg_session_v1';
+const AUTO_WEB_UID_KEY = 'monq_auto_web_uid_v1';
+
+export function getOrCreateAutoWebUid(): string {
+  try {
+    const existing = localStorage.getItem(AUTO_WEB_UID_KEY)?.trim() || '';
+    if (/^web_[a-zA-Z0-9]{8,24}$/.test(existing)) {
+      return existing;
+    }
+    const generated = `web_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    localStorage.setItem(AUTO_WEB_UID_KEY, generated);
+    return generated;
+  } catch {
+    return `web_${Math.random().toString(36).slice(2, 12)}`;
+  }
+}
 
 /** Strip Firestore FieldValue sentinels (like serverTimestamp()) into JSON-safe numbers */
 export function sanitizeForStorage<T>(value: T): T {

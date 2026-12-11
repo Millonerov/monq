@@ -21,6 +21,7 @@ import {
   TrackSourceType,
   VALIDATION_LIMITS,
 } from '../types';
+import { compressImageFileToDataUrl, parseJsonSafe } from '../utils/api';
 
 export type TrackCreateInput = Omit<
   Track,
@@ -143,10 +144,12 @@ export function CreateMusicModal({
       const formData = new FormData();
       formData.append('audio', file);
       const resp = await fetch('/api/upload-audio', { method: 'POST', body: formData });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Не удалось загрузить аудиофайл');
+      const parsed = await parseJsonSafe<{ audioUrl?: string }>(resp, 'Не удалось загрузить аудиофайл');
+      if (!parsed.ok || !parsed.data?.audioUrl) {
+        throw new Error(parsed.errorMessage || 'Не удалось загрузить аудиофайл');
+      }
 
-      setAudioUrl(data.audioUrl);
+      setAudioUrl(parsed.data.audioUrl);
       setSourceType('upload');
       setNeedsAudioResolve(false);
       if (!title) {
@@ -169,11 +172,20 @@ export function CreateMusicModal({
       const formData = new FormData();
       formData.append('image', file);
       const resp = await fetch('/api/upload-image', { method: 'POST', body: formData });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Не удалось загрузить обложку');
-      setCoverUrl(data.imageUrl);
+      const parsed = await parseJsonSafe<{ imageUrl?: string }>(resp, 'Не удалось загрузить обложку');
+      if (parsed.ok && parsed.data?.imageUrl) {
+        setCoverUrl(parsed.data.imageUrl);
+      } else {
+        const compact = await compressImageFileToDataUrl(file);
+        setCoverUrl(compact);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Ошибка загрузки обложки');
+      try {
+        const compact = await compressImageFileToDataUrl(file);
+        setCoverUrl(compact);
+      } catch {
+        setError(err instanceof Error ? err.message : 'Ошибка загрузки обложки');
+      }
     } finally {
       setUploadingCover(false);
     }
@@ -195,8 +207,23 @@ export function CreateMusicModal({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: importUrl.trim() }),
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Не удалось импортировать трек по ссылке');
+      const parsed = await parseJsonSafe<{
+        platform?: string;
+        sourceType?: TrackSourceType;
+        title?: string;
+        artist?: string;
+        genre?: string;
+        mood?: string;
+        bpm?: number;
+        durationSec?: number;
+        videoId?: string;
+        audioUrl?: string;
+        needsManualMeta?: boolean;
+      }>(resp, 'Не удалось импортировать трек по ссылке');
+      if (!parsed.ok || !parsed.data) {
+        throw new Error(parsed.errorMessage || 'Не удалось импортировать трек по ссылке');
+      }
+      const data = parsed.data;
 
       const platform = String(data.platform || data.sourceType || 'youtube');
       const platformName = PLATFORM_LABELS[platform] || 'Сервис';
@@ -247,8 +274,17 @@ export function CreateMusicModal({
           artist: artist.trim(),
         }),
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Не удалось найти аудиопоток');
+      const parsed = await parseJsonSafe<{
+        audioUrl?: string;
+        durationSec?: number;
+        genre?: string;
+        mood?: string;
+        bpm?: number;
+      }>(resp, 'Не удалось найти аудиопоток');
+      if (!parsed.ok || !parsed.data?.audioUrl) {
+        throw new Error(parsed.errorMessage || 'Не удалось найти аудиопоток');
+      }
+      const data = parsed.data;
 
       setAudioUrl(data.audioUrl);
       if (data.durationSec) setDurationSec(data.durationSec);
@@ -287,15 +323,15 @@ export function CreateMusicModal({
             : { mode: 'text', text: bulkText }
         ),
       });
-      const data = (await resp.json()) as {
+      const parsed = await parseJsonSafe<{
         playlistTitle?: string;
         platform?: string;
         items?: Array<Omit<BulkTrackDraft, 'uid' | 'selected' | 'status'>>;
-        error?: string;
-      };
-      if (!resp.ok || !Array.isArray(data.items)) {
-        throw new Error(data.error || 'Не удалось разобрать плейлист');
+      }>(resp, 'Не удалось разобрать плейлист');
+      if (!parsed.ok || !parsed.data || !Array.isArray(parsed.data.items)) {
+        throw new Error(parsed.errorMessage || 'Не удалось разобрать плейлист');
       }
+      const data = parsed.data;
 
       const drafts: BulkTrackDraft[] = data.items.map((item, idx) => ({
         ...item,
@@ -373,8 +409,19 @@ export function CreateMusicModal({
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ url: item.trackUrl }),
           });
-          if (impResp.ok) {
-            const impData = await impResp.json();
+          const impParsed = await parseJsonSafe<{
+            title?: string;
+            artist?: string;
+            durationSec?: number;
+            genre?: string;
+            mood?: string;
+            bpm?: number;
+            videoId?: string;
+            sourceType?: TrackSourceType;
+            audioUrl?: string;
+          }>(impResp);
+          if (impParsed.ok && impParsed.data) {
+            const impData = impParsed.data;
             if (impData.title) finalTitle = String(impData.title).slice(0, VALIDATION_LIMITS.TITLE_MAX);
             if (impData.artist) finalArtist = String(impData.artist).slice(0, VALIDATION_LIMITS.TITLE_MAX);
             if (impData.durationSec) finalDuration = Number(impData.durationSec) || finalDuration;
@@ -394,15 +441,20 @@ export function CreateMusicModal({
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ title: finalTitle, artist: cleanArtist }),
           });
-          if (resResp.ok) {
-            const resData = await resResp.json();
-            if (resData.audioUrl) {
-              finalAudioUrl = resData.audioUrl;
-              if (resData.durationSec) finalDuration = Number(resData.durationSec) || finalDuration;
-              if (resData.genre) finalGenre = resData.genre;
-              if (resData.mood) finalMood = resData.mood;
-              if (resData.bpm) finalBpm = Number(resData.bpm) || finalBpm;
-            }
+          const resParsed = await parseJsonSafe<{
+            audioUrl?: string;
+            durationSec?: number;
+            genre?: string;
+            mood?: string;
+            bpm?: number;
+          }>(resResp);
+          if (resParsed.ok && resParsed.data?.audioUrl) {
+            const resData = resParsed.data;
+            finalAudioUrl = resData.audioUrl;
+            if (resData.durationSec) finalDuration = Number(resData.durationSec) || finalDuration;
+            if (resData.genre) finalGenre = resData.genre;
+            if (resData.mood) finalMood = resData.mood;
+            if (resData.bpm) finalBpm = Number(resData.bpm) || finalBpm;
           }
         }
 
@@ -1031,11 +1083,9 @@ export function CreateMusicModal({
               className={`px-5 py-2.5 rounded-xl text-xs sm:text-sm flex items-center gap-2 disabled:opacity-60 ${accent.button}`}
             >
               {(saving || bulkRunning) && <Loader2 className="w-4 h-4 animate-spin" />}
-              {!isAuthenticated
-                ? 'Войти и сохранить'
-                : mode === 'bulk'
-                  ? `Импортировать (${selectedBulkCount})`
-                  : 'Сохранить трек'}
+              {mode === 'bulk'
+                ? `Импортировать (${selectedBulkCount})`
+                : 'Сохранить трек'}
             </button>
           </div>
         </form>

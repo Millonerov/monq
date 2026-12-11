@@ -13,7 +13,7 @@ export function ShareCardModal({ track, onClose }: ShareCardModalProps) {
 
   if (!track) return null;
 
-  const siteOrigin = 'https://monq-nine.vercel.app';
+  const siteOrigin = 'https://monq-s6wa.vercel.app';
   const trackUrl = `${siteOrigin}/?track=${encodeURIComponent(track.id)}`;
   const tgShareHref = `https://t.me/share/url?url=${encodeURIComponent(
     trackUrl

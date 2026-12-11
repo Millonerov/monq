@@ -1,13 +1,14 @@
 import express from 'express';
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import multer from 'multer';
 import { chooseFormat, Ytdl } from '@distube/ytdl-core';
-import { createServer as createViteServer } from 'vite';
 import 'dotenv/config';
 
 const ytdl = new Ytdl();
+const isVercel = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.VERCEL_ENV);
 const PORT = Number(process.env.PORT) || 3000;
 const app = express();
 
@@ -26,7 +27,7 @@ const PROMO_SECRET = getEnvCaseInsensitive('promo', 'PROMO', 'promo_code', 'PROM
 const MONQ_PLUS_STARS = 99;
 
 const PUBLIC_APP_URL = (
-  getEnvCaseInsensitive('BOT_SITE_URL', 'PUBLIC_SITE_URL') || 'https://monq-nine.vercel.app'
+  getEnvCaseInsensitive('BOT_SITE_URL', 'PUBLIC_SITE_URL') || 'https://monq-s6wa.vercel.app'
 )
   .trim()
   .replace(/\/+$/, '');
@@ -36,19 +37,26 @@ const RECEIPT_SECRET =
     : crypto.randomBytes(32);
 
 
-const uploadsDir = path.resolve(process.cwd(), 'uploads');
-if (!fs.existsSync(uploadsDir)) {
-  fs.mkdirSync(uploadsDir, { recursive: true });
+const uploadsDir = isVercel
+  ? path.join(os.tmpdir(), 'monq_uploads')
+  : path.resolve(process.cwd(), 'uploads');
+try {
+  if (!fs.existsSync(uploadsDir)) {
+    fs.mkdirSync(uploadsDir, { recursive: true });
+  }
+} catch {
+  // Non-fatal in read-only environments
 }
 
 app.use(express.json({ limit: '4mb' }));
 
-// Allow frontend hosted on monq-nine.vercel.app to reach API cleanly if needed
+// Allow frontend hosted on monq-s6wa.vercel.app and previews to reach API cleanly
 app.use('/api', (req, res, next) => {
   const origin = req.headers.origin;
   if (
     origin &&
-    (origin === 'https://monq-nine.vercel.app' ||
+    (origin === 'https://monq-s6wa.vercel.app' ||
+      origin === 'https://monq-s6wa-git-main-anona.vercel.app' ||
       /^https:\/\/monq-[a-z0-9-]+\.vercel\.app$/i.test(origin) ||
       origin.startsWith('http://localhost:') ||
       origin.startsWith('https://ais-'))
@@ -137,6 +145,25 @@ app.post('/api/upload-image', (req, res) => {
     if (!req.file) {
       res.status(400).json({ error: 'Изображение не передано' });
       return;
+    }
+    if (isVercel) {
+      try {
+        const buf = fs.readFileSync(req.file.path);
+        const mime = req.file.mimetype && req.file.mimetype.startsWith('image/') ? req.file.mimetype : 'image/jpeg';
+        const dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+        try {
+          fs.unlinkSync(req.file.path);
+        } catch {
+          // ignore cleanup
+        }
+        res.json({
+          imageUrl: dataUrl,
+          size: req.file.size,
+        });
+        return;
+      } catch {
+        // fallback to /api/media below
+      }
     }
     res.json({
       imageUrl: `/api/media/${req.file.filename}`,
@@ -446,14 +473,154 @@ async function getSoundCloudClientId(htmlHint?: string): Promise<string> {
   return '';
 }
 
+async function fetchYandexTrackMeta(
+  trackId: string,
+  albumId?: string
+): Promise<{ title: string; artist: string; durationSec: number } | null> {
+  const trackKey = albumId ? `${trackId}:${albumId}` : trackId;
+  // 1) Try legacy JSON handler if reachable
+  try {
+    const ymResp = await fetch(
+      `https://music.yandex.ru/handlers/track.jsx?track=${encodeURIComponent(trackKey)}`,
+      {
+        headers: {
+          'User-Agent': 'Mozilla/5.0',
+          Accept: 'application/json, text/plain, */*',
+          'X-Retpath-Y': encodeURIComponent(`https://music.yandex.ru/track/${trackId}`),
+        },
+        signal: AbortSignal.timeout(4000),
+      }
+    ).catch(() => null);
+
+    if (ymResp?.ok) {
+      const txt = await ymResp.text();
+      if (txt.trim().startsWith('{')) {
+        const ymData = JSON.parse(txt) as {
+          track?: {
+            title?: string;
+            durationMs?: number;
+            artists?: Array<{ name?: string }>;
+          };
+        };
+        if (ymData.track?.title) {
+          const title = ymData.track.title.slice(0, 140);
+          const artist =
+            ymData.track.artists
+              ?.map((a) => a.name)
+              .filter(Boolean)
+              .join(', ')
+              .slice(0, 140) || 'Исполнитель';
+          const durationSec = ymData.track.durationMs
+            ? Math.min(7200, Math.max(5, Math.round(ymData.track.durationMs / 1000)))
+            : 180;
+          return { title, artist, durationSec };
+        }
+      }
+    }
+  } catch {
+    // Fall back to TelegramBot SSR metadata extraction
+  }
+
+  // 2) Reliable TelegramBot SSR HTML extraction (works even where API returns 451 or Next.js HTML)
+  try {
+    const pageUrl = albumId
+      ? `https://music.yandex.ru/album/${encodeURIComponent(albumId)}/track/${encodeURIComponent(trackId)}`
+      : `https://music.yandex.ru/track/${encodeURIComponent(trackId)}`;
+    const htmlResp = await fetch(pageUrl, {
+      headers: {
+        'User-Agent': 'TelegramBot (like TwitterBot)',
+        'Accept-Language': 'ru-RU,ru;q=0.9',
+      },
+      signal: AbortSignal.timeout(4500),
+    }).catch(() => null);
+    if (!htmlResp?.ok) return null;
+    const html = await htmlResp.text();
+
+    let title = '';
+    let artist = '';
+    let durationSec = 180;
+
+    // Extract title from og:title or PageHeaderTitle
+    const ogTitleMatch =
+      html.match(/property="og:title"\s+content="([^"]+)"/i) ||
+      html.match(/content="([^"]+)"\s+property="og:title"/i);
+    if (ogTitleMatch?.[1]) {
+      title = decodeHtmlEntities(ogTitleMatch[1]).trim().slice(0, 140);
+    }
+    if (!title) {
+      const headerTitle = html.match(/PageHeaderTitle_title__[^"]*">([^<]+)</);
+      if (headerTitle?.[1]) {
+        title = decodeHtmlEntities(headerTitle[1]).trim().slice(0, 140);
+      }
+    }
+
+    // Extract artist strictly from the top header block (before related tracks lower down)
+    const headerIdx = html.indexOf('PageHeaderTitle_');
+    if (headerIdx >= 0) {
+      const headerSlice = html.slice(headerIdx, headerIdx + 2800);
+      const artistLinks = Array.from(
+        headerSlice.matchAll(/aria-label="Артист\s+([^"]+)"/g)
+      ).map((m) => decodeHtmlEntities(m[1]).trim());
+      if (artistLinks.length > 0) {
+        artist = Array.from(new Set(artistLinks)).join(', ').slice(0, 140);
+      }
+    }
+
+    // Fallback artist from <title> ("TrackName ArtistName слушать онлайн на Яндекс Музыке")
+    if (!artist && title) {
+      const docTitleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+      const docTitle = decodeHtmlEntities(docTitleMatch?.[1] || '')
+        .replace(/\s+слушать онлайн на Яндекс Музыке\s*$/i, '')
+        .trim();
+      if (docTitle.toLowerCase().startsWith(title.toLowerCase()) && docTitle.length > title.length) {
+        artist = docTitle.slice(title.length).trim().slice(0, 140);
+      }
+    }
+
+    // Extract exact durationMs from Next.js flight payload for this track id
+    const normalizedHtml = html.replace(/\\"/g, '"');
+    const escapedId = trackId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const jsonTrackMatch = normalizedHtml.match(
+      new RegExp(`"id":"?${escapedId}"?[^\\}]{0,350}"durationMs":(\\d+)`)
+    );
+    if (jsonTrackMatch?.[1]) {
+      const ms = Number(jsonTrackMatch[1]);
+      if (Number.isFinite(ms) && ms > 1000) {
+        durationSec = Math.min(7200, Math.max(5, Math.round(ms / 1000)));
+      }
+    }
+
+    if (!title) return null;
+    return {
+      title,
+      artist: artist || 'Исполнитель',
+      durationSec,
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function handleTrackImportRequest(req: express.Request, res: express.Response) {
   const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
   const source = detectImportSource(rawUrl);
   if (!source) {
-    res.status(400).json({
-      error:
-        'Поддерживаются ссылки с YouTube, Яндекс Музыки, Spotify или SoundCloud. Проверьте формат ссылки.',
-    });
+    let customErr =
+      'Поддерживаются ссылки с YouTube, Яндекс Музыки, Spotify или SoundCloud. Проверьте формат ссылки.';
+    try {
+      const parsed = new URL(rawUrl);
+      const h = parsed.hostname.toLowerCase();
+      if (h.includes('youtube.com') || h === 'youtu.be') {
+        const v = parsed.searchParams.get('v') || '';
+        if (v && !/^[a-zA-Z0-9_-]{11}$/.test(v)) {
+          customErr =
+            'Проверьте ссылку YouTube — ID видео должен содержать 11 символов (возможно, ссылка скопирована не полностью).';
+        }
+      }
+    } catch {
+      // invalid URL syntax
+    }
+    res.status(400).json({ error: customErr });
     return;
   }
 
@@ -797,48 +964,10 @@ async function handleTrackImportRequest(req: express.Request, res: express.Respo
 
   // 4) YANDEX MUSIC IMPORT
   if (source.platform === 'yandex' && source.yandexTrackId) {
-    const trackKey = source.yandexAlbumId
-      ? `${source.yandexTrackId}:${source.yandexAlbumId}`
-      : source.yandexTrackId;
-    let title = '';
-    let artist = '';
-    let durationSec = 180;
-
-    try {
-      const ymResp = await fetch(
-        `https://music.yandex.ru/handlers/track.jsx?track=${encodeURIComponent(trackKey)}`,
-        {
-          headers: {
-            'User-Agent': 'Mozilla/5.0',
-            'X-Retpath-Y': encodeURIComponent(source.normalizedUrl),
-          },
-          signal: AbortSignal.timeout(4500),
-        }
-      ).catch(() => null);
-
-      if (ymResp?.ok) {
-        const ymData = (await ymResp.json()) as {
-          track?: {
-            title?: string;
-            durationMs?: number;
-            artists?: Array<{ name?: string }>;
-          };
-        };
-        if (ymData.track?.title) title = ymData.track.title.slice(0, 140);
-        if (ymData.track?.artists?.length) {
-          artist = ymData.track.artists
-            .map((a) => a.name)
-            .filter(Boolean)
-            .join(', ')
-            .slice(0, 140);
-        }
-        if (ymData.track?.durationMs) {
-          durationSec = Math.round(ymData.track.durationMs / 1000);
-        }
-      }
-    } catch {
-      // Yandex API may return 451 from non-CIS IPs; handle gracefully below
-    }
+    const meta = await fetchYandexTrackMeta(source.yandexTrackId, source.yandexAlbumId);
+    const title = meta?.title || '';
+    const artist = meta?.artist || '';
+    let durationSec = meta?.durationSec || 180;
 
     let audioUrl = '';
     if (title) {
@@ -1287,9 +1416,14 @@ app.post('/api/import-playlist-parse', async (req, res) => {
     }
   }
 
-  // 3) YANDEX MUSIC PLAYLIST / ALBUM
+  // 3) YANDEX MUSIC PLAYLIST / ALBUM (Supports lk.<uuid>, /users/<owner>/playlists/<kind>, /album/<id>)
   if (source.platform === 'yandex') {
     try {
+      const items: ParsedBulkTrackItem[] = [];
+      const seenKeys = new Set<string>();
+      let playlistTitle = 'Плейлист Яндекс Музыки';
+
+      // A) Try legacy JSON handler only when it returns actual JSON
       let apiUrl = '';
       if (source.owner && source.kinds) {
         apiUrl = `https://music.yandex.ru/handlers/playlist.jsx?owner=${encodeURIComponent(source.owner)}&kinds=${encodeURIComponent(source.kinds)}`;
@@ -1299,76 +1433,203 @@ app.post('/api/import-playlist-parse', async (req, res) => {
         apiUrl = `https://music.yandex.ru/handlers/album.jsx?album=${encodeURIComponent(source.albumId)}`;
       }
 
-      const ymResp = await fetch(apiUrl, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0',
-          'X-Retpath-Y': encodeURIComponent(source.normalizedUrl),
-        },
-        signal: AbortSignal.timeout(6000),
-      }).catch(() => null);
+      if (apiUrl) {
+        const ymResp = await fetch(apiUrl, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0',
+            Accept: 'application/json, text/plain, */*',
+            'X-Retpath-Y': encodeURIComponent(source.normalizedUrl),
+          },
+          signal: AbortSignal.timeout(4500),
+        }).catch(() => null);
 
-      const items: ParsedBulkTrackItem[] = [];
-      let playlistTitle = 'Плейлист Яндекс Музыки';
-
-      if (ymResp?.ok) {
-        const ymJson = (await ymResp.json()) as {
-          playlist?: {
-            title?: string;
-            tracks?: Array<{
+        if (ymResp?.ok) {
+          const txt = await ymResp.text();
+          if (txt.trim().startsWith('{')) {
+            const ymJson = JSON.parse(txt) as {
+              playlist?: {
+                title?: string;
+                tracks?: Array<{
+                  id?: number | string;
+                  title?: string;
+                  durationMs?: number;
+                  artists?: Array<{ name?: string }>;
+                }>;
+              };
               title?: string;
-              durationMs?: number;
-              artists?: Array<{ name?: string }>;
-            }>;
-          };
-          title?: string;
-          volumes?: Array<
-            Array<{
-              title?: string;
-              durationMs?: number;
-              artists?: Array<{ name?: string }>;
-            }>
-          >;
-        };
+              volumes?: Array<
+                Array<{
+                  id?: number | string;
+                  title?: string;
+                  durationMs?: number;
+                  artists?: Array<{ name?: string }>;
+                }>
+              >;
+            };
 
-        if (ymJson.playlist) {
-          if (ymJson.playlist.title) playlistTitle = ymJson.playlist.title.slice(0, 120);
-          for (const t of ymJson.playlist.tracks || []) {
+            if (ymJson.playlist) {
+              if (ymJson.playlist.title) playlistTitle = ymJson.playlist.title.slice(0, 120);
+              for (const t of ymJson.playlist.tracks || []) {
+                if (items.length >= 50) break;
+                if (!t.title) continue;
+                const artist =
+                  t.artists?.map((a) => a.name).filter(Boolean).join(', ').slice(0, 140) || 'Исполнитель';
+                const dur = t.durationMs ? Math.min(7200, Math.max(5, Math.round(t.durationMs / 1000))) : 180;
+                const inferred = inferGenreFromTitle(`${artist} ${t.title}`);
+                const dedupKey = `${t.title.toLowerCase()}::${artist.toLowerCase()}`;
+                seenKeys.add(dedupKey);
+                items.push({
+                  title: t.title.slice(0, 140),
+                  artist,
+                  durationSec: dur,
+                  sourceType: 'yandex',
+                  genre: inferred.genre,
+                  mood: inferred.mood,
+                  bpm: inferred.bpm,
+                });
+              }
+            } else if (Array.isArray(ymJson.volumes)) {
+              if (ymJson.title) playlistTitle = ymJson.title.slice(0, 120);
+              for (const vol of ymJson.volumes) {
+                for (const t of vol || []) {
+                  if (items.length >= 50) break;
+                  if (!t.title) continue;
+                  const artist =
+                    t.artists?.map((a) => a.name).filter(Boolean).join(', ').slice(0, 140) || 'Исполнитель';
+                  const dur = t.durationMs ? Math.min(7200, Math.max(5, Math.round(t.durationMs / 1000))) : 180;
+                  const inferred = inferGenreFromTitle(`${artist} ${t.title}`);
+                  const dedupKey = `${t.title.toLowerCase()}::${artist.toLowerCase()}`;
+                  seenKeys.add(dedupKey);
+                  items.push({
+                    title: t.title.slice(0, 140),
+                    artist,
+                    durationSec: dur,
+                    sourceType: 'yandex',
+                    genre: inferred.genre,
+                    mood: inferred.mood,
+                    bpm: inferred.bpm,
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // B) Modern Next.js SSR extraction for lk.<uuid>, user playlists, and albums
+      if (items.length === 0) {
+        const ssrResp = await fetch(source.normalizedUrl, {
+          headers: {
+            'User-Agent': 'TelegramBot (like TwitterBot)',
+            'Accept-Language': 'ru-RU,ru;q=0.9',
+          },
+          signal: AbortSignal.timeout(7000),
+        }).catch(() => null);
+
+        if (ssrResp?.ok) {
+          const html = await ssrResp.text();
+          const h1Match = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+          const cleanH1 = decodeHtmlEntities((h1Match?.[1] || '').replace(/<[^>]+>/g, '').trim());
+          if (cleanH1 && cleanH1.length >= 2) {
+            playlistTitle = cleanH1.slice(0, 120);
+          } else {
+            const titleTag = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+            const cleanedDocTitle = decodeHtmlEntities(titleTag?.[1] || '')
+              .replace(/^Плейлист\s+/i, '')
+              .replace(/\s*[—-]\s*слушать онлайн[\s\S]*$/i, '')
+              .trim();
+            if (cleanedDocTitle && !cleanedDocTitle.startsWith('Яндекс Музыка')) {
+              playlistTitle = cleanedDocTitle.slice(0, 120);
+            }
+          }
+
+          // Parse rendered track cards directly from SSR HTML
+          const renderedById = new Map<string, { title: string; artist: string }>();
+          const cardRegex =
+            /href="\/album\/(\d+)\/track\/(\d+)"[^>]*>[\s\S]*?Meta_title__[^>]*>([^<]+)<\/span><\/a>([\s\S]*?)(?=href="\/album\/\d+\/track\/\d+"|<\/section>|$)/g;
+          for (const m of html.matchAll(cardRegex)) {
+            const tid = m[2];
+            const tTitle = decodeHtmlEntities(m[3] || '').trim().slice(0, 140);
+            const tailSlice = (m[4] || '').slice(0, 1600);
+            const artistMatches = Array.from(
+              tailSlice.matchAll(/aria-label="Артист\s+([^"]+)"/g)
+            ).map((am) => decodeHtmlEntities(am[1]).trim());
+            const tArtist =
+              (artistMatches.length > 0 ? Array.from(new Set(artistMatches)).join(', ') : '') ||
+              'Исполнитель';
+            if (tid && tTitle && !renderedById.has(tid)) {
+              renderedById.set(tid, { title: tTitle, artist: tArtist.slice(0, 140) });
+            }
+          }
+
+          // Extract ordered track list {id, albumId} from preloadedPlaylistByUuid / preloadedAlbum
+          const unescapedHtml = html.replace(/\\"/g, '"');
+          const idPairs: Array<{ id: string; albumId?: string }> = [];
+          const seenIds = new Set<string>();
+          const plBlockIdx = unescapedHtml.indexOf('preloadedPlaylistByUuid');
+          const searchArea =
+            plBlockIdx >= 0
+              ? unescapedHtml.slice(plBlockIdx, plBlockIdx + 25000)
+              : unescapedHtml;
+          for (const pm of searchArea.matchAll(/"id":(\d+),"albumId":(\d+)/g)) {
+            const tid = pm[1];
+            const aid = pm[2];
+            if (tid && !seenIds.has(tid)) {
+              seenIds.add(tid);
+              idPairs.push({ id: tid, albumId: aid });
+              if (idPairs.length >= 50) break;
+            }
+          }
+
+          // Ensure any rendered cards not matched in idPairs are also preserved
+          for (const [tid] of renderedById.entries()) {
+            if (!seenIds.has(tid) && idPairs.length < 50) {
+              seenIds.add(tid);
+              idPairs.push({ id: tid });
+            }
+          }
+
+          // Push already-rendered HTML tracks immediately, and resolve missing metadata in parallel batches
+          const missingPairs = idPairs.filter((p) => !renderedById.has(p.id)).slice(0, 39);
+          const resolvedMap = new Map<string, { title: string; artist: string; durationSec: number }>();
+
+          const BATCH = 14;
+          const startedAt = Date.now();
+          for (let i = 0; i < missingPairs.length; i += BATCH) {
+            if (Date.now() - startedAt > 15000) break;
+            const batch = missingPairs.slice(i, i + BATCH);
+            const results = await Promise.all(
+              batch.map(async (pair) => ({
+                id: pair.id,
+                meta: await fetchYandexTrackMeta(pair.id, pair.albumId),
+              }))
+            );
+            for (const r of results) {
+              if (r.meta) resolvedMap.set(r.id, r.meta);
+            }
+          }
+
+          for (const pair of idPairs) {
             if (items.length >= 50) break;
-            if (!t.title) continue;
-            const artist =
-              t.artists?.map((a) => a.name).filter(Boolean).join(', ').slice(0, 140) || 'Исполнитель';
-            const dur = t.durationMs ? Math.min(7200, Math.max(5, Math.round(t.durationMs / 1000))) : 180;
-            const inferred = inferGenreFromTitle(`${artist} ${t.title}`);
+            const rendered = renderedById.get(pair.id);
+            const resolved = resolvedMap.get(pair.id);
+            const title = (resolved?.title || rendered?.title || '').trim();
+            const artist = (resolved?.artist || rendered?.artist || 'Исполнитель').trim();
+            const durationSec = resolved?.durationSec || 180;
+            if (!title) continue;
+            const dedupKey = `${title.toLowerCase()}::${artist.toLowerCase()}`;
+            if (seenKeys.has(dedupKey)) continue;
+            seenKeys.add(dedupKey);
+            const inferred = inferGenreFromTitle(`${artist} ${title}`);
             items.push({
-              title: t.title.slice(0, 140),
-              artist,
-              durationSec: dur,
+              title: title.slice(0, 140),
+              artist: artist.slice(0, 140),
+              durationSec,
               sourceType: 'yandex',
               genre: inferred.genre,
               mood: inferred.mood,
               bpm: inferred.bpm,
             });
-          }
-        } else if (Array.isArray(ymJson.volumes)) {
-          if (ymJson.title) playlistTitle = ymJson.title.slice(0, 120);
-          for (const vol of ymJson.volumes) {
-            for (const t of vol || []) {
-              if (items.length >= 50) break;
-              if (!t.title) continue;
-              const artist =
-                t.artists?.map((a) => a.name).filter(Boolean).join(', ').slice(0, 140) || 'Исполнитель';
-              const dur = t.durationMs ? Math.min(7200, Math.max(5, Math.round(t.durationMs / 1000))) : 180;
-              const inferred = inferGenreFromTitle(`${artist} ${t.title}`);
-              items.push({
-                title: t.title.slice(0, 140),
-                artist,
-                durationSec: dur,
-                sourceType: 'yandex',
-                genre: inferred.genre,
-                mood: inferred.mood,
-                bpm: inferred.bpm,
-              });
-            }
           }
         }
       }
@@ -1376,7 +1637,7 @@ app.post('/api/import-playlist-parse', async (req, res) => {
       if (items.length === 0) {
         res.status(422).json({
           error:
-            'Яндекс Музыка ограничила чтение этого плейлиста с облачного сервера. Откройте режим «Списком (текст)» рядом и вставьте названия треков — они подхватятся сразу.',
+            'Не удалось прочитать треки из этого плейлиста Яндекс Музыки (возможно, он приватный). Для закрытых плейлистов используйте вкладку «Списком (текст)».',
         });
         return;
       }
@@ -2393,13 +2654,25 @@ function verifyTelegramWebAppInitData(initData: string): {
   }
 }
 
-app.get('/api/telegram/config', (_req, res) => {
+app.get('/api/telegram/config', async (_req, res) => {
+  if (BOT_TOKEN && !botUsername) {
+    try {
+      const me = await tgApiRequest<{ id: number; username?: string; first_name?: string }>('getMe');
+      if (me?.username) {
+        botUsername = me.username;
+        botFirstName = me.first_name || 'Monq';
+      }
+    } catch {
+      // ignore lazy lookup failure
+    }
+  }
+  const effectiveBotUsername = botUsername || 'MonqMusic_bot';
   res.json({
     botConfigured: Boolean(BOT_TOKEN),
     botActive,
-    botUsername,
+    botUsername: effectiveBotUsername,
     botFirstName,
-    miniAppUrl: botUsername ? `https://t.me/${botUsername}?startapp=monq` : '',
+    miniAppUrl: `https://t.me/${effectiveBotUsername}?startapp=monq`,
     siteUrl: PUBLIC_APP_URL,
     starsCurrency: 'XTR',
     subscriptionStars: MONQ_PLUS_STARS,
@@ -2803,7 +3076,19 @@ app.get('/api/payment/check/:invoiceId', handleCheckStarsInvoice);
 app.get('/api/donation/check/:invoiceId', handleCheckStarsInvoice);
 
 // --- Fast Telegram Account Login & Workspace Sync (No Google Required) ---
-app.post('/api/telegram/login-session', (_req, res) => {
+app.post('/api/telegram/login-session', async (_req, res) => {
+  if (BOT_TOKEN && !botUsername) {
+    try {
+      const me = await tgApiRequest<{ id: number; username?: string; first_name?: string }>('getMe');
+      if (me?.username) {
+        botUsername = me.username;
+        botFirstName = me.first_name || 'Monq';
+      }
+    } catch {
+      // ignore
+    }
+  }
+  const effectiveBotUsername = botUsername || 'MonqMusic_bot';
   const token = crypto.randomBytes(6).toString('hex');
   const now = Date.now();
   if (tgLoginSessions.size > 300) {
@@ -2818,8 +3103,8 @@ app.post('/api/telegram/login-session', (_req, res) => {
   });
   res.json({
     token,
-    botDeepLink: botUsername ? `https://t.me/${botUsername}?start=login_${token}` : '',
-    botUsername,
+    botDeepLink: `https://t.me/${effectiveBotUsername}?start=login_${token}`,
+    botUsername: effectiveBotUsername,
     expiresAt: now + 5 * 60 * 1000,
   });
 });
@@ -3001,13 +3286,14 @@ app.post('/api/rooms/:roomId/sync', (req, res) => {
 });
 
 async function startServer() {
-  if (process.env.NODE_ENV !== 'production') {
+  if (process.env.NODE_ENV !== 'production' && !isVercel) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
+  } else if (!isVercel) {
     const distPath = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distPath));
     app.get('/{*splat}', (_req, res) => {
@@ -3021,5 +3307,10 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!isVercel) {
+  void startServer();
+}
+
+export { app };
+export default app;
 

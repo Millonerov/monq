@@ -7,6 +7,7 @@ import {
   Track,
   VALIDATION_LIMITS,
 } from '../types';
+import { compressImageFileToDataUrl, parseJsonSafe } from '../utils/api';
 
 interface PlaylistModalProps {
   isOpen: boolean;
@@ -83,11 +84,18 @@ export function PlaylistModal({
       const formData = new FormData();
       formData.append('image', file);
       const resp = await fetch('/api/upload-image', { method: 'POST', body: formData });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Ошибка загрузки картинки');
-      setCoverUrl(data.imageUrl);
+      const parsed = await parseJsonSafe<{ imageUrl?: string }>(resp, 'Ошибка загрузки картинки');
+      if (parsed.ok && parsed.data?.imageUrl) {
+        setCoverUrl(parsed.data.imageUrl);
+      } else {
+        setCoverUrl(await compressImageFileToDataUrl(file));
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Ошибка загрузки');
+      try {
+        setCoverUrl(await compressImageFileToDataUrl(file));
+      } catch {
+        setError(err instanceof Error ? err.message : 'Ошибка загрузки');
+      }
     } finally {
       setUploadingCover(false);
     }
