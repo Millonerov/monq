@@ -1,10 +1,7 @@
-import type { IncomingMessage, ServerResponse } from 'http';
+let cachedApp = null;
+let loadErrorDetail = null;
 
-type RequestHandler = (req: IncomingMessage, res: ServerResponse) => unknown;
-let cachedApp: RequestHandler | null = null;
-let loadErrorDetail: string | null = null;
-
-export default async function handler(req: IncomingMessage, res: ServerResponse) {
+export default async function handler(req, res) {
   if (req.url && req.url.includes('__monq_path=')) {
     const urlObj = new URL(req.url, 'http://localhost');
     const monqPath = urlObj.searchParams.get('__monq_path');
@@ -12,7 +9,9 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       urlObj.searchParams.delete('__monq_path');
       const qs = urlObj.searchParams.toString();
       const basePath =
-        urlObj.pathname === '/api/index' || urlObj.pathname === '/api/index.ts'
+        urlObj.pathname === '/api/index' ||
+        urlObj.pathname === '/api/index.mjs' ||
+        urlObj.pathname === '/api/index.ts'
           ? `/api/${monqPath.replace(/^\/+/, '')}`
           : urlObj.pathname;
       req.url = `${basePath}${qs ? `?${qs}` : ''}`;
@@ -21,8 +20,8 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
   if (!cachedApp) {
     try {
-      const mod = await import('../server.js');
-      cachedApp = (mod.default || mod.app) as RequestHandler;
+      const mod = await import('./_server.mjs');
+      cachedApp = mod.default || mod.app;
       loadErrorDetail = null;
     } catch (err) {
       loadErrorDetail =

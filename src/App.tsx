@@ -76,6 +76,7 @@ import { auth, db } from './firebase';
 import {
   ACCENT_THEMES,
   AccentPreset,
+  COVER_PRESETS,
   CreatorStat,
   Donation,
   ListeningRoom,
@@ -84,6 +85,7 @@ import {
   Track,
   TrackComment,
   TrackLike,
+  TrackSourceType,
   UserProfile,
   VALIDATION_LIMITS,
   WALLPAPER_PRESETS,
@@ -818,6 +820,122 @@ function MonqWorkspace() {
       ),
     };
   }, [searchQuery, allTracks, publicCommunityPlaylists]);
+
+  const [onlineSearchTracks, setOnlineSearchTracks] = useState<Track[]>([]);
+  const [onlineSearching, setOnlineSearching] = useState(false);
+  const [onlineSearchError, setOnlineSearchError] = useState('');
+  const [savingOnlineId, setSavingOnlineId] = useState<string | null>(null);
+  const onlineSearchCacheRef = useRef<Map<string, Track[]>>(new Map());
+  const onlineSearchAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const raw = searchQuery.trim();
+    if (raw.length < 2) {
+      if (onlineSearchAbortRef.current) {
+        onlineSearchAbortRef.current.abort();
+        onlineSearchAbortRef.current = null;
+      }
+      setOnlineSearchTracks([]);
+      setOnlineSearching(false);
+      setOnlineSearchError('');
+      return;
+    }
+
+    const key = raw.toLowerCase();
+    const cached = onlineSearchCacheRef.current.get(key);
+    if (cached) {
+      if (onlineSearchAbortRef.current) {
+        onlineSearchAbortRef.current.abort();
+        onlineSearchAbortRef.current = null;
+      }
+      setOnlineSearchTracks(cached);
+      setOnlineSearching(false);
+      setOnlineSearchError('');
+      return;
+    }
+
+    const timer = window.setTimeout(async () => {
+      if (onlineSearchAbortRef.current) {
+        onlineSearchAbortRef.current.abort();
+      }
+      const ctrl = new AbortController();
+      onlineSearchAbortRef.current = ctrl;
+      setOnlineSearching(true);
+      setOnlineSearchError('');
+      try {
+        const resp = await fetch('/api/search-tracks', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query: raw }),
+          signal: ctrl.signal,
+        });
+        const parsed = await parseJsonSafe<{
+          items?: Array<{
+            id: string;
+            title: string;
+            artist: string;
+            durationSec: number;
+            coverUrl?: string;
+            audioUrl: string;
+            sourceType?: TrackSourceType;
+            genre?: string;
+            mood?: string;
+            bpm?: number;
+          }>;
+        }>(resp, 'Не удалось выполнить поиск треков');
+        if (ctrl.signal.aborted) return;
+        if (!parsed.ok || !parsed.data || !Array.isArray(parsed.data.items)) {
+          throw new Error(parsed.errorMessage || 'Не удалось выполнить поиск треков');
+        }
+        const now = Date.now();
+        const mapped: Track[] = parsed.data.items.map((item, idx) => ({
+          id: item.id,
+          title: item.title,
+          artist: item.artist,
+          genre: item.genre || 'Electronic',
+          mood: item.mood || 'Ночной драйв',
+          bpm: item.bpm || 122,
+          durationSec: item.durationSec || 180,
+          coverUrl: item.coverUrl || COVER_PRESETS[idx % COVER_PRESETS.length],
+          audioUrl: item.audioUrl,
+          sourceType: item.sourceType || 'soundcloud',
+          ownerUid: 'global_search',
+          creatorTelegram: item.id.startsWith('au_')
+            ? 'Audius'
+            : item.sourceType === 'youtube'
+              ? 'YouTube'
+              : item.sourceType === 'soundcloud'
+                ? 'SoundCloud'
+                : 'Monq',
+          isPublic: false,
+          playsCount: 0,
+          createdAt: now,
+          updatedAt: now,
+        }));
+        if (mapped.length > 0) {
+          if (onlineSearchCacheRef.current.size >= 60) {
+            const oldest = onlineSearchCacheRef.current.keys().next().value;
+            if (oldest) onlineSearchCacheRef.current.delete(oldest);
+          }
+          onlineSearchCacheRef.current.set(key, mapped);
+        }
+        setOnlineSearchTracks(mapped);
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError' || ctrl.signal.aborted) return;
+        setOnlineSearchTracks([]);
+        setOnlineSearchError(err instanceof Error ? err.message : 'Ошибка поиска');
+      } finally {
+        if (onlineSearchAbortRef.current === ctrl) {
+          onlineSearchAbortRef.current = null;
+          setOnlineSearching(false);
+        }
+      }
+    }, 300);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [searchQuery]);
 
   const creatorChart = useMemo(() => {
     const statsByHandle = new Map<string, CreatorStat>();
@@ -2872,21 +2990,147 @@ function MonqWorkspace() {
                   </div>
                 )}
 
+                {searchResults.tracks.length > 0 && (
+                  <div className="space-y-3">
+                    <h3 className="text-sm font-semibold text-zinc-300">
+                      В вашей библиотеке ({searchResults.tracks.length})
+                    </h3>
+                    <TwoColTrackGrid
+                      tracks={searchResults.tracks}
+                      currentTrackId={currentTrack?.id}
+                      isPlaying={isPlaying}
+                      likedSet={likedTrackSet}
+                      onPlay={(t) => playTrack(t, searchResults.tracks)}
+                      onToggleLike={handleToggleLike}
+                      onDonate={(t) => {
+                        void openDonationModal({ track: t });
+                      }}
+                    />
+                  </div>
+                )}
+
                 <div className="space-y-3">
-                  <h3 className="text-sm font-semibold text-zinc-300">
-                    Треки ({searchResults.tracks.length})
-                  </h3>
-                  <TwoColTrackGrid
-                    tracks={searchResults.tracks}
-                    currentTrackId={currentTrack?.id}
-                    isPlaying={isPlaying}
-                    likedSet={likedTrackSet}
-                    onPlay={(t) => playTrack(t, searchResults.tracks)}
-                    onToggleLike={handleToggleLike}
-                    onDonate={(t) => {
-                      void openDonationModal({ track: t });
-                    }}
-                  />
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-zinc-300 flex items-center gap-2">
+                      <span>Все треки по запросу</span>
+                      {onlineSearching && <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />}
+                    </h3>
+                    {onlineSearchTracks.length > 0 && (
+                      <span className="text-xs text-zinc-500">
+                        {onlineSearchTracks.length} трек(ов)
+                      </span>
+                    )}
+                  </div>
+
+                  {onlineSearchError ? (
+                    <p className="text-xs text-rose-400">{onlineSearchError}</p>
+                  ) : onlineSearchTracks.length === 0 && !onlineSearching ? (
+                    <p className="text-xs text-zinc-500">
+                      {searchQuery.trim().length < 2
+                        ? 'Введите минимум 2 символа для поиска по всем трекам.'
+                        : 'По этому запросу ничего не найдено.'}
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-1">
+                      {onlineSearchTracks.map((track) => {
+                        const active = currentTrack?.id === track.id;
+                        const alreadySaved = userTracks.some((u) => u.audioUrl === track.audioUrl);
+                        const isSavingThis = savingOnlineId === track.id;
+                        return (
+                          <div
+                            key={track.id}
+                            className={`group flex items-center justify-between gap-3 px-2.5 py-2 rounded-xl hover:bg-white/[0.06] transition-colors ${
+                              active ? 'bg-white/[0.07]' : ''
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => playTrack(track, onlineSearchTracks)}
+                              className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                            >
+                              <div className="relative w-11 h-11 rounded-lg overflow-hidden bg-zinc-900 shrink-0">
+                                <img
+                                  src={track.coverUrl}
+                                  alt={track.title}
+                                  loading="lazy"
+                                  referrerPolicy="no-referrer"
+                                  className="w-full h-full object-cover"
+                                />
+                                <div
+                                  className={`absolute inset-0 flex items-center justify-center bg-black/50 transition-opacity ${
+                                    active ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                                  }`}
+                                >
+                                  {active && isPlaying ? (
+                                    <Pause className="w-4 h-4 text-white fill-current" />
+                                  ) : (
+                                    <Play className="w-4 h-4 text-white fill-current ml-0.5" />
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="min-w-0">
+                                <p className={`text-sm font-medium truncate ${active ? 'text-sky-400' : 'text-white'}`}>
+                                  {track.title}
+                                </p>
+                                <p className="text-xs text-zinc-400 truncate">
+                                  {track.artist} · {track.creatorTelegram}
+                                </p>
+                              </div>
+                            </button>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                disabled={alreadySaved || isSavingThis}
+                                onClick={async () => {
+                                  setSavingOnlineId(track.id);
+                                  try {
+                                    await handleCreateTrack(
+                                      {
+                                        title: track.title,
+                                        artist: track.artist,
+                                        genre: track.genre,
+                                        mood: track.mood,
+                                        bpm: track.bpm,
+                                        durationSec: track.durationSec,
+                                        coverUrl: track.coverUrl,
+                                        audioUrl: track.audioUrl,
+                                        sourceType: track.sourceType,
+                                        isPublic: true,
+                                      },
+                                      ''
+                                    );
+                                    showToast(`Трек «${track.title}» добавлен в вашу библиотеку`);
+                                  } finally {
+                                    setSavingOnlineId(null);
+                                  }
+                                }}
+                                aria-label="Добавить в библиотеку"
+                                className={`px-2.5 py-1 rounded-lg text-[11px] transition-colors flex items-center gap-1 ${
+                                  alreadySaved
+                                    ? 'bg-emerald-500/15 text-emerald-300'
+                                    : 'bg-white/10 hover:bg-white/20 text-zinc-100'
+                                }`}
+                              >
+                                {isSavingThis ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : alreadySaved ? (
+                                  <Check className="w-3 h-3" />
+                                ) : (
+                                  <Plus className="w-3 h-3" />
+                                )}
+                                <span>{alreadySaved ? 'Добавлен' : 'В треки'}</span>
+                              </button>
+                              <span className="font-mono-nums text-xs text-zinc-500">
+                                {formatTime(track.durationSec)}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </motion.div>
             ) : selectedPlaylist ? (

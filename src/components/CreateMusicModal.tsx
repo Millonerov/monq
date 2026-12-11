@@ -248,6 +248,8 @@ export function CreateMusicModal({
       if ((err as { name?: string })?.name === 'AbortError' || controller.signal.aborted) {
         return;
       }
+      setSearchResults([]);
+      setLastSearchedQuery('');
       setError(err instanceof Error ? err.message : 'Ошибка поиска треков');
     } finally {
       if (searchAbortRef.current === controller) {
@@ -1259,7 +1261,7 @@ export function CreateMusicModal({
                             void handleSearchOrLinkAction();
                           }
                         }}
-                        placeholder="Unki, Miyagi или https://music.yandex.ru/..."
+                        placeholder="Название трека, артист или ссылка..."
                         className="w-full min-w-0 bg-[#0a0a0a] border border-white/10 rounded-xl pl-3.5 pr-9 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-sky-400"
                       />
                       {importQueryOrUrl && (
