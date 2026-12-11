@@ -36,6 +36,48 @@ const PUBLIC_CATALOG_KEY = 'monq_public_catalog_v2';
 const COMMENTS_KEY_PREFIX = 'monq_comments_v2:';
 const TG_SESSION_KEY = 'monq_tg_session_v1';
 const AUTO_WEB_UID_KEY = 'monq_auto_web_uid_v1';
+const DB_RESET_EPOCH_KEY = 'monq_clean_db_epoch_v1';
+
+/** One-time cleanup of pre-deploy test tracks from browser cache so cleared server DB stays empty */
+export function runOneTimeCleanCatalogMigration(): void {
+  try {
+    if (localStorage.getItem(DB_RESET_EPOCH_KEY) === '1') return;
+    localStorage.removeItem(PUBLIC_CATALOG_KEY);
+    const keysToUpdate: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(WORKSPACE_KEY_PREFIX)) {
+        keysToUpdate.push(k);
+      } else if (k && k.startsWith(COMMENTS_KEY_PREFIX)) {
+        localStorage.removeItem(k);
+      }
+    }
+    for (const k of keysToUpdate) {
+      try {
+        const raw = localStorage.getItem(k);
+        if (!raw) continue;
+        const parsed = JSON.parse(raw) as Partial<AccountWorkspace>;
+        if (parsed && parsed.profile) {
+          localStorage.setItem(
+            k,
+            JSON.stringify({
+              ...parsed,
+              userTracks: [],
+              userPlaylists: [],
+              likes: [],
+              updatedAt: Date.now(),
+            })
+          );
+        }
+      } catch {
+        localStorage.removeItem(k);
+      }
+    }
+    localStorage.setItem(DB_RESET_EPOCH_KEY, '1');
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function getOrCreateAutoWebUid(): string {
   try {

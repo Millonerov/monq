@@ -23,6 +23,8 @@ export interface UserProfile {
   isSupporter?: boolean;
   totalDonatedStars?: number;
   totalDonatedGram?: number;
+  bonusPlusUntil?: number;
+  referralCreditsCount?: number;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

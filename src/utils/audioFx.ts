@@ -11,11 +11,13 @@ export const CROSSFADE_STORAGE_KEY = 'monq_crossfade_v1';
 
 export function loadCrossfadeSec(): CrossfadeSec {
   try {
-    const raw = Number(localStorage.getItem(CROSSFADE_STORAGE_KEY));
-    if (raw === 0 || raw === 3 || raw === 5 || raw === 8) return raw;
-    return 3;
+    const raw = localStorage.getItem(CROSSFADE_STORAGE_KEY);
+    if (raw === null || raw === '') return 0;
+    const num = Number(raw);
+    if (num === 0 || num === 3 || num === 5 || num === 8) return num;
+    return 0;
   } catch {
-    return 3;
+    return 0;
   }
 }
 

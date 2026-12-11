@@ -26,6 +26,7 @@ interface GramModalProps {
   userUid?: string;
   telegramHandle?: string;
   telegramId?: string;
+  referredByUid?: string;
   onRequireAuth: () => void;
   onClose: () => void;
   onActivateSubscription: (txHash: string) => Promise<void>;
@@ -52,6 +53,7 @@ export function GramModal({
   userUid,
   telegramHandle,
   telegramId,
+  referredByUid,
   onRequireAuth,
   onClose,
   onActivateSubscription,
@@ -138,6 +140,7 @@ export function GramModal({
         uid: userUid,
         telegramHandle: telegramHandle || '@monq_user',
         ...(telegramId ? { telegramId } : {}),
+        ...(referredByUid && referredByUid !== userUid ? { referredByUid } : {}),
       }),
     })
       .then(async (res) => {
@@ -157,7 +160,7 @@ export function GramModal({
     return () => {
       cancelled = true;
     };
-  }, [mode, isAuthenticated, userUid, telegramHandle, telegramId, subscriptionActive]);
+  }, [mode, isAuthenticated, userUid, telegramHandle, telegramId, referredByUid, subscriptionActive]);
 
   const checkInvoiceNow = useCallback(
     async (invoiceId: string) => {

@@ -634,11 +634,11 @@ export function WaveStage({
           ) : (
             /* Mobile Playing: Clean Cover + Title + Waveform + Focused Controls */
             <motion.div
-              key={`mobile-wave-playing-${currentTrack.id}`}
-              initial={{ opacity: 0, scale: 0.96 }}
+              key="mobile-wave-playing"
+              initial={{ opacity: 0, scale: 0.98 }}
               animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.96 }}
-              transition={{ duration: 0.3 }}
+              exit={{ opacity: 0, scale: 0.98 }}
+              transition={{ duration: 0.16 }}
               className="flex-1 flex flex-col items-center justify-between gap-5 py-2"
             >
               {/* Subtle Floating Timed Comment Banner */}
@@ -910,11 +910,11 @@ export function WaveStage({
                 </motion.div>
               ) : (
                 <motion.div
-                  key={`wave-cover-${currentTrack.id}`}
-                  initial={{ opacity: 0, scale: 0.92 }}
+                  key="wave-cover-active"
+                  initial={{ opacity: 0, scale: 0.96 }}
                   animate={{ opacity: 1, scale: 1 }}
-                  exit={{ opacity: 0, scale: 0.92 }}
-                  transition={{ duration: 0.38, ease: [0.22, 1, 0.36, 1] }}
+                  exit={{ opacity: 0, scale: 0.96 }}
+                  transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
                   className="relative flex flex-col items-end text-right max-w-xs"
                 >
                   <div className="relative flex items-center justify-center">

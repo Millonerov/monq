@@ -44,8 +44,17 @@ export function CreatorModal({
     if (telegramHandle) params.set('handle', telegramHandle);
 
     fetch(`/api/creator/stars?${params.toString()}`)
-      .then((res) => (res.ok ? parseJsonSafe<any>(res) : null))
-      .then((data) => {
+      .then((res) =>
+        res.ok
+          ? parseJsonSafe<{
+              totalStarsReceived?: number;
+              tipsCount?: number;
+              tips?: CreatorStarTipItem[];
+            }>(res)
+          : null
+      )
+      .then((parsed) => {
+        const data = parsed?.ok ? parsed.data : null;
         if (!cancelled && data) {
           setTotalStarsReceived(Number(data.totalStarsReceived || 0));
           setTipsCount(Number(data.tipsCount || 0));

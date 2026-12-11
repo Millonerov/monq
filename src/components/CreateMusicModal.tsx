@@ -1,13 +1,14 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
   FileAudio,
   ImagePlus,
   Layers,
-  Link2,
   ListMusic,
   Loader2,
+  Pause,
+  Play,
   Search,
   Upload,
   X,
@@ -16,6 +17,7 @@ import {
 import {
   ACCENT_THEMES,
   AccentPreset,
+  COVER_PRESETS,
   Playlist,
   Track,
   TrackSourceType,
@@ -35,6 +37,19 @@ export interface BulkImportOptions {
   isPublic: boolean;
 }
 
+interface SearchTrackCandidate {
+  id: string;
+  title: string;
+  artist: string;
+  durationSec: number;
+  coverUrl?: string;
+  audioUrl: string;
+  sourceType: TrackSourceType;
+  genre?: string;
+  mood?: string;
+  bpm?: number;
+}
+
 interface BulkTrackDraft {
   uid: string;
   selected: boolean;
@@ -43,6 +58,7 @@ interface BulkTrackDraft {
   durationSec: number;
   sourceType: TrackSourceType;
   youtubeId?: string;
+  coverUrl?: string;
   audioUrl?: string;
   fallbackAudioUrl?: string;
   trackUrl?: string;
@@ -71,8 +87,17 @@ const PLATFORM_LABELS: Record<string, string> = {
   spotify: 'Spotify',
   soundcloud: 'SoundCloud',
   yandex: 'Яндекс Музыка',
+  catalog: 'Каталог Monq',
   text: 'Текстовый список',
 };
+
+function formatDurationCompact(sec?: number): string {
+  const s = Math.max(0, Math.round(sec || 0));
+  if (!s) return '0:00';
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}:${String(rem).padStart(2, '0')}`;
+}
 
 export function CreateMusicModal({
   isOpen,
@@ -84,7 +109,7 @@ export function CreateMusicModal({
   onCreateTrack,
   onBulkImportTracks,
 }: CreateMusicModalProps) {
-  const [mode, setMode] = useState<'file' | 'link' | 'bulk'>('file');
+  const [mode, setMode] = useState<'link' | 'file' | 'bulk'>('link');
   const [title, setTitle] = useState('');
   const [artist, setArtist] = useState('');
   const [inferredGenre, setInferredGenre] = useState<string>('Electronic');
@@ -93,13 +118,20 @@ export function CreateMusicModal({
   const [durationSec, setDurationSec] = useState(180);
   const [coverUrl, setCoverUrl] = useState<string>('');
   const [audioUrl, setAudioUrl] = useState('');
-  const [importUrl, setImportUrl] = useState('');
+  const [importQueryOrUrl, setImportQueryOrUrl] = useState('');
   const [youtubeId, setYoutubeId] = useState('');
-  const [sourceType, setSourceType] = useState<TrackSourceType>('upload');
+  const [sourceType, setSourceType] = useState<TrackSourceType>('soundcloud');
   const [importedPlatform, setImportedPlatform] = useState<string>('');
   const [needsAudioResolve, setNeedsAudioResolve] = useState(false);
   const [isPublic, setIsPublic] = useState(true);
   const [targetPlaylistId, setTargetPlaylistId] = useState('');
+
+  // Search results & inline preview state
+  const [searchResults, setSearchResults] = useState<SearchTrackCandidate[]>([]);
+  const [searchingTracks, setSearchingTracks] = useState(false);
+  const [previewPlayingId, setPreviewPlayingId] = useState<string | null>(null);
+  const [previewLoadingId, setPreviewLoadingId] = useState<string | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
 
   // Bulk import state
   const [bulkSourceMode, setBulkSourceMode] = useState<'url' | 'text'>('url');
@@ -109,6 +141,7 @@ export function CreateMusicModal({
   const [bulkPlaylistTitle, setBulkPlaylistTitle] = useState('');
   const [bulkTargetPlaylistId, setBulkTargetPlaylistId] = useState('');
   const [bulkIsPublic, setBulkIsPublic] = useState(false);
+  const [bulkOverrideCovers, setBulkOverrideCovers] = useState(false);
   const [bulkParsing, setBulkParsing] = useState(false);
   const [bulkRunning, setBulkRunning] = useState(false);
   const [bulkProgress, setBulkProgress] = useState({ done: 0, total: 0, ready: 0 });
@@ -122,12 +155,95 @@ export function CreateMusicModal({
   const [statusNote, setStatusNote] = useState('');
   const [error, setError] = useState('');
 
+  const stopPreview = () => {
+    const audio = previewAudioRef.current;
+    if (audio) {
+      audio.pause();
+      audio.src = '';
+    }
+    setPreviewPlayingId(null);
+    setPreviewLoadingId(null);
+  };
+
+  useEffect(() => {
+    if (!isOpen) {
+      stopPreview();
+    }
+  }, [isOpen]);
+
+  useEffect(() => {
+    return () => {
+      stopPreview();
+    };
+  }, []);
+
   if (!isOpen) return null;
   const accent = ACCENT_THEMES[accentPreset];
+
+  const isUrlInput = /^https?:\/\//i.test(importQueryOrUrl.trim());
+
+  const togglePreviewTrack = async (cand: SearchTrackCandidate) => {
+    if (previewPlayingId === cand.id) {
+      stopPreview();
+      return;
+    }
+
+    stopPreview();
+    setError('');
+    setPreviewLoadingId(cand.id);
+    try {
+      let audio = previewAudioRef.current;
+      if (!audio) {
+        audio = new Audio();
+        audio.preload = 'auto';
+        previewAudioRef.current = audio;
+      }
+      const resolvedSrc = new URL(cand.audioUrl, window.location.origin).href;
+      audio.src = resolvedSrc;
+      audio.volume = 0.8;
+      audio.onended = () => {
+        setPreviewPlayingId(null);
+      };
+      audio.onerror = () => {
+        setPreviewPlayingId(null);
+        setPreviewLoadingId(null);
+      };
+      await audio.play();
+      setPreviewPlayingId(cand.id);
+    } catch {
+      setError('Не удалось воспроизвести предпрослушивание этого варианта. Попробуйте другой трек.');
+      setPreviewPlayingId(null);
+    } finally {
+      setPreviewLoadingId(null);
+    }
+  };
+
+  const selectSearchCandidate = (cand: SearchTrackCandidate) => {
+    stopPreview();
+    setTitle(String(cand.title).slice(0, VALIDATION_LIMITS.TITLE_MAX));
+    setArtist(String(cand.artist).slice(0, VALIDATION_LIMITS.TITLE_MAX));
+    setDurationSec(Math.max(10, Math.min(7200, cand.durationSec || 180)));
+    setAudioUrl(cand.audioUrl);
+    if (cand.coverUrl) {
+      setCoverUrl(cand.coverUrl);
+    }
+    if (cand.genre) setInferredGenre(cand.genre);
+    if (cand.mood) setInferredMood(cand.mood);
+    if (cand.bpm) setInferredBpm(cand.bpm);
+    setSourceType(cand.sourceType || 'soundcloud');
+    setImportedPlatform(cand.sourceType || 'soundcloud');
+    setNeedsAudioResolve(false);
+    setYoutubeId('');
+    setError('');
+    setStatusNote(
+      `Выбран трек «${cand.title}» (${formatDurationCompact(cand.durationSec)}) · обложка и полный аудиопоток подключены.`
+    );
+  };
 
   const handleAudioFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    stopPreview();
     setError('');
     setUploadingAudio(true);
 
@@ -191,21 +307,60 @@ export function CreateMusicModal({
     }
   };
 
-  const handleLinkImport = async () => {
-    if (!importUrl.trim()) {
-      setError('Вставьте ссылку из Яндекс Музыки, Spotify, SoundCloud или YouTube');
+  const handleSearchOrLinkAction = async () => {
+    const raw = importQueryOrUrl.trim();
+    if (!raw) {
+      setError('Введите название трека для поиска или вставьте ссылку из Яндекс Музыки, Spotify, SoundCloud, YouTube');
       return;
     }
+
+    stopPreview();
     setError('');
     setStatusNote('');
+
+    if (!/^https?:\/\//i.test(raw)) {
+      // Search engine mode
+      setSearchingTracks(true);
+      setSearchResults([]);
+      try {
+        const resp = await fetch('/api/search-tracks', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query: raw }),
+        });
+        const parsed = await parseJsonSafe<{
+          items?: SearchTrackCandidate[];
+        }>(resp, 'Не удалось выполнить поиск треков');
+        if (!parsed.ok || !parsed.data || !Array.isArray(parsed.data.items)) {
+          throw new Error(parsed.errorMessage || 'Не удалось выполнить поиск треков');
+        }
+        const items = parsed.data.items;
+        setSearchResults(items);
+        if (items.length === 0) {
+          setStatusNote('Ничего не найдено по этому запросу. Попробуйте указать исполнителя и название.');
+        } else {
+          setStatusNote(
+            `Найдено ${items.length} вариант(ов): послушайте превью и нажмите «Выбрать» нужный трек.`
+          );
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Ошибка поиска треков');
+      } finally {
+        setSearchingTracks(false);
+      }
+      return;
+    }
+
+    // Direct URL import mode
     setImportingLink(true);
     setNeedsAudioResolve(false);
+    setSearchResults([]);
 
     try {
       const resp = await fetch('/api/import-track', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: importUrl.trim() }),
+        body: JSON.stringify({ url: raw }),
       });
       const parsed = await parseJsonSafe<{
         platform?: string;
@@ -217,6 +372,7 @@ export function CreateMusicModal({
         bpm?: number;
         durationSec?: number;
         videoId?: string;
+        coverUrl?: string;
         audioUrl?: string;
         needsManualMeta?: boolean;
       }>(resp, 'Не удалось импортировать трек по ссылке');
@@ -236,19 +392,22 @@ export function CreateMusicModal({
       if (data.mood) setInferredMood(data.mood);
       if (data.bpm) setInferredBpm(data.bpm);
       if (data.durationSec) setDurationSec(data.durationSec);
+      if (data.coverUrl) setCoverUrl(data.coverUrl);
       setYoutubeId(data.videoId || '');
 
       if (data.audioUrl) {
         setAudioUrl(data.audioUrl);
         setNeedsAudioResolve(false);
-        setStatusNote(`${platformName}: аудиопоток подключён. Загрузите свою обложку ниже.`);
+        setStatusNote(
+          `${platformName}: полный поток (${formatDurationCompact(data.durationSec)}) и обложка подключены.`
+        );
       } else {
         setAudioUrl('');
         setNeedsAudioResolve(true);
         setStatusNote(
           data.needsManualMeta
-            ? `${platformName}: введите название трека и исполнителя ниже и нажмите «Найти аудио».`
-            : `${platformName}: данные загружены. Нажмите «Найти аудио» для подключения потока.`
+            ? `${platformName}: укажите название трека и исполнителя ниже и нажмите «Найти аудио».`
+            : `${platformName}: метаданные загружены. Нажмите «Найти аудио» для подключения полного потока.`
         );
       }
     } catch (err) {
@@ -276,23 +435,27 @@ export function CreateMusicModal({
       });
       const parsed = await parseJsonSafe<{
         audioUrl?: string;
+        coverUrl?: string;
         durationSec?: number;
         genre?: string;
         mood?: string;
         bpm?: number;
       }>(resp, 'Не удалось найти аудиопоток');
-      if (!parsed.ok || !parsed.data?.audioUrl) {
+      const data = parsed.data;
+      if (!parsed.ok || !data?.audioUrl) {
         throw new Error(parsed.errorMessage || 'Не удалось найти аудиопоток');
       }
-      const data = parsed.data;
 
       setAudioUrl(data.audioUrl);
       if (data.durationSec) setDurationSec(data.durationSec);
+      if (data.coverUrl && !coverUrl) setCoverUrl(data.coverUrl);
       if (data.genre) setInferredGenre(data.genre);
       if (data.mood) setInferredMood(data.mood);
       if (data.bpm) setInferredBpm(data.bpm);
       setNeedsAudioResolve(false);
-      setStatusNote('Аудиопоток найден и готов к прослушиванию. Осталось добавить свою обложку.');
+      setStatusNote(
+        `Полный аудиопоток найден (${formatDurationCompact(data.durationSec)}) и готов к сохранению.`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не удалось найти аудиопоток');
     } finally {
@@ -328,26 +491,25 @@ export function CreateMusicModal({
         platform?: string;
         items?: Array<Omit<BulkTrackDraft, 'uid' | 'selected' | 'status'>>;
       }>(resp, 'Не удалось разобрать плейлист');
-      if (!parsed.ok || !parsed.data || !Array.isArray(parsed.data.items)) {
+      const data = parsed.data;
+      const rawItems = data?.items;
+      if (!parsed.ok || !data || !Array.isArray(rawItems)) {
         throw new Error(parsed.errorMessage || 'Не удалось разобрать плейлист');
       }
-      const data = parsed.data;
 
-      const drafts: BulkTrackDraft[] = data.items.map((item, idx) => ({
+      const drafts: BulkTrackDraft[] = rawItems.map((item, idx) => ({
         ...item,
         uid: `blk_${Date.now()}_${idx}`,
         selected: true,
         status: item.audioUrl ? 'ready' : 'pending',
       }));
       setBulkItems(drafts);
-      if (!bulkPlaylistTitle.trim() && data.playlistTitle) {
-        setBulkPlaylistTitle(data.playlistTitle.slice(0, 120));
-      } else if (data.playlistTitle) {
+      if (data.playlistTitle) {
         setBulkPlaylistTitle(data.playlistTitle.slice(0, 120));
       }
       const platformLabel = PLATFORM_LABELS[data.platform || ''] || 'Подборка';
       setBulkStatusNote(
-        `${platformLabel}: найдено ${drafts.length} трек(ов). Проверьте список, добавьте обложку и нажмите импорт.`
+        `${platformLabel}: найдено ${drafts.length} трек(ов). Полные версии и обложки подтянутся автоматически для каждого трека.`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка разбора плейлиста');
@@ -371,23 +533,19 @@ export function CreateMusicModal({
       setError('Укажите название нового плейлиста или выберите существующий');
       return;
     }
-    if (!coverUrl) {
-      setError('Загрузите одну обложку для импортируемой библиотеки — она применится ко всем трекам');
-      return;
-    }
     if (!onBulkImportTracks) return;
 
     setError('');
     setBulkRunning(true);
     setBulkProgress({ done: 0, total: selected.length, ready: 0 });
-    setBulkStatusNote('Подключаем аудиопотоки к выбранным трекам...');
+    setBulkStatusNote('Подключаем полные аудиопотоки и индивидуальные обложки для каждого трека...');
 
-    const resolvedTracks: TrackCreateInput[] = [];
+    const resolvedTracks: Array<{ index: number; track: TrackCreateInput }> = [];
     const resultsByUid = new Map<string, BulkTrackDraft['status']>();
     let doneCount = 0;
     let readyCount = 0;
 
-    const processOne = async (item: BulkTrackDraft) => {
+    const processOne = async (item: BulkTrackDraft, index: number) => {
       setBulkItems((prev) =>
         prev.map((x) => (x.uid === item.uid ? { ...x, status: 'resolving' } : x))
       );
@@ -396,6 +554,7 @@ export function CreateMusicModal({
       let finalTitle = item.title;
       let finalArtist = item.artist;
       let finalDuration = item.durationSec || 180;
+      let finalCoverUrl = item.coverUrl || '';
       let finalGenre = item.genre || 'Electronic';
       let finalMood = item.mood || 'Ночной драйв';
       let finalBpm = item.bpm || 122;
@@ -413,6 +572,7 @@ export function CreateMusicModal({
             title?: string;
             artist?: string;
             durationSec?: number;
+            coverUrl?: string;
             genre?: string;
             mood?: string;
             bpm?: number;
@@ -425,6 +585,7 @@ export function CreateMusicModal({
             if (impData.title) finalTitle = String(impData.title).slice(0, VALIDATION_LIMITS.TITLE_MAX);
             if (impData.artist) finalArtist = String(impData.artist).slice(0, VALIDATION_LIMITS.TITLE_MAX);
             if (impData.durationSec) finalDuration = Number(impData.durationSec) || finalDuration;
+            if (impData.coverUrl && !finalCoverUrl) finalCoverUrl = impData.coverUrl;
             if (impData.genre) finalGenre = impData.genre;
             if (impData.mood) finalMood = impData.mood;
             if (impData.bpm) finalBpm = Number(impData.bpm) || finalBpm;
@@ -434,7 +595,7 @@ export function CreateMusicModal({
           }
         }
 
-        if (!finalAudioUrl && finalTitle) {
+        if ((!finalAudioUrl || !finalCoverUrl) && finalTitle) {
           const cleanArtist = finalArtist === 'Monq Import' ? '' : finalArtist;
           const resResp = await fetch('/api/resolve-audio', {
             method: 'POST',
@@ -443,15 +604,21 @@ export function CreateMusicModal({
           });
           const resParsed = await parseJsonSafe<{
             audioUrl?: string;
+            coverUrl?: string;
             durationSec?: number;
             genre?: string;
             mood?: string;
             bpm?: number;
           }>(resResp);
-          if (resParsed.ok && resParsed.data?.audioUrl) {
+          if (resParsed.ok && resParsed.data) {
             const resData = resParsed.data;
-            finalAudioUrl = resData.audioUrl;
-            if (resData.durationSec) finalDuration = Number(resData.durationSec) || finalDuration;
+            if (!finalAudioUrl && resData.audioUrl) {
+              finalAudioUrl = resData.audioUrl;
+              if (resData.durationSec) finalDuration = Number(resData.durationSec) || finalDuration;
+            }
+            if (!finalCoverUrl && resData.coverUrl) {
+              finalCoverUrl = resData.coverUrl;
+            }
             if (resData.genre) finalGenre = resData.genre;
             if (resData.mood) finalMood = resData.mood;
             if (resData.bpm) finalBpm = Number(resData.bpm) || finalBpm;
@@ -460,28 +627,35 @@ export function CreateMusicModal({
 
         if (!finalAudioUrl && item.fallbackAudioUrl) {
           finalAudioUrl = item.fallbackAudioUrl;
-          finalDuration = 30;
         }
       } catch {
         // Non-fatal: mark failed below if audio still missing
       }
+
+      const resolvedCover =
+        bulkOverrideCovers && coverUrl
+          ? coverUrl
+          : finalCoverUrl || coverUrl || COVER_PRESETS[index % COVER_PRESETS.length];
 
       doneCount += 1;
       if (finalAudioUrl) {
         readyCount += 1;
         resultsByUid.set(item.uid, 'ready');
         resolvedTracks.push({
-          title: finalTitle.trim().slice(0, VALIDATION_LIMITS.TITLE_MAX) || 'Без названия',
-          artist: finalArtist.trim().slice(0, VALIDATION_LIMITS.TITLE_MAX) || 'Исполнитель',
-          genre: String(finalGenre).slice(0, 50) || 'Electronic',
-          mood: String(finalMood).slice(0, 50) || 'Ночной драйв',
-          bpm: Math.max(40, Math.min(240, Number(finalBpm) || 122)),
-          durationSec: Math.max(1, Math.min(7200, Number(finalDuration) || 180)),
-          coverUrl,
-          audioUrl: finalAudioUrl,
-          sourceType: finalSourceType,
-          ...(finalYoutubeId ? { youtubeId: finalYoutubeId } : {}),
-          isPublic: bulkIsPublic,
+          index,
+          track: {
+            title: finalTitle.trim().slice(0, VALIDATION_LIMITS.TITLE_MAX) || 'Без названия',
+            artist: finalArtist.trim().slice(0, VALIDATION_LIMITS.TITLE_MAX) || 'Исполнитель',
+            genre: String(finalGenre).slice(0, 50) || 'Electronic',
+            mood: String(finalMood).slice(0, 50) || 'Ночной драйв',
+            bpm: Math.max(40, Math.min(240, Number(finalBpm) || 122)),
+            durationSec: Math.max(10, Math.min(7200, Number(finalDuration) || 180)),
+            coverUrl: resolvedCover,
+            audioUrl: finalAudioUrl,
+            sourceType: finalSourceType,
+            ...(finalYoutubeId ? { youtubeId: finalYoutubeId } : {}),
+            isPublic: bulkIsPublic,
+          },
         });
       } else {
         resultsByUid.set(item.uid, 'failed');
@@ -490,7 +664,14 @@ export function CreateMusicModal({
       setBulkProgress({ done: doneCount, total: selected.length, ready: readyCount });
       setBulkItems((prev) =>
         prev.map((x) =>
-          x.uid === item.uid ? { ...x, status: resultsByUid.get(item.uid) || 'failed' } : x
+          x.uid === item.uid
+            ? {
+                ...x,
+                coverUrl: resolvedCover,
+                durationSec: finalDuration,
+                status: resultsByUid.get(item.uid) || 'failed',
+              }
+            : x
         )
       );
     };
@@ -499,7 +680,7 @@ export function CreateMusicModal({
       const BATCH_SIZE = 3;
       for (let i = 0; i < selected.length; i += BATCH_SIZE) {
         const slice = selected.slice(i, i + BATCH_SIZE);
-        await Promise.all(slice.map(processOne));
+        await Promise.all(slice.map((item, offset) => processOne(item, i + offset)));
       }
 
       if (resolvedTracks.length === 0) {
@@ -508,11 +689,20 @@ export function CreateMusicModal({
         return;
       }
 
-      setBulkStatusNote(`Сохраняем ${resolvedTracks.length} трек(ов) в базу Monq...`);
-      await onBulkImportTracks(resolvedTracks, {
+      const orderedTracks = resolvedTracks
+        .sort((a, b) => a.index - b.index)
+        .map((entry) => entry.track);
+
+      const playlistCover =
+        coverUrl ||
+        orderedTracks.find((t) => t.coverUrl)?.coverUrl ||
+        COVER_PRESETS[0];
+
+      setBulkStatusNote(`Сохраняем ${orderedTracks.length} трек(ов) в базу Monq...`);
+      await onBulkImportTracks(orderedTracks, {
         targetPlaylistId: bulkTargetPlaylistId,
         newPlaylistTitle: bulkPlaylistTitle.trim().slice(0, 120) || 'Моя библиотека',
-        coverUrl,
+        coverUrl: playlistCover,
         isPublic: bulkIsPublic,
       });
 
@@ -536,6 +726,7 @@ export function CreateMusicModal({
       return;
     }
     e.preventDefault();
+    stopPreview();
     if (!isAuthenticated) {
       onRequireAuth();
       return;
@@ -550,14 +741,12 @@ export function CreateMusicModal({
           ? 'Сначала загрузите аудиофайл'
           : needsAudioResolve
             ? 'Нажмите «Найти аудио», чтобы подключить поток'
-            : 'Сначала вставьте ссылку и нажмите «Импорт»'
+            : 'Сначала найдите трек по названию или вставьте ссылку'
       );
       return;
     }
-    if (!coverUrl) {
-      setError('Загрузите свою обложку для трека — без неё сохранить нельзя');
-      return;
-    }
+
+    const finalSingleCover = coverUrl || COVER_PRESETS[0];
 
     setError('');
     setSaving(true);
@@ -569,8 +758,8 @@ export function CreateMusicModal({
           genre: inferredGenre || 'Electronic',
           mood: inferredMood || 'Ночной драйв',
           bpm: Math.max(40, Math.min(240, Number(inferredBpm) || 122)),
-          durationSec: Math.max(1, Math.min(7200, Number(durationSec) || 180)),
-          coverUrl,
+          durationSec: Math.max(10, Math.min(7200, Number(durationSec) || 180)),
+          coverUrl: finalSingleCover,
           audioUrl,
           sourceType,
           ...(youtubeId ? { youtubeId } : {}),
@@ -582,7 +771,8 @@ export function CreateMusicModal({
       setArtist('');
       setCoverUrl('');
       setAudioUrl('');
-      setImportUrl('');
+      setImportQueryOrUrl('');
+      setSearchResults([]);
       setYoutubeId('');
       setImportedPlatform('');
       setNeedsAudioResolve(false);
@@ -605,7 +795,10 @@ export function CreateMusicModal({
           <button
             type="button"
             disabled={bulkRunning || saving}
-            onClick={onClose}
+            onClick={() => {
+              stopPreview();
+              onClose();
+            }}
             aria-label="Закрыть окно"
             className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-zinc-100 transition-colors disabled:opacity-40"
           >
@@ -620,6 +813,22 @@ export function CreateMusicModal({
               type="button"
               disabled={bulkRunning}
               onClick={() => {
+                stopPreview();
+                setMode('link');
+                setError('');
+              }}
+              className={`min-w-0 flex items-center justify-center gap-1.5 py-2.5 px-2 rounded-lg text-[11px] sm:text-xs transition-colors overflow-hidden ${
+                mode === 'link' ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <Search className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Поиск / Ссылка</span>
+            </button>
+            <button
+              type="button"
+              disabled={bulkRunning}
+              onClick={() => {
+                stopPreview();
                 setMode('file');
                 setError('');
               }}
@@ -634,20 +843,7 @@ export function CreateMusicModal({
               type="button"
               disabled={bulkRunning}
               onClick={() => {
-                setMode('link');
-                setError('');
-              }}
-              className={`min-w-0 flex items-center justify-center gap-1.5 py-2.5 px-2 rounded-lg text-[11px] sm:text-xs transition-colors overflow-hidden ${
-                mode === 'link' ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              <Link2 className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">По ссылке</span>
-            </button>
-            <button
-              type="button"
-              disabled={bulkRunning}
-              onClick={() => {
+                stopPreview();
                 setMode('bulk');
                 setError('');
               }}
@@ -699,7 +895,7 @@ export function CreateMusicModal({
               {bulkSourceMode === 'url' ? (
                 <div className="space-y-2">
                   <p className="text-[11px] text-zinc-400 leading-relaxed">
-                    Открытый плейлист YouTube, Spotify, SoundCloud или «Мне нравится» по ссылке из Яндекс Музыки (до 50 треков за раз).
+                    Открытый плейлист YouTube, Spotify, SoundCloud или «Мне нравится» по ссылке из Яндекс Музыки (до 50 полных треков с обложками).
                   </p>
                   <div className="flex flex-col sm:flex-row gap-2">
                     <input
@@ -707,7 +903,7 @@ export function CreateMusicModal({
                       value={bulkUrl}
                       disabled={bulkRunning}
                       onChange={(e) => setBulkUrl(e.target.value)}
-                      placeholder="https://youtube.com/playlist?list=... или spotify/yandex"
+                      placeholder="https://music.yandex.ru/playlists/... или spotify/youtube"
                       className="flex-1 min-w-0 bg-[#0a0a0a] border border-white/10 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-sky-400"
                     />
                     <button
@@ -724,7 +920,7 @@ export function CreateMusicModal({
               ) : (
                 <div className="space-y-2">
                   <p className="text-[11px] text-zinc-400 leading-relaxed">
-                    Вставьте построчно «Исполнитель — Название» или ссылки на треки (до 50 строк). Удобно для переноса «Любимого» из любого сервиса.
+                    Вставьте построчно «Исполнитель — Название» или ссылки на треки (до 50 строк). Для каждого трека подтянутся полная версия и обложка.
                   </p>
                   <textarea
                     rows={4}
@@ -787,22 +983,23 @@ export function CreateMusicModal({
                     </button>
                   </div>
 
-                  <div className="max-h-44 overflow-y-auto rounded-xl border border-white/10 bg-[#0a0a0a] divide-y divide-white/5">
+                  <div className="max-h-52 overflow-y-auto rounded-xl border border-white/10 bg-[#0a0a0a] divide-y divide-white/5">
                     {bulkItems.map((item) => (
-                      <label
+                      <div
                         key={item.uid}
+                        onClick={() => {
+                          if (bulkRunning) return;
+                          setBulkItems((prev) =>
+                            prev.map((x) =>
+                              x.uid === item.uid ? { ...x, selected: !x.selected } : x
+                            )
+                          );
+                        }}
                         className="flex items-center gap-2.5 px-3 py-2 text-xs hover:bg-white/[0.04] cursor-pointer"
                       >
                         <button
                           type="button"
                           disabled={bulkRunning}
-                          onClick={() =>
-                            setBulkItems((prev) =>
-                              prev.map((x) =>
-                                x.uid === item.uid ? { ...x, selected: !x.selected } : x
-                              )
-                            )
-                          }
                           aria-label={item.title}
                           className={`w-4 h-4 rounded flex items-center justify-center shrink-0 border ${
                             item.selected
@@ -812,9 +1009,22 @@ export function CreateMusicModal({
                         >
                           {item.selected && <Check className="w-3 h-3" />}
                         </button>
+                        {item.coverUrl ? (
+                          <img
+                            src={item.coverUrl}
+                            alt=""
+                            className="w-8 h-8 rounded object-cover shrink-0 bg-zinc-900"
+                          />
+                        ) : (
+                          <div className="w-8 h-8 rounded bg-zinc-900 flex items-center justify-center shrink-0 text-zinc-600">
+                            <ListMusic className="w-3.5 h-3.5" />
+                          </div>
+                        )}
                         <div className="min-w-0 flex-1">
                           <p className="text-zinc-100 truncate">{item.title}</p>
-                          <p className="text-[10px] text-zinc-500 truncate">{item.artist}</p>
+                          <p className="text-[10px] text-zinc-500 truncate">
+                            {item.artist} · {formatDurationCompact(item.durationSec)}
+                          </p>
                         </div>
                         <span className="shrink-0">
                           {item.status === 'resolving' ? (
@@ -824,10 +1034,10 @@ export function CreateMusicModal({
                           ) : item.status === 'failed' ? (
                             <XCircle className="w-3.5 h-3.5 text-rose-400" />
                           ) : (
-                            <span className="text-[10px] text-zinc-500">ожидает</span>
+                            <span className="text-[10px] text-zinc-500">готов</span>
                           )}
                         </span>
-                      </label>
+                      </div>
                     ))}
                   </div>
                 </div>
@@ -896,9 +1106,9 @@ export function CreateMusicModal({
                   )}
                 </label>
               ) : (
-                <div className="space-y-2.5">
+                <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2 text-xs text-zinc-400">
-                    <span className="truncate">Яндекс Музыка, Spotify, SoundCloud, YouTube</span>
+                    <span className="truncate">Введите название трека или вставьте ссылку</span>
                     {importedPlatform && (
                       <span className="text-sky-400 shrink-0">
                         {PLATFORM_LABELS[importedPlatform] || importedPlatform}
@@ -907,27 +1117,112 @@ export function CreateMusicModal({
                   </div>
                   <div className="flex flex-col sm:flex-row gap-2">
                     <input
-                      type="url"
-                      value={importUrl}
-                      onChange={(e) => setImportUrl(e.target.value)}
-                      placeholder="https://music.yandex.ru/... или spotify"
+                      type="text"
+                      value={importQueryOrUrl}
+                      onChange={(e) => setImportQueryOrUrl(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleSearchOrLinkAction();
+                        }
+                      }}
+                      placeholder="Miyagi Minor или https://music.yandex.ru/..."
                       className="flex-1 min-w-0 bg-[#0a0a0a] border border-white/10 rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-sky-400"
                     />
                     <button
                       type="button"
-                      onClick={handleLinkImport}
-                      disabled={importingLink}
+                      onClick={() => void handleSearchOrLinkAction()}
+                      disabled={importingLink || searchingTracks}
                       className={`px-4 py-2.5 rounded-xl text-xs whitespace-nowrap shrink-0 flex items-center justify-center gap-2 disabled:opacity-60 ${accent.button}`}
                     >
-                      {importingLink && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                      Импорт
+                      {(importingLink || searchingTracks) ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : isUrlInput ? null : (
+                        <Search className="w-3.5 h-3.5" />
+                      )}
+                      {isUrlInput ? 'Импорт' : 'Найти'}
                     </button>
                   </div>
+
+                  {searchResults.length > 0 && (
+                    <div className="space-y-1.5">
+                      <p className="text-[11px] text-zinc-400">
+                        Нажмите play для прослушивания и выберите подходящий трек:
+                      </p>
+                      <div className="max-h-60 overflow-y-auto rounded-xl border border-white/10 bg-[#0a0a0a] divide-y divide-white/5">
+                        {searchResults.map((cand) => {
+                          const isSelected = audioUrl === cand.audioUrl;
+                          const isPreviewPlaying = previewPlayingId === cand.id;
+                          const isPreviewBusy = previewLoadingId === cand.id;
+                          return (
+                            <div
+                              key={cand.id}
+                              className={`flex items-center gap-2.5 px-3 py-2.5 transition-colors ${
+                                isSelected ? 'bg-sky-500/10' : 'hover:bg-white/[0.04]'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => void togglePreviewTrack(cand)}
+                                aria-label={isPreviewPlaying ? 'Остановить превью' : 'Прослушать трек'}
+                                className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 transition-colors ${
+                                  isPreviewPlaying
+                                    ? 'bg-sky-400 text-zinc-950'
+                                    : 'bg-white/10 text-zinc-100 hover:bg-white/20'
+                                }`}
+                              >
+                                {isPreviewBusy ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : isPreviewPlaying ? (
+                                  <Pause className="w-3.5 h-3.5" />
+                                ) : (
+                                  <Play className="w-3.5 h-3.5 ml-0.5" />
+                                )}
+                              </button>
+
+                              {cand.coverUrl ? (
+                                <img
+                                  src={cand.coverUrl}
+                                  alt={cand.title}
+                                  className="w-10 h-10 rounded-lg object-cover shrink-0 bg-zinc-900"
+                                />
+                              ) : (
+                                <div className="w-10 h-10 rounded-lg bg-zinc-900 flex items-center justify-center shrink-0 text-zinc-600">
+                                  <ListMusic className="w-4 h-4" />
+                                </div>
+                              )}
+
+                              <div className="min-w-0 flex-1">
+                                <p className="text-xs text-zinc-100 truncate">{cand.title}</p>
+                                <p className="text-[11px] text-zinc-400 truncate">
+                                  {cand.artist} · {formatDurationCompact(cand.durationSec)}
+                                </p>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() => selectSearchCandidate(cand)}
+                                className={`px-3 py-1.5 rounded-lg text-[11px] shrink-0 transition-colors ${
+                                  isSelected
+                                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                                    : 'bg-white/10 hover:bg-white/20 text-zinc-100'
+                                }`}
+                              >
+                                {isSelected ? 'Выбран' : 'Выбрать'}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
                   {statusNote && (
                     <p className={`text-xs leading-relaxed ${audioUrl ? 'text-emerald-400' : 'text-amber-300'}`}>
                       {statusNote}
                     </p>
                   )}
+
                   {needsAudioResolve && (
                     <button
                       type="button"
@@ -974,32 +1269,62 @@ export function CreateMusicModal({
             </>
           )}
 
-          {/* Mandatory Custom Cover Upload ONLY (shared in bulk mode or single track) */}
+          {/* Auto Cover Preview + Optional Custom Override */}
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs text-zinc-400">
-                {mode === 'bulk' ? 'Обложка подборки и треков' : 'Своя обложка трека'}{' '}
-                <span className="text-sky-400">* обязательно</span>
+                {mode === 'bulk'
+                  ? 'Своя обложка (опционально — треки сами берут свои обложки)'
+                  : 'Обложка трека (подтягивается сама или загрузите свою)'}
               </span>
               {coverUrl && (
-                <label className="text-xs text-sky-400 hover:text-sky-300 cursor-pointer shrink-0">
-                  <input type="file" accept="image/*" onChange={handleCoverUpload} className="sr-only" />
-                  {uploadingCover ? 'Загрузка...' : 'Заменить фото'}
-                </label>
+                <div className="flex items-center gap-3 shrink-0">
+                  <label className="text-xs text-sky-400 hover:text-sky-300 cursor-pointer">
+                    <input type="file" accept="image/*" onChange={handleCoverUpload} className="sr-only" />
+                    {uploadingCover ? 'Загрузка...' : 'Заменить'}
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setCoverUrl('')}
+                    className="text-xs text-zinc-500 hover:text-zinc-300"
+                  >
+                    Сброс
+                  </button>
+                </div>
               )}
             </div>
 
             {coverUrl ? (
-              <div className="flex items-center gap-3.5 p-3 rounded-xl bg-[#0a0a0a] border border-white/10">
-                <img
-                  src={coverUrl}
-                  alt="Своя обложка"
-                  className="w-14 h-14 rounded-xl object-cover shrink-0 border border-white/15"
-                />
-                <div className="min-w-0 flex-1">
-                  <p className="text-xs text-emerald-400">Обложка загружена</p>
-                  <p className="text-[11px] text-zinc-500 mt-0.5">Используется только ваше изображение</p>
+              <div className="space-y-2">
+                <div className="flex items-center gap-3.5 p-3 rounded-xl bg-[#0a0a0a] border border-white/10">
+                  <img
+                    src={coverUrl}
+                    alt="Обложка"
+                    className="w-14 h-14 rounded-xl object-cover shrink-0 border border-white/15"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs text-emerald-400">Обложка подключена</p>
+                    <p className="text-[11px] text-zinc-500 mt-0.5 truncate">
+                      {mode === 'bulk'
+                        ? bulkOverrideCovers
+                          ? 'Заменит обложки всех треков подборки'
+                          : 'Используется как обложка плейлиста и для треков без фото'
+                        : 'Сохранится вместе с треком'}
+                    </p>
+                  </div>
                 </div>
+                {mode === 'bulk' && (
+                  <label className="flex items-center justify-between gap-3 px-3.5 py-2 rounded-xl bg-[#0a0a0a] border border-white/10 cursor-pointer">
+                    <span className="text-[11px] text-zinc-300">Заменить моей обложкой все треки</span>
+                    <input
+                      type="checkbox"
+                      checked={bulkOverrideCovers}
+                      disabled={bulkRunning}
+                      onChange={(e) => setBulkOverrideCovers(e.target.checked)}
+                      className="w-4 h-4 accent-sky-400 shrink-0"
+                    />
+                  </label>
+                )}
               </div>
             ) : (
               <label className="flex items-center gap-3.5 border border-dashed border-white/15 hover:border-sky-400/60 rounded-xl p-4 cursor-pointer transition-colors bg-[#0a0a0a]">
@@ -1013,9 +1338,11 @@ export function CreateMusicModal({
                   <>
                     <ImagePlus className="w-5 h-5 text-zinc-400 shrink-0" />
                     <div className="text-left min-w-0 flex-1">
-                      <p className="text-xs text-zinc-200 leading-snug">Загрузить свою обложку</p>
+                      <p className="text-xs text-zinc-200 leading-snug">Загрузить свою обложку (необязательно)</p>
                       <p className="text-[11px] text-zinc-500 leading-snug mt-0.5">
-                        JPG, PNG или WEBP · без обложки сохранение недоступно
+                        {mode === 'bulk'
+                          ? 'Для импорта по ссылке каждый трек сохранит свою оригинальную обложку'
+                          : 'При поиске или импорте обложка трека подгрузится автоматически'}
                       </p>
                     </div>
                   </>
@@ -1072,7 +1399,10 @@ export function CreateMusicModal({
             <button
               type="button"
               disabled={bulkRunning || saving}
-              onClick={onClose}
+              onClick={() => {
+                stopPreview();
+                onClose();
+              }}
               className="px-4 py-2.5 rounded-xl text-xs sm:text-sm text-zinc-400 hover:text-zinc-200 transition-colors disabled:opacity-40"
             >
               Отмена

@@ -19,9 +19,11 @@ import {
 } from 'firebase/firestore';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  Check,
   CheckCircle2,
   ChevronRight,
   Compass,
+  Copy,
   Globe,
   Heart,
   KeyRound,
@@ -38,9 +40,9 @@ import {
   Search,
   Send,
   Settings,
+  Share2,
   ShieldCheck,
   Sparkles,
-  Star,
   Trash2,
   Trophy,
   Upload,
@@ -94,6 +96,7 @@ import {
   readPublicCatalogLocal,
   readTgSessionLocal,
   readTrackCommentsLocal,
+  runOneTimeCleanCatalogMigration,
   sanitizeForStorage,
   withTimeout,
   writeAccountWorkspaceLocal,
@@ -136,6 +139,7 @@ const TRIAL_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
 const FIRST_SEEN_STORAGE_KEY = 'monq_first_seen_at';
 const DISCLAIMER_SEEN_STORAGE_KEY = 'monq_trial_disclaimer_v1';
 const PROMO_RECEIPT_STORAGE_KEY = 'monq_promo_receipt_v1';
+const REFERRED_BY_STORAGE_KEY = 'monq_referred_by_uid';
 
 function parseCreatedAtMs(value: unknown): number | null {
   if (!value) return null;
@@ -159,7 +163,10 @@ function MonqWorkspace() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [authUser, setAuthUser] = useState<FirebaseUser | null>(null);
-  const [autoWebUid] = useState<string>(() => getOrCreateAutoWebUid());
+  const [autoWebUid] = useState<string>(() => {
+    runOneTimeCleanCatalogMigration();
+    return getOrCreateAutoWebUid();
+  });
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [manualTgSession, setManualTgSession] = useState<ManualTelegramSession | null>(() =>
     readTgSessionLocal()
@@ -268,6 +275,18 @@ function MonqWorkspace() {
     }
   });
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [referredByUid, setReferredByUid] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem(REFERRED_BY_STORAGE_KEY) || '';
+      return /^[a-zA-Z0-9_-]{3,128}$/.test(saved) ? saved : '';
+    } catch {
+      return '';
+    }
+  });
+  const [bonusPlusUntil, setBonusPlusUntil] = useState<number>(0);
+  const [referralCreditsCount, setReferralCreditsCount] = useState<number>(0);
+  const [shareServiceOpen, setShareServiceOpen] = useState(false);
+  const [referralCopied, setReferralCopied] = useState(false);
   const lastCommentAtRef = useRef<number>(0);
 
   // 2-Step Lifetime Promo Code State
@@ -323,8 +342,16 @@ function MonqWorkspace() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ initData: tgApp.initData }),
         })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((data) => {
+          .then((r) => (r.ok ? parseJsonSafe<{
+            valid?: boolean;
+            user?: TelegramWebAppUser;
+            firstSeenAt?: number;
+            subscriptionActive?: boolean;
+            bonusPlusUntil?: number;
+            referralCreditsCount?: number;
+          }>(r) : null))
+          .then((parsed) => {
+            const data = parsed?.ok ? parsed.data : null;
             if (data?.valid && data.user) {
               setDetectedTgUser(data.user);
               if (typeof data.firstSeenAt === 'number') {
@@ -333,23 +360,50 @@ function MonqWorkspace() {
               if (data.subscriptionActive === true) {
                 setTgSubscriptionActive(true);
               }
+              if (typeof data.bonusPlusUntil === 'number' && data.bonusPlusUntil > 0) {
+                setBonusPlusUntil((prev) => Math.max(prev, data.bonusPlusUntil || 0));
+              }
+              if (typeof data.referralCreditsCount === 'number' && data.referralCreditsCount > 0) {
+                setReferralCreditsCount((prev) => Math.max(prev, data.referralCreditsCount || 0));
+              }
             }
           })
           .catch(() => {});
       }
-      if (tgApp.initDataUnsafe?.start_param === 'plus') {
+      const startParam = tgApp.initDataUnsafe?.start_param || '';
+      if (startParam === 'plus') {
         setGramModalMode('subscription');
+      } else if (startParam.startsWith('ref_')) {
+        const refFromTg = startParam.slice(4).trim();
+        if (/^[a-zA-Z0-9_-]{3,128}$/.test(refFromTg)) {
+          setReferredByUid(refFromTg);
+          try {
+            localStorage.setItem(REFERRED_BY_STORAGE_KEY, refFromTg);
+          } catch {
+            // ignore
+          }
+        }
       }
     }
 
     fetch('/api/telegram/config')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((cfg) => {
+      .then((r) => (r.ok ? parseJsonSafe<{ botUsername?: string }>(r) : null))
+      .then((parsed) => {
+        const cfg = parsed?.ok ? parsed.data : null;
         if (cfg?.botUsername) setBotUsername(cfg.botUsername);
       })
       .catch(() => {});
 
     const params = new URLSearchParams(window.location.search);
+    const refParam = params.get('ref')?.trim() || '';
+    if (refParam && /^[a-zA-Z0-9_-]{3,128}$/.test(refParam)) {
+      setReferredByUid(refParam);
+      try {
+        localStorage.setItem(REFERRED_BY_STORAGE_KEY, refParam);
+      } catch {
+        // ignore
+      }
+    }
     const roomParam = params.get('room');
     if (roomParam && /^[a-zA-Z0-9_-]{3,128}$/.test(roomParam)) {
       setActiveRoomId(roomParam);
@@ -369,8 +423,9 @@ function MonqWorkspace() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ txHash: parsed.txHash, signature: parsed.signature }),
           })
-            .then((r) => (r.ok ? r.json() : null))
-            .then((data) => {
+            .then((r) => (r.ok ? parseJsonSafe<{ valid?: boolean }>(r) : null))
+            .then((resParsed) => {
+              const data = resParsed?.ok ? resParsed.data : null;
               if (data?.valid) {
                 setTgSubscriptionActive(true);
                 setPromoLifetimeReceipt(parsed.txHash!);
@@ -437,20 +492,21 @@ function MonqWorkspace() {
     try {
       const res = await fetch('/api/catalog/public');
       if (res.ok) {
-        const data = (await res.json()) as {
+        const parsed = await parseJsonSafe<{
           tracks?: Track[];
           playlists?: Playlist[];
           creatorStats?: CreatorStat[];
-        };
-        if (Array.isArray(data.tracks) && data.tracks.length > 0) {
+        }>(res);
+        const data = parsed.ok && parsed.data ? parsed.data : {};
+        if (Array.isArray(data.tracks)) {
           nextTracks = data.tracks;
           setPublicTracks(nextTracks);
         }
-        if (Array.isArray(data.playlists) && data.playlists.length > 0) {
+        if (Array.isArray(data.playlists)) {
           nextPlaylists = data.playlists;
           setPublicPlaylists(nextPlaylists);
         }
-        if (Array.isArray(data.creatorStats) && data.creatorStats.length > 0) {
+        if (Array.isArray(data.creatorStats)) {
           nextStats = data.creatorStats;
           setCreatorStats(nextStats);
         }
@@ -605,15 +661,28 @@ function MonqWorkspace() {
 
     // 2. Fast background sync from Monq account server (/api/account/workspace)
     fetch(`/api/account/workspace?uid=${encodeURIComponent(uid)}`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (cancelled || activeUidRef.current !== uid) return;
+      .then((r) => (r.ok ? parseJsonSafe<{
+        subscriptionActive?: boolean;
+        firstSeenAt?: number;
+        bonusPlusUntil?: number;
+        referralCreditsCount?: number;
+        workspace?: AccountWorkspace | null;
+      }>(r) : null))
+      .then((parsed) => {
+        const data = parsed?.ok ? parsed.data : null;
+        if (!data || cancelled || activeUidRef.current !== uid) return;
         if (data?.subscriptionActive) {
           setTgSubscriptionActive(true);
         }
+        if (typeof data?.bonusPlusUntil === 'number' && data.bonusPlusUntil > 0) {
+          setBonusPlusUntil((prev) => Math.max(prev, data.bonusPlusUntil || 0));
+        }
+        if (typeof data?.referralCreditsCount === 'number' && data.referralCreditsCount > 0) {
+          setReferralCreditsCount((prev) => Math.max(prev, data.referralCreditsCount || 0));
+        }
         if (typeof data?.firstSeenAt === 'number' && data.firstSeenAt > 0) {
           setTgTrialStartedAt((prev) =>
-            prev ? Math.min(prev, data.firstSeenAt) : data.firstSeenAt
+            prev ? Math.min(prev, data.firstSeenAt!) : data.firstSeenAt!
           );
         }
 
@@ -817,12 +886,13 @@ function MonqWorkspace() {
     setTrackComments(localCmts);
 
     fetch(`/api/catalog/comments/${encodeURIComponent(trackId)}`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
+      .then((r) => (r.ok ? parseJsonSafe<{ comments?: TrackComment[] }>(r) : null))
+      .then((parsed) => {
+        const data = parsed?.ok ? parsed.data : null;
         if (Array.isArray(data?.comments) && data.comments.length > 0) {
           const m = new Map<string, TrackComment>();
           localCmts.forEach((c) => m.set(c.id, c));
-          (data.comments as TrackComment[]).forEach((c) => m.set(c.id, c));
+          data.comments.forEach((c) => m.set(c.id, c));
           const merged = Array.from(m.values()).sort((a, b) => a.timestampSec - b.timestampSec);
           setTrackComments(merged);
           writeTrackCommentsLocal(trackId, merged);
@@ -902,9 +972,10 @@ function MonqWorkspace() {
 
     const pollRoom = () => {
       fetch(`/api/rooms/${encodeURIComponent(activeRoomId)}`)
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data) => {
-          if (data?.room) applyRoomState(data.room as ListeningRoom);
+        .then((r) => (r.ok ? parseJsonSafe<{ room?: ListeningRoom }>(r) : null))
+        .then((parsed) => {
+          const data = parsed?.ok ? parsed.data : null;
+          if (data?.room) applyRoomState(data.room);
         })
         .catch(() => {});
     };
@@ -973,7 +1044,11 @@ function MonqWorkspace() {
   const activeAccent: AccentPreset = profile?.accentPreset ?? guestAccent;
   const accent = ACCENT_THEMES[activeAccent];
 
-  const hasPlusAccess = Boolean(profile?.subscriptionActive || tgSubscriptionActive);
+  const effectiveBonusUntil = Math.max(bonusPlusUntil, Number(profile?.bonusPlusUntil || 0));
+  const bonusMsLeft = Math.max(0, effectiveBonusUntil - nowMs);
+  const bonusDaysLeft = bonusMsLeft > 0 ? Math.ceil(bonusMsLeft / (24 * 60 * 60 * 1000)) : 0;
+  const isPaidSubscription = Boolean(profile?.subscriptionActive || tgSubscriptionActive);
+  const hasPlusAccess = Boolean(isPaidSubscription || bonusMsLeft > 0);
   const entryTimestampMs = useMemo(() => {
     const candidates = [
       parseCreatedAtMs(profile?.createdAt),
@@ -1081,6 +1156,7 @@ function MonqWorkspace() {
     const newIdx: 0 | 1 = oldIdx === 0 ? 1 : 0;
     const outgoing = getDeckAudio(oldIdx);
     const incoming = getDeckAudio(newIdx);
+    const resolvedUrl = new URL(nextTrack.audioUrl, window.location.origin).href;
 
     if (
       fadeDurationSec > 0 &&
@@ -1096,7 +1172,6 @@ function MonqWorkspace() {
         crossfadeRafRef.current = 0;
       }
 
-      const resolvedUrl = new URL(nextTrack.audioUrl, window.location.origin).href;
       incoming.src = resolvedUrl;
       incoming.currentTime = 0;
       incoming.load();
@@ -1142,6 +1217,29 @@ function MonqWorkspace() {
       return;
     }
 
+    // Instant zero-delay switch: cancel any active fade & start playback synchronously inside user click
+    if (crossfadeRafRef.current) {
+      cancelAnimationFrame(crossfadeRafRef.current);
+      crossfadeRafRef.current = 0;
+    }
+    isAutoCrossfadingRef.current = false;
+    if (incoming) {
+      incoming.pause();
+      incoming.currentTime = 0;
+    }
+    setDeckFadeGains(oldIdx === 0 ? 1 : 0, oldIdx === 1 ? 1 : 0);
+
+    if (outgoing && hasListeningAccess) {
+      if (outgoing.src !== resolvedUrl) {
+        outgoing.src = resolvedUrl;
+      }
+      outgoing.currentTime = 0;
+      crossfadePreloadedRef.current = { deckIdx: oldIdx, url: resolvedUrl };
+      outgoing.play().catch(() => {});
+    }
+
+    setCurrentTime(0);
+    setDuration(nextTrack.durationSec || 28);
     pushHistoryAndSetTrack(nextTrack);
     setIsPlaying(true);
   };
@@ -1156,16 +1254,38 @@ function MonqWorkspace() {
     return false;
   };
 
+  const handleTogglePlay = () => {
+    if (!guardListeningAccess()) return;
+    if (!currentTrack) return;
+    const activeAudio = getActiveAudio();
+    if (isPlaying) {
+      activeAudio?.pause();
+      setIsPlaying(false);
+      return;
+    }
+    if (activeAudio) {
+      const resolvedUrl = new URL(currentTrack.audioUrl, window.location.origin).href;
+      if (activeAudio.src !== resolvedUrl) {
+        activeAudio.src = resolvedUrl;
+        activeAudio.currentTime = 0;
+      }
+      crossfadePreloadedRef.current = { deckIdx: activeDeckRef.current, url: resolvedUrl };
+      setDeckFadeGains(activeDeckRef.current === 0 ? 1 : 0, activeDeckRef.current === 1 ? 1 : 0);
+      activeAudio.play().catch(() => {});
+    }
+    setIsPlaying(true);
+  };
+
   const playTrack = (track: Track, customQueue?: Track[]) => {
     if (!guardListeningAccess()) return;
     if (customQueue) setQueue(customQueue);
     if (currentTrack?.id === track.id) {
-      setIsPlaying((prev) => !prev);
+      handleTogglePlay();
       return;
     }
 
-    const manualFade = crossfadeSecRef.current > 0 ? Math.min(crossfadeSecRef.current, 1.4) : 0;
-    transitionToTrack(track, manualFade);
+    // Manual track clicks always switch immediately without fade delay
+    transitionToTrack(track, 0);
 
     if (authUser) {
       updateDoc(doc(db, 'tracks', track.id), {
@@ -1178,17 +1298,16 @@ function MonqWorkspace() {
   const handleStartPersonalWave = () => {
     if (!guardListeningAccess()) return;
     if (waveRecommendations.length === 0) {
-      showToast('Сначала загрузите свой трек или импортируйте с YouTube');
+      showToast('Сначала загрузите свой трек или найдите через поиск');
       setCreateMusicOpen(true);
       return;
     }
     if (currentTrack && queue.some((t) => t.id === currentTrack.id)) {
-      setIsPlaying((p) => !p);
+      handleTogglePlay();
       return;
     }
     setQueue(waveRecommendations);
-    pushHistoryAndSetTrack(waveRecommendations[0]);
-    setIsPlaying(true);
+    transitionToTrack(waveRecommendations[0], 0);
     showToast('Волна «Предпочтения» запущена');
   };
 
@@ -1198,8 +1317,7 @@ function MonqWorkspace() {
     if (pool.length === 0) return;
     const idx = pool.findIndex((t) => t.id === currentTrack?.id);
     const nextIdx = idx >= 0 && idx + 1 < pool.length ? idx + 1 : 0;
-    const manualFade = crossfadeSecRef.current > 0 ? Math.min(crossfadeSecRef.current, 1.4) : 0;
-    transitionToTrack(pool[nextIdx], manualFade);
+    transitionToTrack(pool[nextIdx], 0);
   };
 
   const handlePrev = () => {
@@ -1208,8 +1326,7 @@ function MonqWorkspace() {
     if (pool.length === 0) return;
     const idx = pool.findIndex((t) => t.id === currentTrack?.id);
     const prevIdx = idx > 0 ? idx - 1 : pool.length - 1;
-    const manualFade = crossfadeSecRef.current > 0 ? Math.min(crossfadeSecRef.current, 1.4) : 0;
-    transitionToTrack(pool[prevIdx], manualFade);
+    transitionToTrack(pool[prevIdx], 0);
   };
 
   const handleSeek = (val: number) => {
@@ -1258,6 +1375,26 @@ function MonqWorkspace() {
     if (deckIdx !== activeDeckRef.current || isAutoCrossfadingRef.current) return;
     handleNext();
   };
+
+  // Pre-warm next track stream in background so clicking Next starts playback without delay
+  const nextWarmTrackId = afterTracks[0]?.id;
+  const nextWarmAudioUrl = afterTracks[0]?.audioUrl;
+  useEffect(() => {
+    if (!isPlaying || !hasListeningAccess || !nextWarmAudioUrl || !nextWarmAudioUrl.startsWith('/api/stream-')) {
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => {
+      fetch(nextWarmAudioUrl, {
+        headers: { Range: 'bytes=0-1' },
+        signal: ctrl.signal,
+      }).catch(() => {});
+    }, 450);
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [currentTrack?.id, nextWarmTrackId, nextWarmAudioUrl, isPlaying, hasListeningAccess]);
 
   const handleTelegramSessionLogin = (
     user: TelegramWebAppUser,
@@ -1728,15 +1865,15 @@ function MonqWorkspace() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code }),
       });
-      const data = await parseJsonSafe<{ ok?: boolean; question?: string; error?: string }>(
+      const parsed = await parseJsonSafe<{ ok?: boolean; question?: string; error?: string }>(
         res,
         'Сервер проверки промокодов временно недоступен'
       );
-      if (!res.ok || !data.ok) {
-        setPromoError(data.error || 'Неверный промокод');
+      if (!parsed.ok || !parsed.data?.ok) {
+        setPromoError(parsed.data?.error || parsed.errorMessage || 'Неверный промокод');
         return;
       }
-      setPromoQuestion(data.question || 'Как зовут владельца Monq Music?');
+      setPromoQuestion(parsed.data.question || 'Как зовут владельца Monq Music?');
       setPromoStep('question');
       setPromoAnswerInput('');
     } catch (err) {
@@ -1766,15 +1903,16 @@ function MonqWorkspace() {
           uid: activeUid || '',
         }),
       });
-      const data = await parseJsonSafe<{
+      const parsed = await parseJsonSafe<{
         ok?: boolean;
         lifetime?: boolean;
         txHash?: string;
         signature?: string;
         error?: string;
       }>(res, 'Сервер активации промокодов временно недоступен');
-      if (!res.ok || !data.ok || !data.txHash || !data.signature) {
-        setPromoError(data.error || 'Неверный ответ');
+      const data = parsed.data;
+      if (!parsed.ok || !data?.ok || !data.txHash || !data.signature) {
+        setPromoError(data?.error || parsed.errorMessage || 'Неверный ответ');
         return;
       }
 
@@ -2034,14 +2172,14 @@ function MonqWorkspace() {
     if (!res.ok) {
       throw new Error('Комната не найдена или уже закрыта');
     }
-    const data = await parseJsonSafe<{ room?: ListeningRoom }>(
+    const parsed = await parseJsonSafe<{ room?: ListeningRoom }>(
       res,
       'Комната не найдена или уже закрыта'
     );
-    if (!data.room) {
-      throw new Error('Комната не найдена или уже закрыта');
+    if (!parsed.ok || !parsed.data?.room) {
+      throw new Error(parsed.errorMessage || 'Комната не найдена или уже закрыта');
     }
-    setActiveRoom(data.room);
+    setActiveRoom(parsed.data.room);
     setActiveRoomId(roomId);
     showToast(`Вызов принят · подключены к комнате #${roomId}`);
   };
@@ -3111,20 +3249,85 @@ function MonqWorkspace() {
                         }}
                         className="px-4 py-2 rounded-full bg-white/10 text-xs font-medium text-zinc-100 hover:bg-white/15 flex items-center gap-1.5 transition-colors"
                       >
-                        <Star className="w-3.5 h-3.5 text-amber-400 fill-amber-400" />
                         Баланс автора
                       </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setShareServiceOpen((v) => !v)}
+                        className="px-4 py-2 rounded-full bg-white/10 text-xs font-medium text-zinc-100 hover:bg-white/15 flex items-center gap-1.5 transition-colors"
+                      >
+                        <Share2 className="w-3.5 h-3.5" />
+                        Поделиться сервисом
+                      </button>
                     </div>
+
+                    {shareServiceOpen && (
+                      <div className="p-4 rounded-xl bg-black/40 border border-white/10 space-y-3">
+                        <div>
+                          <p className="text-xs font-semibold text-white">
+                            Пригласите друга — получите +3 дня Monq Plus
+                          </p>
+                          <p className="text-[11px] text-zinc-400 mt-1 leading-relaxed">
+                            Отправьте свою персональную ссылку. Как только приглашённый друг оплатит подписку Monq Plus, на ваш аккаунт автоматически начислится +3 дня доступа.
+                          </p>
+                        </div>
+
+                        {(referralCreditsCount > 0 || bonusDaysLeft > 0) && (
+                          <div className="flex flex-wrap gap-3 text-[11px] text-emerald-300">
+                            <span>Приглашений оплачено: {referralCreditsCount}</span>
+                            {bonusDaysLeft > 0 && <span>Бонус активен: {bonusDaysLeft} дн.</span>}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const shareUrl = `${window.location.origin}/?ref=${encodeURIComponent(activeUid)}`;
+                              navigator.clipboard?.writeText(shareUrl).catch(() => {});
+                              setReferralCopied(true);
+                              setTimeout(() => setReferralCopied(false), 2000);
+                              showToast('Реферальная ссылка скопирована');
+                            }}
+                            className="px-3.5 py-2 rounded-full bg-white/10 hover:bg-white/15 text-xs font-medium text-zinc-100 flex items-center gap-1.5 transition-colors"
+                          >
+                            {referralCopied ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-400" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                            {referralCopied ? 'Ссылка скопирована' : 'Скопировать ссылку'}
+                          </button>
+
+                          <a
+                            href={`https://t.me/share/url?url=${encodeURIComponent(
+                              `${window.location.origin}/?ref=${activeUid}`
+                            )}&text=${encodeURIComponent(
+                              'Слушай музыку без цензуры в Monq Music — 7 дней бесплатно!'
+                            )}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className={`px-3.5 py-2 rounded-full text-xs font-semibold flex items-center gap-1.5 ${accent.button}`}
+                          >
+                            <Send className="w-3.5 h-3.5" />
+                            Отправить в Telegram
+                          </a>
+                        </div>
+                      </div>
+                    )}
 
                     <div className="p-4 rounded-xl bg-black/30 flex items-center justify-between gap-4">
                       <div>
                         <p className="text-sm font-semibold text-white">Monq Plus · 99 звёзд</p>
                         <p className="text-xs text-zinc-400 mt-0.5">
-                          {hasPlusAccess
+                          {isPaidSubscription
                             ? 'Подписка активна · без автосписаний'
-                            : isTrialActive
-                              ? `7 дней бесплатно: осталось ${trialDaysLeft} дн. · дальше 99 звёзд вручную`
-                              : 'Бесплатные 7 дней истекли · оформите за 99 звёзд вручную'}
+                            : bonusDaysLeft > 0
+                              ? `Бонус по приглашениям активен: осталось ${bonusDaysLeft} дн.`
+                              : isTrialActive
+                                ? `7 дней бесплатно: осталось ${trialDaysLeft} дн. · дальше 99 звёзд вручную`
+                                : 'Бесплатные 7 дней истекли · оформите за 99 звёзд вручную'}
                         </p>
                       </div>
                       <button
@@ -3460,7 +3663,7 @@ function MonqWorkspace() {
               crossfadeSec={crossfadeSec}
               isLiked={currentTrack ? likedTrackSet.has(currentTrack.id) : false}
               accentPreset={activeAccent}
-              onTogglePlay={() => setIsPlaying((p) => !p)}
+              onTogglePlay={handleTogglePlay}
               onNext={handleNext}
               onPrev={handlePrev}
               onSeek={handleSeek}
@@ -3525,6 +3728,7 @@ function MonqWorkspace() {
               : undefined)
         }
         telegramId={profile?.telegramId || (detectedTgUser?.id ? String(detectedTgUser.id) : undefined)}
+        referredByUid={referredByUid || undefined}
         onRequireAuth={() => {
           setGramModalMode(null);
           setTelegramModalOpen(true);
