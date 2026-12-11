@@ -64,6 +64,7 @@ import { DuoWaveModal } from './components/DuoWaveModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FluidWaveAura } from './components/FluidWaveAura';
 import { GramModal } from './components/GramModal';
+import { HomeShortcutButton } from './components/HomeShortcutButton';
 import { PlaylistModal } from './components/PlaylistModal';
 import { ShareCardModal } from './components/ShareCardModal';
 import { SplashLoader } from './components/SplashLoader';
@@ -126,6 +127,12 @@ declare global {
           user?: TelegramWebAppUser;
           start_param?: string;
         };
+        addToHomeScreen?: () => void;
+        checkHomeScreenStatus?: (
+          callback: (status: 'unsupported' | 'unknown' | 'added' | 'missed') => void
+        ) => void;
+        onEvent?: (eventType: string, callback: () => void) => void;
+        offEvent?: (eventType: string, callback: () => void) => void;
         openInvoice?: (
           url: string,
           callback?: (status: 'paid' | 'cancelled' | 'failed' | 'pending') => void
@@ -1329,19 +1336,46 @@ function MonqWorkspace() {
     transitionToTrack(pool[prevIdx], 0);
   };
 
+  const syncMediaSessionPosition = (pos: number, dur: number) => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    if (typeof navigator.mediaSession.setPositionState !== 'function') return;
+    if (!Number.isFinite(dur) || dur <= 0) return;
+    const safePos = Math.max(0, Math.min(dur, Number.isFinite(pos) ? pos : 0));
+    try {
+      navigator.mediaSession.setPositionState({
+        duration: dur,
+        playbackRate: 1,
+        position: safePos,
+      });
+    } catch {
+      // Ignore on unsupported browsers
+    }
+  };
+
   const handleSeek = (val: number) => {
     const activeAudio = getActiveAudio();
     if (activeAudio) {
       activeAudio.currentTime = val;
       setCurrentTime(val);
+      const dur = Number.isFinite(activeAudio.duration) && activeAudio.duration > 0 ? activeAudio.duration : duration;
+      syncMediaSessionPosition(val, dur);
     }
   };
+
+  const lastMediaPosSyncRef = useRef(0);
 
   const handleDeckTimeUpdate = (deckIdx: 0 | 1) => {
     if (deckIdx !== activeDeckRef.current) return;
     const deck = getDeckAudio(deckIdx);
     if (!deck) return;
     setCurrentTime(deck.currentTime);
+
+    const nowMs = Date.now();
+    if (nowMs - lastMediaPosSyncRef.current >= 900) {
+      lastMediaPosSyncRef.current = nowMs;
+      const dur = Number.isFinite(deck.duration) && deck.duration > 0 ? deck.duration : duration;
+      syncMediaSessionPosition(deck.currentTime, dur);
+    }
 
     const cf = crossfadeSecRef.current;
     if (
@@ -1368,6 +1402,7 @@ function MonqWorkspace() {
     const deck = getDeckAudio(deckIdx);
     if (deck && Number.isFinite(deck.duration)) {
       setDuration(deck.duration);
+      syncMediaSessionPosition(deck.currentTime || 0, deck.duration);
     }
   };
 
@@ -1375,6 +1410,137 @@ function MonqWorkspace() {
     if (deckIdx !== activeDeckRef.current || isAutoCrossfadingRef.current) return;
     handleNext();
   };
+
+  const mediaActionsRef = useRef<{
+    play: () => void;
+    pause: () => void;
+    prev: () => void;
+    next: () => void;
+    seekTo: (val: number) => void;
+    seekBy: (delta: number) => void;
+  }>({
+    play: () => {},
+    pause: () => {},
+    prev: () => {},
+    next: () => {},
+    seekTo: () => {},
+    seekBy: () => {},
+  });
+
+  mediaActionsRef.current = {
+    play: () => {
+      if (!guardListeningAccess() || !currentTrack) return;
+      const activeAudio = getActiveAudio();
+      if (activeAudio) {
+        const resolvedUrl = new URL(currentTrack.audioUrl, window.location.origin).href;
+        if (activeAudio.src !== resolvedUrl) {
+          activeAudio.src = resolvedUrl;
+          activeAudio.currentTime = 0;
+        }
+        crossfadePreloadedRef.current = { deckIdx: activeDeckRef.current, url: resolvedUrl };
+        setDeckFadeGains(activeDeckRef.current === 0 ? 1 : 0, activeDeckRef.current === 1 ? 1 : 0);
+        activeAudio.play().catch(() => {});
+      }
+      setIsPlaying(true);
+    },
+    pause: () => {
+      getActiveAudio()?.pause();
+      setIsPlaying(false);
+    },
+    prev: () => handlePrev(),
+    next: () => handleNext(),
+    seekTo: (val: number) => handleSeek(val),
+    seekBy: (delta: number) => {
+      const activeAudio = getActiveAudio();
+      if (!activeAudio) return;
+      const dur = Number.isFinite(activeAudio.duration) && activeAudio.duration > 0 ? activeAudio.duration : duration;
+      const nextPos = Math.max(0, Math.min(dur, (activeAudio.currentTime || 0) + delta));
+      handleSeek(nextPos);
+    },
+  };
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    const actions: Array<[MediaSessionAction, MediaSessionActionHandler]> = [
+      ['play', () => mediaActionsRef.current.play()],
+      ['pause', () => mediaActionsRef.current.pause()],
+      ['previoustrack', () => mediaActionsRef.current.prev()],
+      ['nexttrack', () => mediaActionsRef.current.next()],
+      [
+        'seekto',
+        (details) => {
+          if (typeof details.seekTime === 'number' && Number.isFinite(details.seekTime)) {
+            mediaActionsRef.current.seekTo(details.seekTime);
+          }
+        },
+      ],
+      ['seekbackward', (details) => mediaActionsRef.current.seekBy(-(details.seekOffset || 10))],
+      ['seekforward', (details) => mediaActionsRef.current.seekBy(details.seekOffset || 10)],
+    ];
+
+    for (const [action, handler] of actions) {
+      try {
+        ms.setActionHandler(action, handler);
+      } catch {
+        // Ignore unsupported action handlers on specific browsers
+      }
+    }
+
+    return () => {
+      for (const [action] of actions) {
+        try {
+          ms.setActionHandler(action, null);
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    if (!currentTrack) {
+      ms.metadata = null;
+      ms.playbackState = 'none';
+      return;
+    }
+
+    const fallbackArt = new URL('/pwa-512x512.png', window.location.origin).href;
+    let coverArt = fallbackArt;
+    if (currentTrack.coverUrl) {
+      try {
+        coverArt = new URL(currentTrack.coverUrl, window.location.origin).href;
+      } catch {
+        coverArt = fallbackArt;
+      }
+    }
+
+    try {
+      ms.metadata = new MediaMetadata({
+        title: currentTrack.title || 'Monq',
+        artist: currentTrack.artist || 'Monq',
+        album: 'Monq Music',
+        artwork: [
+          { src: coverArt, sizes: '512x512' },
+          { src: coverArt, sizes: '192x192' },
+          { src: fallbackArt, sizes: '512x512', type: 'image/png' },
+        ],
+      });
+    } catch {
+      // Ignore MediaMetadata errors on restricted platforms
+    }
+  }, [currentTrack?.id, currentTrack?.title, currentTrack?.artist, currentTrack?.coverUrl]);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    navigator.mediaSession.playbackState = !currentTrack
+      ? 'none'
+      : isPlaying && hasListeningAccess
+        ? 'playing'
+        : 'paused';
+  }, [currentTrack, isPlaying, hasListeningAccess]);
 
   // Pre-warm next track stream in background so clicking Next starts playback without delay
   const nextWarmTrackId = afterTracks[0]?.id;
@@ -2643,18 +2809,21 @@ function MonqWorkspace() {
                 </nav>
               </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  setTelegramModalOpen(true);
-                }}
-                className="w-full py-2.5 px-4 rounded-xl bg-white/[0.06] text-xs font-medium text-zinc-200 text-center"
-              >
-                {isTelegramPermanentlyLinked && profile
-                  ? `Telegram · ${profile.telegramHandle}`
-                  : 'Синхронизация с Telegram'}
-              </button>
+              <div className="space-y-2">
+                <HomeShortcutButton variant="drawer" onActionToast={showToast} />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    setTelegramModalOpen(true);
+                  }}
+                  className="w-full py-2.5 px-4 rounded-xl bg-white/[0.06] text-xs font-medium text-zinc-200 text-center"
+                >
+                  {isTelegramPermanentlyLinked && profile
+                    ? `Telegram · ${profile.telegramHandle}`
+                    : 'Синхронизация с Telegram'}
+                </button>
+              </div>
             </motion.aside>
           </div>
         )}
@@ -3260,6 +3429,8 @@ function MonqWorkspace() {
                         <Share2 className="w-3.5 h-3.5" />
                         Поделиться сервисом
                       </button>
+
+                      <HomeShortcutButton variant="settings" onActionToast={showToast} />
                     </div>
 
                     {shareServiceOpen && (

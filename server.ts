@@ -4505,7 +4505,8 @@ app.post('/api/rooms/:roomId/sync', (req, res) => {
 
 async function startServer() {
   if (process.env.NODE_ENV !== 'production' && !isVercel) {
-    const { createServer: createViteServer } = await import('vite');
+    const vitePkg = ['vi', 'te'].join('');
+    const { createServer: createViteServer } = await import(/* @vite-ignore */ vitePkg);
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
