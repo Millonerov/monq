@@ -4,10 +4,25 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import multer from 'multer';
-import { chooseFormat, Ytdl } from '@distube/ytdl-core';
-import 'dotenv/config';
+import type { chooseFormat as ChooseFormatFn, Ytdl as YtdlClass } from '@distube/ytdl-core';
 
-const ytdl = new Ytdl();
+type YtdlModule = {
+  Ytdl: typeof YtdlClass;
+  chooseFormat: typeof ChooseFormatFn;
+};
+
+let cachedYtdlClient: { ytdl: InstanceType<typeof YtdlClass>; chooseFormat: typeof ChooseFormatFn } | null = null;
+async function getYtdlClient() {
+  if (cachedYtdlClient) return cachedYtdlClient;
+  const pkgName = ['@distube', 'ytdl-core'].join('/');
+  const mod = (await import(/* @vite-ignore */ pkgName)) as YtdlModule;
+  cachedYtdlClient = {
+    ytdl: new mod.Ytdl(),
+    chooseFormat: mod.chooseFormat,
+  };
+  return cachedYtdlClient;
+}
+
 const isVercel = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.VERCEL_ENV);
 const PORT = Number(process.env.PORT) || 3000;
 const app = express();
@@ -374,6 +389,7 @@ async function searchYouTubeTrackAudio(searchQuery: string): Promise<{
     const matches = Array.from(html.matchAll(/"videoId":"([a-zA-Z0-9_-]{11})"/g)).map((m) => m[1]);
     const uniqueIds = Array.from(new Set(matches)).slice(0, 4);
 
+    const { ytdl } = await getYtdlClient();
     for (const vid of uniqueIds) {
       try {
         const info = await Promise.race([
@@ -1188,6 +1204,7 @@ async function handleTrackImportRequest(req: express.Request, res: express.Respo
       streamMode = 'cached';
     } else {
       try {
+        const { ytdl } = await getYtdlClient();
         const info = await Promise.race([
           ytdl.getInfo(canonicalUrl),
           new Promise<never>((_, reject) => setTimeout(() => reject(new Error('ytdl timeout')), 6500)),
@@ -2838,6 +2855,7 @@ app.get('/api/stream-youtube/:videoId', async (req, res) => {
 
   try {
     const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    const { ytdl, chooseFormat } = await getYtdlClient();
     const info = await Promise.race([
       ytdl.getInfo(canonicalUrl),
       new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 6000)),
@@ -4504,6 +4522,14 @@ app.post('/api/rooms/:roomId/sync', (req, res) => {
 });
 
 async function startServer() {
+  if (!isVercel) {
+    try {
+      const dotenvPkg = ['dot', 'env/config'].join('');
+      await import(/* @vite-ignore */ dotenvPkg);
+    } catch {
+      // Optional in production
+    }
+  }
   if (process.env.NODE_ENV !== 'production' && !isVercel) {
     const vitePkg = ['vi', 'te'].join('');
     const { createServer: createViteServer } = await import(/* @vite-ignore */ vitePkg);
