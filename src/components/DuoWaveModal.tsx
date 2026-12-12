@@ -40,8 +40,12 @@ export function DuoWaveModal({
 
   if (!isOpen) return null;
 
+  const siteOrigin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'https://monq-s6wa.vercel.app';
   const shareUrl = activeRoom
-    ? `https://monq-s6wa.vercel.app/?room=${encodeURIComponent(activeRoom.id)}`
+    ? `${siteOrigin}/?room=${encodeURIComponent(activeRoom.id)}`
     : '';
   const telegramShareHref = activeRoom
     ? `https://t.me/share/url?url=${encodeURIComponent(shareUrl)}&text=${encodeURIComponent(

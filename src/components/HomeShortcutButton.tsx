@@ -221,7 +221,12 @@ export function HomeShortcutButton({
                 <p className="text-xs text-zinc-300 leading-relaxed">
                   Нажмите на три точки в правом верхнем углу окна мини-приложения Telegram и выберите{' '}
                   <span className="text-white">«Добавить на экран „Домой“»</span>, либо откройте{' '}
-                  <span className="text-sky-400">monq-s6wa.vercel.app</span> в браузере и установите ярлык там.
+                  <span className="text-sky-400">
+                    {typeof window !== 'undefined' && window.location?.host
+                      ? window.location.host
+                      : 'сайт Monq'}
+                  </span>{' '}
+                  в браузере и установите ярлык там.
                 </p>
               ) : isIOS ? (
                 <div className="space-y-2 text-xs text-zinc-300 leading-relaxed">

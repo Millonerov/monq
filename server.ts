@@ -26,6 +26,7 @@ async function getYtdlClient() {
 const isVercel = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.VERCEL_ENV);
 const PORT = Number(process.env.PORT) || 3000;
 const app = express();
+app.set('trust proxy', 1);
 
 function getEnvCaseInsensitive(...candidates: string[]): string {
   const lowerSet = new Set(candidates.map((c) => c.toLowerCase()));
@@ -41,15 +42,31 @@ const BOT_TOKEN = getEnvCaseInsensitive('bottoken', 'bot_token', 'BotToken', 'BO
 const PROMO_SECRET = getEnvCaseInsensitive('promo', 'PROMO', 'promo_code', 'PROMO_CODE');
 const MONQ_PLUS_STARS = 99;
 
-const PUBLIC_APP_URL = (
-  getEnvCaseInsensitive('BOT_SITE_URL', 'PUBLIC_SITE_URL') || 'https://monq-s6wa.vercel.app'
-)
-  .trim()
-  .replace(/\/+$/, '');
+function resolvePublicAppUrl(): string {
+  const explicit = getEnvCaseInsensitive('BOT_SITE_URL', 'PUBLIC_SITE_URL', 'RENDER_EXTERNAL_URL');
+  if (explicit) return explicit.replace(/\/+$/, '');
+  const railwayDomain = getEnvCaseInsensitive('RAILWAY_PUBLIC_DOMAIN');
+  if (railwayDomain) {
+    return `https://${railwayDomain.replace(/^https?:\/\//i, '').replace(/\/+$/, '')}`;
+  }
+  const koyebDomain = getEnvCaseInsensitive('KOYEB_PUBLIC_DOMAIN');
+  if (koyebDomain) {
+    return `https://${koyebDomain.replace(/^https?:\/\//i, '').replace(/\/+$/, '')}`;
+  }
+  return 'https://monq-s6wa.vercel.app';
+}
+
+const PUBLIC_APP_URL = resolvePublicAppUrl();
 const RECEIPT_SECRET =
   BOT_TOKEN || PROMO_SECRET
     ? crypto.createHash('sha256').update(`monq-receipt:${BOT_TOKEN}:${PROMO_SECRET}`).digest()
     : crypto.randomBytes(32);
+const TELEGRAM_WEBHOOK_SECRET =
+  getEnvCaseInsensitive('TELEGRAM_WEBHOOK_SECRET') ||
+  (BOT_TOKEN
+    ? crypto.createHmac('sha256', BOT_TOKEN).update('monq-tg-webhook-secret').digest('hex').slice(0, 48)
+    : '');
+let webhookRegisteredWithSecret = false;
 
 
 const uploadsDir = isVercel
@@ -65,14 +82,24 @@ try {
 
 app.use(express.json({ limit: '4mb' }));
 
-// Allow frontend hosted on monq-s6wa.vercel.app and previews to reach API cleanly
+// Allow frontend hosted on Render, Koyeb, Railway, Vercel, and local dev to reach API cleanly
 app.use('/api', (req, res, next) => {
   const origin = req.headers.origin;
+  let publicOrigin = '';
+  try {
+    publicOrigin = PUBLIC_APP_URL ? new URL(PUBLIC_APP_URL).origin : '';
+  } catch {
+    publicOrigin = '';
+  }
   if (
     origin &&
-    (origin === 'https://monq-s6wa.vercel.app' ||
+    (origin === publicOrigin ||
+      origin === 'https://monq-s6wa.vercel.app' ||
       origin === 'https://monq-s6wa-git-main-anona.vercel.app' ||
       /^https:\/\/monq-[a-z0-9-]+\.vercel\.app$/i.test(origin) ||
+      /^https:\/\/[a-z0-9-]+\.onrender\.com$/i.test(origin) ||
+      /^https:\/\/[a-z0-9.-]+\.koyeb\.app$/i.test(origin) ||
+      /^https:\/\/[a-z0-9-]+\.up\.railway\.app$/i.test(origin) ||
       origin.startsWith('http://localhost:') ||
       origin.startsWith('https://ais-'))
   ) {
@@ -3755,6 +3782,27 @@ async function initTelegramBot() {
       });
     }
 
+    const isPersistentProd =
+      process.env.NODE_ENV === 'production' &&
+      !isVercel &&
+      PUBLIC_APP_URL.startsWith('https://') &&
+      !PUBLIC_APP_URL.includes('monq-s6wa.vercel.app');
+
+    if (isPersistentProd && TELEGRAM_WEBHOOK_SECRET) {
+      const webhookUrl = `${PUBLIC_APP_URL}/api/telegram/webhook`;
+      const webhookSet = await tgApiRequest<boolean>('setWebhook', {
+        url: webhookUrl,
+        secret_token: TELEGRAM_WEBHOOK_SECRET,
+        allowed_updates: ['message', 'pre_checkout_query'],
+        drop_pending_updates: false,
+      });
+      if (webhookSet) {
+        webhookRegisteredWithSecret = true;
+        console.log(`Monq Telegram webhook active: ${webhookUrl}`);
+        return;
+      }
+    }
+
     await tgApiRequest('deleteWebhook', { drop_pending_updates: false });
 
     let offset = 0;
@@ -3858,9 +3906,18 @@ app.get('/api/telegram/config', async (_req, res) => {
   });
 });
 
-// Telegram Webhook handler for serverless environments (e.g., Vercel) where polling is inactive
+// Telegram Webhook handler for serverless and sleeping PaaS hosts (Render/Koyeb/Vercel)
 app.post('/api/telegram/webhook', async (req, res) => {
   try {
+    if (TELEGRAM_WEBHOOK_SECRET && (webhookRegisteredWithSecret || getEnvCaseInsensitive('TELEGRAM_WEBHOOK_SECRET'))) {
+      const headerToken = String(req.headers['x-telegram-bot-api-secret-token'] || '');
+      const a = Buffer.from(headerToken);
+      const b = Buffer.from(TELEGRAM_WEBHOOK_SECRET);
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        res.status(401).json({ ok: false });
+        return;
+      }
+    }
     if (req.body && typeof req.body === 'object') {
       await handleBotUpdate(req.body as Parameters<typeof handleBotUpdate>[0]);
     }
@@ -4540,8 +4597,25 @@ async function startServer() {
     app.use(vite.middlewares);
   } else if (!isVercel) {
     const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          if (
+            base === 'index.html' ||
+            base === 'sw.js' ||
+            base === 'registerSW.js' ||
+            base === 'manifest.webmanifest'
+          ) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
     app.get('/{*splat}', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

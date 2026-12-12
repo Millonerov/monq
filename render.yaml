@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: monq
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: NODE_ENV=production node api/_server.mjs
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: 22.20.0
+      - key: bottoken
+        sync: false
+      - key: promo
+        sync: false
+      - key: BOT_SITE_URL
+        sync: false
