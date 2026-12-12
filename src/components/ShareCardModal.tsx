@@ -16,7 +16,7 @@ export function ShareCardModal({ track, onClose }: ShareCardModalProps) {
   const siteOrigin =
     typeof window !== 'undefined' && window.location?.origin
       ? window.location.origin
-      : 'https://monq-s6wa.vercel.app';
+      : 'https://monq.onrender.com';
   const trackUrl = `${siteOrigin}/?track=${encodeURIComponent(track.id)}`;
   const tgShareHref = `https://t.me/share/url?url=${encodeURIComponent(
     trackUrl

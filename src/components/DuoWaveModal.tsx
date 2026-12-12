@@ -43,7 +43,7 @@ export function DuoWaveModal({
   const siteOrigin =
     typeof window !== 'undefined' && window.location?.origin
       ? window.location.origin
-      : 'https://monq-s6wa.vercel.app';
+      : 'https://monq.onrender.com';
   const shareUrl = activeRoom
     ? `${siteOrigin}/?room=${encodeURIComponent(activeRoom.id)}`
     : '';

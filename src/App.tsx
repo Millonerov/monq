@@ -1267,6 +1267,31 @@ function MonqWorkspace() {
     activeAudio.play().catch(() => {});
   }, [currentTrack, isPlaying, hasListeningAccess]);
 
+  // Pre-warm next track stream buffer in server RAM while current track plays
+  useEffect(() => {
+    if (!currentTrack || !isPlaying || !hasListeningAccess) return;
+    const pool = queue.length > 0 ? queue : waveRecommendations;
+    if (pool.length <= 1) return;
+    const idx = pool.findIndex((t) => t.id === currentTrack.id);
+    const nextTrack = pool[idx >= 0 && idx + 1 < pool.length ? idx + 1 : 0];
+    if (!nextTrack || nextTrack.id === currentTrack.id || !nextTrack.audioUrl.startsWith('/api/stream-')) {
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      fetch(nextTrack.audioUrl, {
+        headers: { Range: 'bytes=0-1' },
+        signal: controller.signal,
+      }).catch(() => {});
+    }, 2500);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [currentTrack?.id, isPlaying, hasListeningAccess, queue, waveRecommendations]);
+
   const pushHistoryAndSetTrack = (nextTrack: Track) => {
     if (currentTrack && currentTrack.id !== nextTrack.id) {
       setRecentHistory((prev) =>

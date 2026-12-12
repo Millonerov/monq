@@ -53,7 +53,7 @@ function resolvePublicAppUrl(): string {
   if (koyebDomain) {
     return `https://${koyebDomain.replace(/^https?:\/\//i, '').replace(/\/+$/, '')}`;
   }
-  return 'https://monq-s6wa.vercel.app';
+  return 'https://monq.onrender.com';
 }
 
 const PUBLIC_APP_URL = resolvePublicAppUrl();
@@ -1675,9 +1675,10 @@ app.post('/api/search-tracks', async (req, res) => {
       });
     };
 
-    scResults.forEach((sc) => pushCandidate(sc, 35));
-    audiusResults.forEach((au) => pushCandidate(au, 25));
-    ytResults.forEach((yt) => pushCandidate(yt, 15));
+    scResults.forEach((sc) => pushCandidate(sc, 75));
+    audiusResults.forEach((au) => pushCandidate(au, 65));
+    const ytBaseScore = scResults.length + audiusResults.length >= 10 ? -45 : 15;
+    ytResults.forEach((yt) => pushCandidate(yt, ytBaseScore));
 
     if (mergedPool.length < 15 && dzResults.length > 0) {
       dzResults.forEach((d, i) => {
@@ -2521,9 +2522,20 @@ app.post('/api/resolve-audio', async (req, res) => {
   });
 });
 
-// In-memory LRU cache & in-flight deduplication for SoundCloud audio buffers
+// In-memory LRU cache & streaming job deduplication for SoundCloud audio buffers
 const scAudioBufferCache = new Map<string, { buf: Buffer; mime: string; cachedAt: number }>();
-const scInFlightFetchMap = new Map<string, Promise<{ buf: Buffer; mime: string } | null>>();
+
+interface ScInFlightStreamJob {
+  segmentCount: number;
+  partBuffers: Array<Buffer | undefined>;
+  failedSegments: Set<number>;
+  mime: string;
+  listeners: Set<() => void>;
+  finished: boolean;
+  donePromise: Promise<{ buf: Buffer; mime: string } | null>;
+}
+
+const scInFlightJobs = new Map<string, ScInFlightStreamJob>();
 
 function sendBufferWithRange(
   req: express.Request,
@@ -2576,6 +2588,77 @@ function sendBufferWithRange(
   res.end(buf);
 }
 
+async function streamScJobToResponse(
+  req: express.Request,
+  res: express.Response,
+  job: ScInFlightStreamJob
+): Promise<boolean> {
+  const minInitialSegments = Math.min(2, job.segmentCount);
+  let clientClosed = false;
+  req.on('close', () => {
+    clientClosed = true;
+  });
+
+  // Wait only for init.mp4 + first audio segment (~200-400ms) instead of entire track
+  await new Promise<void>((resolve) => {
+    const checkReady = () => {
+      let ready = true;
+      for (let i = 0; i < minInitialSegments; i++) {
+        if (!job.partBuffers[i] && !job.failedSegments.has(i)) {
+          ready = false;
+          break;
+        }
+      }
+      if (ready || job.finished || clientClosed) {
+        job.listeners.delete(checkReady);
+        resolve();
+      }
+    };
+    job.listeners.add(checkReady);
+    checkReady();
+  });
+
+  if (clientClosed) return true;
+  if (!job.partBuffers[0]) return false;
+
+  res.status(200);
+  res.setHeader('Content-Type', job.mime);
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+
+  let cursor = 0;
+  await new Promise<void>((resolve) => {
+    const flushNext = () => {
+      if (clientClosed || res.writableEnded || res.destroyed) {
+        job.listeners.delete(flushNext);
+        resolve();
+        return;
+      }
+      while (cursor < job.segmentCount) {
+        const buf = job.partBuffers[cursor];
+        if (buf) {
+          res.write(buf);
+          cursor++;
+        } else if (job.failedSegments.has(cursor)) {
+          cursor++;
+        } else {
+          break;
+        }
+      }
+      if (cursor >= job.segmentCount || job.finished) {
+        job.listeners.delete(flushNext);
+        if (!res.writableEnded && !res.destroyed) {
+          res.end();
+        }
+        resolve();
+      }
+    };
+    job.listeners.add(flushNext);
+    flushNext();
+  });
+
+  return true;
+}
+
 app.get('/api/stream-sc/:scId', async (req, res) => {
   const scId = String(req.params.scId || '').trim();
   if (!/^\d{3,20}$/.test(scId)) {
@@ -2589,9 +2672,19 @@ app.get('/api/stream-sc/:scId', async (req, res) => {
     return;
   }
 
-  const inflight = scInFlightFetchMap.get(scId);
-  if (inflight) {
-    const awaited = await inflight;
+  const rawRange = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+  const isInitialOpenStream = !rawRange || /^bytes=0-\s*$/i.test(rawRange);
+
+  const existingJob = scInFlightJobs.get(scId);
+  if (existingJob) {
+    if (isInitialOpenStream && !isVercel) {
+      const ok = await streamScJobToResponse(req, res, existingJob);
+      if (!ok && !res.headersSent) {
+        res.status(502).json({ error: 'Не удалось загрузить аудиопоток' });
+      }
+      return;
+    }
+    const awaited = await existingJob.donePromise;
     if (awaited) {
       sendBufferWithRange(req, res, awaited.buf, awaited.mime);
       return;
@@ -2609,13 +2702,13 @@ app.get('/api/stream-sc/:scId', async (req, res) => {
     if (!trackItem || Date.now() - (scTrackMetaCache.get(scId)?.cachedAt || 0) > 10 * 60 * 1000) {
       let trResp = await fetch(
         `https://api-v2.soundcloud.com/tracks?ids=${encodeURIComponent(scId)}&client_id=${encodeURIComponent(cid)}`,
-        { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(5000) }
+        { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(4500) }
       ).catch(() => null);
       if (trResp && (trResp.status === 401 || trResp.status === 403)) {
         cid = await ensureSoundCloudClientId(undefined, true);
         trResp = await fetch(
           `https://api-v2.soundcloud.com/tracks?ids=${encodeURIComponent(scId)}&client_id=${encodeURIComponent(cid)}`,
-          { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(5000) }
+          { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(4500) }
         ).catch(() => null);
       }
       if (trResp?.ok) {
@@ -2678,7 +2771,7 @@ app.get('/api/stream-sc/:scId', async (req, res) => {
       }
     }
 
-    // HLS fMP4 / AAC stream -> fetch init.mp4 + data*.m4s segments & assemble clean audio/mp4 buffer
+    // HLS fMP4 / AAC stream -> sequential sliding-window fetch with immediate byte streaming
     const hlsTranscoding =
       (isVercel
         ? transcodings.find((t) => t.preset === 'aac_96k' && t.url && !t.snipped)
@@ -2697,7 +2790,7 @@ app.get('/api/stream-sc/:scId', async (req, res) => {
       : '';
     const stResp = await fetch(
       `${hlsTranscoding.url}${hlsTranscoding.url.includes('?') ? '&' : '?'}client_id=${encodeURIComponent(cid)}${authParam}`,
-      { signal: AbortSignal.timeout(5000) }
+      { signal: AbortSignal.timeout(4500) }
     );
     if (!stResp.ok) {
       res.status(502).json({ error: 'Ошибка получения ссылки HLS' });
@@ -2709,7 +2802,7 @@ app.get('/api/stream-sc/:scId', async (req, res) => {
       return;
     }
 
-    const m3u8Text = await (await fetch(stJson.url, { signal: AbortSignal.timeout(6000) })).text();
+    const m3u8Text = await (await fetch(stJson.url, { signal: AbortSignal.timeout(5000) })).text();
     const segmentUrls: string[] = [];
     const mapMatch = m3u8Text.match(/#EXT-X-MAP:URI="([^"]+)"/);
     if (mapMatch?.[1]) {
@@ -2727,42 +2820,74 @@ app.get('/api/stream-sc/:scId', async (req, res) => {
       return;
     }
 
-    const assembleTask = (async (): Promise<{ buf: Buffer; mime: string } | null> => {
-      const partBuffers: Buffer[] = new Array(segmentUrls.length);
-      const CONCURRENCY = 20;
-      for (let i = 0; i < segmentUrls.length; i += CONCURRENCY) {
-        const batch = segmentUrls.slice(i, i + CONCURRENCY);
-        await Promise.all(
-          batch.map(async (segUrl, offsetIdx) => {
-            const segResp = await fetch(segUrl, { signal: AbortSignal.timeout(8000) }).catch(() => null);
-            if (segResp?.ok) {
-              partBuffers[i + offsetIdx] = Buffer.from(await segResp.arrayBuffer());
-            }
-          })
-        );
-      }
-
-      const fullBuf = Buffer.concat(partBuffers.filter(Boolean));
-      if (fullBuf.length === 0) return null;
-
-      const mime = m3u8Text.includes('#EXT-X-MAP') || hlsTranscoding.format?.mime_type?.includes('mp4')
+    const mime =
+      m3u8Text.includes('#EXT-X-MAP') || hlsTranscoding.format?.mime_type?.includes('mp4')
         ? 'audio/mp4'
         : 'audio/aac';
 
-      if (scAudioBufferCache.size >= 24) {
+    const job: ScInFlightStreamJob = {
+      segmentCount: segmentUrls.length,
+      partBuffers: new Array<Buffer | undefined>(segmentUrls.length),
+      failedSegments: new Set<number>(),
+      mime,
+      listeners: new Set<() => void>(),
+      finished: false,
+      donePromise: Promise.resolve(null),
+    };
+
+    const notifyListeners = () => {
+      for (const fn of job.listeners) {
+        fn();
+      }
+    };
+
+    job.donePromise = (async (): Promise<{ buf: Buffer; mime: string } | null> => {
+      let nextIdx = 0;
+      const workerCount = Math.min(14, segmentUrls.length);
+      const runWorker = async () => {
+        while (true) {
+          const idx = nextIdx++;
+          if (idx >= segmentUrls.length) break;
+          const segUrl = segmentUrls[idx];
+          const segResp = await fetch(segUrl, { signal: AbortSignal.timeout(8000) }).catch(() => null);
+          if (segResp?.ok) {
+            job.partBuffers[idx] = Buffer.from(await segResp.arrayBuffer());
+          } else {
+            job.failedSegments.add(idx);
+          }
+          notifyListeners();
+        }
+      };
+
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+      job.finished = true;
+      notifyListeners();
+
+      const fullBuf = Buffer.concat(job.partBuffers.filter((b): b is Buffer => Boolean(b)));
+      if (fullBuf.length === 0) return null;
+
+      if (scAudioBufferCache.size >= 48) {
         const oldestKey = scAudioBufferCache.keys().next().value;
         if (oldestKey) scAudioBufferCache.delete(oldestKey);
       }
       const entry = { buf: fullBuf, mime, cachedAt: Date.now() };
       scAudioBufferCache.set(scId, entry);
       return entry;
-    })();
-
-    scInFlightFetchMap.set(scId, assembleTask);
-    const assembled = await assembleTask.finally(() => {
-      scInFlightFetchMap.delete(scId);
+    })().finally(() => {
+      scInFlightJobs.delete(scId);
     });
 
+    scInFlightJobs.set(scId, job);
+
+    if (isInitialOpenStream && !isVercel) {
+      const ok = await streamScJobToResponse(req, res, job);
+      if (!ok && !res.headersSent) {
+        res.status(502).json({ error: 'Не удалось загрузить аудиопоток' });
+      }
+      return;
+    }
+
+    const assembled = await job.donePromise;
     if (!assembled) {
       res.status(502).json({ error: 'Не удалось загрузить аудиопоток' });
       return;
@@ -2866,6 +2991,8 @@ app.get('/api/stream-external', async (req, res) => {
   }
 });
 
+let ytdlBlockedUntil = 0;
+
 app.get('/api/stream-youtube/:videoId', async (req, res) => {
   const videoId = String(req.params.videoId || '');
   if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
@@ -2880,45 +3007,53 @@ app.get('/api/stream-youtube/:videoId', async (req, res) => {
     return;
   }
 
-  try {
-    const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
-    const { ytdl, chooseFormat } = await getYtdlClient();
-    const info = await Promise.race([
-      ytdl.getInfo(canonicalUrl),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 6000)),
-    ]);
-    const format = chooseFormat(info.formats, {
-      quality: 'highestaudio',
-      filter: { hasAudio: true, hasVideo: false },
-    });
-    if (format && format.url) {
-      res.setHeader('Content-Type', format.mimeType?.split(';')[0] || 'audio/webm');
-      const stream = ytdl.download(info, { format });
-      stream.on('error', () => {
-        if (!res.headersSent) {
-          res.status(502).json({ error: 'Ошибка потоковой передачи YouTube' });
-        } else {
-          res.end();
-        }
+  if (Date.now() > ytdlBlockedUntil) {
+    try {
+      const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
+      const { ytdl, chooseFormat } = await getYtdlClient();
+      const info = await Promise.race([
+        ytdl.getInfo(canonicalUrl),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 2500)),
+      ]);
+      const format = chooseFormat(info.formats, {
+        quality: 'highestaudio',
+        filter: { hasAudio: true, hasVideo: false },
       });
-      stream.pipe(res);
-      return;
+      if (format && format.url) {
+        res.setHeader('Content-Type', format.mimeType?.split(';')[0] || 'audio/webm');
+        const stream = ytdl.download(info, { format });
+        stream.on('error', () => {
+          if (!res.headersSent) {
+            res.status(502).json({ error: 'Ошибка потоковой передачи YouTube' });
+          } else {
+            res.end();
+          }
+        });
+        stream.pipe(res);
+        return;
+      }
+    } catch {
+      // Cloud IP bot-check cooldown: avoid wasting 2.5s on subsequent requests
+      ytdlBlockedUntil = Date.now() + 10 * 60 * 1000;
     }
-  } catch {
-    // Cloud IP bot-check fallback: resolve matching SoundCloud full stream via YT oEmbed title
   }
 
   try {
     const oeResp = await fetch(
       `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}&format=json`,
-      { signal: AbortSignal.timeout(4000) }
+      { signal: AbortSignal.timeout(3000) }
     );
     if (oeResp.ok) {
       const oe = (await oeResp.json()) as { title?: string; author_name?: string };
       if (oe.title) {
-        const resolved = await resolveFullLengthTrack(oe.title, oe.author_name || '');
-        if (resolved?.audioUrl?.startsWith('/api/stream-sc/')) {
-          res.redirect(307, resolved.audioUrl);
+        const cleanQuery = `${oe.author_name || ''} ${oe.title}`.replace(/\s+/g, ' ').trim();
+        const [scMatches, auMatches] = await Promise.all([
+          searchSoundCloudTracks(cleanQuery, 3),
+          searchAudiusTracks(cleanQuery, 2),
+        ]);
+        const fallback = scMatches[0] || auMatches[0];
+        if (fallback?.audioUrl) {
+          res.redirect(307, fallback.audioUrl);
           return;
         }
       }
@@ -3785,8 +3920,7 @@ async function initTelegramBot() {
     const isPersistentProd =
       process.env.NODE_ENV === 'production' &&
       !isVercel &&
-      PUBLIC_APP_URL.startsWith('https://') &&
-      !PUBLIC_APP_URL.includes('monq-s6wa.vercel.app');
+      PUBLIC_APP_URL.startsWith('https://');
 
     if (isPersistentProd && TELEGRAM_WEBHOOK_SECRET) {
       const webhookUrl = `${PUBLIC_APP_URL}/api/telegram/webhook`;

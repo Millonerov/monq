@@ -133,6 +133,7 @@ export function CreateMusicModal({
   const [previewPlayingId, setPreviewPlayingId] = useState<string | null>(null);
   const [previewLoadingId, setPreviewLoadingId] = useState<string | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const previewReqTokenRef = useRef(0);
   const searchCacheRef = useRef<Map<string, SearchTrackCandidate[]>>(new Map());
   const searchAbortRef = useRef<AbortController | null>(null);
   const debounceTimerRef = useRef<number | null>(null);
@@ -161,10 +162,14 @@ export function CreateMusicModal({
   const [error, setError] = useState('');
 
   const stopPreview = () => {
+    previewReqTokenRef.current += 1;
     const audio = previewAudioRef.current;
     if (audio) {
+      audio.onended = null;
+      audio.onerror = null;
       audio.pause();
-      audio.src = '';
+      audio.removeAttribute('src');
+      audio.load();
     }
     setPreviewPlayingId(null);
     setPreviewLoadingId(null);
@@ -329,12 +334,13 @@ export function CreateMusicModal({
   const isUrlInput = /^https?:\/\//i.test(importQueryOrUrl.trim());
 
   const togglePreviewTrack = async (cand: SearchTrackCandidate) => {
-    if (previewPlayingId === cand.id) {
+    if (previewPlayingId === cand.id || previewLoadingId === cand.id) {
       stopPreview();
       return;
     }
 
     stopPreview();
+    const token = previewReqTokenRef.current;
     setError('');
     setPreviewLoadingId(cand.id);
     try {
@@ -348,19 +354,27 @@ export function CreateMusicModal({
       audio.src = resolvedSrc;
       audio.volume = 0.8;
       audio.onended = () => {
+        if (previewReqTokenRef.current !== token) return;
         setPreviewPlayingId(null);
       };
       audio.onerror = () => {
+        if (previewReqTokenRef.current !== token) return;
         setPreviewPlayingId(null);
         setPreviewLoadingId(null);
+        setError('Не удалось воспроизвести предпрослушивание этого варианта. Попробуйте другой трек.');
       };
       await audio.play();
+      if (previewReqTokenRef.current !== token) return;
       setPreviewPlayingId(cand.id);
-    } catch {
+    } catch (err) {
+      if (previewReqTokenRef.current !== token) return;
+      if ((err as { name?: string })?.name === 'AbortError') return;
       setError('Не удалось воспроизвести предпрослушивание этого варианта. Попробуйте другой трек.');
       setPreviewPlayingId(null);
     } finally {
-      setPreviewLoadingId(null);
+      if (previewReqTokenRef.current === token) {
+        setPreviewLoadingId(null);
+      }
     }
   };
 
