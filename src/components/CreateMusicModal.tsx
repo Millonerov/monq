@@ -244,6 +244,12 @@ export function CreateMusicModal({
 
       setSearchResults(items);
       setLastSearchedQuery(raw);
+      items.slice(0, 2).forEach((cand) => {
+        if (cand.audioUrl?.startsWith('/api/stream-')) {
+          const sep = cand.audioUrl.includes('?') ? '&' : '?';
+          fetch(`${cand.audioUrl}${sep}warm=1`).catch(() => {});
+        }
+      });
       if (items.length === 0) {
         setStatusNote('Ничего не найдено по этому запросу. Попробуйте указать исполнителя и название.');
       } else {
@@ -1337,6 +1343,12 @@ export function CreateMusicModal({
                           return (
                             <div
                               key={cand.id}
+                              onPointerEnter={() => {
+                                if (cand.audioUrl?.startsWith('/api/stream-')) {
+                                  const sep = cand.audioUrl.includes('?') ? '&' : '?';
+                                  fetch(`${cand.audioUrl}${sep}warm=1`).catch(() => {});
+                                }
+                              }}
                               className={`flex items-center gap-2.5 px-3 py-2.5 transition-colors ${
                                 isSelected ? 'bg-sky-500/10' : 'hover:bg-white/[0.04]'
                               }`}

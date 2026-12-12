@@ -265,8 +265,18 @@ function MonqWorkspace() {
     }
   };
 
+  const warmedUrlsAtRef = useRef<Map<string, number>>(new Map());
+
   const warmAudioUrl = (audioUrl?: string, signal?: AbortSignal) => {
     if (!audioUrl || !audioUrl.startsWith('/api/stream-')) return;
+    const now = Date.now();
+    const lastWarmed = warmedUrlsAtRef.current.get(audioUrl);
+    if (lastWarmed && now - lastWarmed < 30_000) return;
+    if (warmedUrlsAtRef.current.size >= 160) {
+      const oldest = warmedUrlsAtRef.current.keys().next().value;
+      if (oldest) warmedUrlsAtRef.current.delete(oldest);
+    }
+    warmedUrlsAtRef.current.set(audioUrl, now);
     const sep = audioUrl.includes('?') ? '&' : '?';
     fetch(`${audioUrl}${sep}warm=1`, { signal }).catch(() => {});
   };
@@ -923,6 +933,8 @@ function MonqWorkspace() {
       setOnlineSearchTracks(cached);
       setOnlineSearching(false);
       setOnlineSearchError('');
+      warmAudioUrl(cached[0]?.audioUrl);
+      warmAudioUrl(cached[1]?.audioUrl);
       return;
     }
 
@@ -994,6 +1006,8 @@ function MonqWorkspace() {
           onlineSearchCacheRef.current.set(key, mapped);
         }
         setOnlineSearchTracks(mapped);
+        warmAudioUrl(mapped[0]?.audioUrl);
+        warmAudioUrl(mapped[1]?.audioUrl);
       } catch (err) {
         if ((err as { name?: string })?.name === 'AbortError' || ctrl.signal.aborted) return;
         setOnlineSearchTracks([]);
@@ -3628,6 +3642,7 @@ function MonqWorkspace() {
                       isPlaying={isPlaying}
                       likedSet={likedTrackSet}
                       onPlay={(t) => playTrack(t, searchResults.tracks)}
+                      onWarm={(t) => warmAudioUrl(t.audioUrl)}
                       onToggleLike={handleToggleLike}
                       onDonate={(t) => {
                         void openDonationModal({ track: t });
@@ -3667,6 +3682,8 @@ function MonqWorkspace() {
                         return (
                           <div
                             key={track.id}
+                            onPointerEnter={() => warmAudioUrl(track.audioUrl)}
+                            onTouchStart={() => warmAudioUrl(track.audioUrl)}
                             className={`group flex items-center justify-between gap-3 px-2.5 py-2 rounded-xl hover:bg-white/[0.06] transition-colors ${
                               active ? 'bg-white/[0.07]' : ''
                             }`}
@@ -3890,6 +3907,7 @@ function MonqWorkspace() {
                     isPlaying={isPlaying}
                     likedSet={likedTrackSet}
                     onPlay={(t) => playTrack(t, selectedPlaylistTracks)}
+                    onWarm={(t) => warmAudioUrl(t.audioUrl)}
                     onToggleLike={handleToggleLike}
                     onDonate={(t) => {
                       void openDonationModal({ track: t });
@@ -4050,6 +4068,7 @@ function MonqWorkspace() {
                       isPlaying={isPlaying}
                       likedSet={likedTrackSet}
                       onPlay={(t) => playTrack(t, allTracks)}
+                      onWarm={(t) => warmAudioUrl(t.audioUrl)}
                       onToggleLike={handleToggleLike}
                       onDonate={(t) => {
                         void openDonationModal({ track: t });
@@ -4148,6 +4167,7 @@ function MonqWorkspace() {
                       isPlaying={isPlaying}
                       likedSet={likedTrackSet}
                       onPlay={(t) => playTrack(t, likedTracksList)}
+                      onWarm={(t) => warmAudioUrl(t.audioUrl)}
                       onToggleLike={handleToggleLike}
                       onDonate={(t) => {
                         void openDonationModal({ track: t });
@@ -4678,6 +4698,7 @@ function MonqWorkspace() {
                         isPlaying={isPlaying}
                         likedSet={likedTrackSet}
                         onPlay={(t) => playTrack(t, userTracks)}
+                        onWarm={(t) => warmAudioUrl(t.audioUrl)}
                         onToggleLike={handleToggleLike}
                         onDonate={(t) => {
                           void openDonationModal({ track: t });
@@ -4995,6 +5016,7 @@ function TwoColTrackGrid({
   isPlaying,
   likedSet,
   onPlay,
+  onWarm,
   onToggleLike,
   onDonate,
 }: {
@@ -5003,6 +5025,7 @@ function TwoColTrackGrid({
   isPlaying: boolean;
   likedSet: Set<string>;
   onPlay: (track: Track) => void;
+  onWarm?: (track: Track) => void;
   onToggleLike: (track: Track) => void;
   onDonate: (track: Track) => void;
 }) {
@@ -5015,6 +5038,8 @@ function TwoColTrackGrid({
         return (
           <div
             key={track.id}
+            onPointerEnter={() => onWarm?.(track)}
+            onTouchStart={() => onWarm?.(track)}
             className={`group flex items-center justify-between gap-3 px-2.5 py-2 rounded-xl hover:bg-white/[0.06] transition-colors ${
               active ? 'bg-white/[0.07]' : ''
             }`}
