@@ -12,6 +12,9 @@ interface StarsInvoiceClient {
   status: 'pending' | 'paid' | 'expired';
   expiresAt: number;
   botUsername?: string;
+  alreadyCoveredByDonations?: boolean;
+  starsPlusUntil?: number;
+  availableStars?: number;
 }
 
 interface GramModalProps {
@@ -19,6 +22,8 @@ interface GramModalProps {
   targetTrack: Track | null;
   targetPlaylist?: Playlist | null;
   subscriptionActive: boolean;
+  starsPlusUntil?: number;
+  availableDonationStars?: number;
   trialDaysLeft?: number;
   isTrialExpired?: boolean;
   accentPreset: AccentPreset;
@@ -30,6 +35,7 @@ interface GramModalProps {
   onRequireAuth: () => void;
   onClose: () => void;
   onActivateSubscription: (txHash: string) => Promise<void>;
+  onSyncStarsPlus?: (starsPlusUntil: number, availableStars: number) => void;
   onSendDonation: (
     target: { track?: Track; playlist?: Playlist },
     amountStars: number,
@@ -46,6 +52,8 @@ export function GramModal({
   targetTrack,
   targetPlaylist,
   subscriptionActive,
+  starsPlusUntil = 0,
+  availableDonationStars = 0,
   trialDaysLeft = 7,
   isTrialExpired = false,
   accentPreset,
@@ -57,6 +65,7 @@ export function GramModal({
   onRequireAuth,
   onClose,
   onActivateSubscription,
+  onSyncStarsPlus,
   onSendDonation,
 }: GramModalProps) {
   const [amountInput, setAmountInput] = useState('25');
@@ -146,7 +155,17 @@ export function GramModal({
       .then(async (res) => {
         const parsed = await parseJsonSafe<StarsInvoiceClient>(res, 'Не удалось создать счёт на оплату Звёздами');
         if (!parsed.ok || !parsed.data) throw new Error(parsed.errorMessage);
-        if (!cancelled) setInvoice(parsed.data);
+        if (!cancelled) {
+          if (parsed.data.alreadyCoveredByDonations && parsed.data.starsPlusUntil) {
+            onSyncStarsPlus?.(
+              Number(parsed.data.starsPlusUntil),
+              Number(parsed.data.availableStars || 0)
+            );
+            setPaymentConfirmed(true);
+          } else {
+            setInvoice(parsed.data);
+          }
+        }
       })
       .catch((err) => {
         if (!cancelled) {
@@ -160,7 +179,7 @@ export function GramModal({
     return () => {
       cancelled = true;
     };
-  }, [mode, isAuthenticated, userUid, telegramHandle, telegramId, referredByUid, subscriptionActive]);
+  }, [mode, isAuthenticated, userUid, telegramHandle, telegramId, referredByUid, subscriptionActive, onSyncStarsPlus]);
 
   const checkInvoiceNow = useCallback(
     async (invoiceId: string) => {
@@ -329,18 +348,25 @@ export function GramModal({
               </div>
               <div className="flex items-center gap-2">
                 <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
-                Никаких автосписаний и привязок карт — всегда ровно {MONQ_PLUS_STARS} звёзд вручную
+                При накоплении 99 зв. с донатов автоплатёж сам оплачивает месяц подписки (на балансе: {availableDonationStars} зв.)
               </div>
-              {!subscriptionActive && (
-                <p
-                  className={`text-[11px] pt-1 ${
-                    isTrialExpired ? 'text-amber-400' : 'text-sky-300'
-                  }`}
-                >
-                  {isTrialExpired
-                    ? `Пробный период (7 дней) завершён. Оформите Monq Plus за ${MONQ_PLUS_STARS} звёзд.`
-                    : `Бесплатный период активен: осталось ${trialDaysLeft} дн. от даты первого входа.`}
+              {starsPlusUntil > Date.now() ? (
+                <p className="text-[11px] pt-1 text-emerald-300">
+                  В этом месяце подписка оплачена с баланса донатных звёзд (до{' '}
+                  {new Date(starsPlusUntil).toLocaleDateString('ru-RU')}).
                 </p>
+              ) : (
+                !subscriptionActive && (
+                  <p
+                    className={`text-[11px] pt-1 ${
+                      isTrialExpired ? 'text-amber-400' : 'text-sky-300'
+                    }`}
+                  >
+                    {isTrialExpired
+                      ? `Пробный период (7 дней) завершён. Оформите Monq Plus за ${MONQ_PLUS_STARS} звёзд.`
+                      : `Бесплатный период активен: осталось ${trialDaysLeft} дн. от даты первого входа.`}
+                  </p>
+                )
               )}
             </div>
 
@@ -348,7 +374,9 @@ export function GramModal({
               <div className="py-3 text-center space-y-2">
                 <p className="text-sm font-semibold text-emerald-400 flex items-center justify-center gap-2">
                   <Check className="w-4 h-4" />
-                  Подписка Monq Plus активна
+                  {starsPlusUntil > Date.now()
+                    ? 'Monq Plus оплачен с баланса донатов'
+                    : 'Подписка Monq Plus активна'}
                 </p>
               </div>
             ) : !isAuthenticated ? (
@@ -447,8 +475,8 @@ export function GramModal({
             ) : !invoice ? (
               <form onSubmit={handleCreateDonationInvoice} className="space-y-4">
                 <div className="p-3 rounded-xl bg-amber-400/10 border border-amber-400/20 text-[11px] text-amber-100 leading-relaxed">
-                  Звёзды Telegram автоматически зачислятся на аккаунт автора{' '}
-                  <strong className="text-white">{recipientHandle}</strong> в Monq сразу после оплаты.
+                  Звёзды Telegram зачислятся на баланс донатов автора{' '}
+                  <strong className="text-white">{recipientHandle}</strong> в Monq — при накоплении 99 зв. ими автоматически оплачивается месяц подписки Monq Plus.
                 </div>
 
                 <div>

@@ -1,4 +1,5 @@
 import { Track, TrackLike, WaveSettings } from '../types';
+import { isEligibleMusicTrack } from './trackFilter';
 
 const RELATED_GENRES: Record<string, string[]> = {
   Phonk: ['Hip-Hop', 'Electronic'],
@@ -11,12 +12,112 @@ const RELATED_GENRES: Record<string, string[]> = {
   Indie: ['Ambient', 'Lo-Fi'],
 };
 
+export interface ExtractedTasteSeeds {
+  seedArtists: string[];
+  seedGenres: string[];
+  seedScIds: string[];
+}
+
+function extractScTrackId(track?: { id?: string; audioUrl?: string } | null): string {
+  if (!track) return '';
+  if (typeof track.audioUrl === 'string') {
+    const m = track.audioUrl.match(/\/api\/stream-sc\/(\d{3,20})/);
+    if (m?.[1]) return m[1];
+  }
+  if (typeof track.id === 'string') {
+    const m = track.id.match(/^sc_(\d{3,20})$/);
+    if (m?.[1]) return m[1];
+  }
+  return '';
+}
+
+export function extractTasteSeeds(
+  allTracks: Track[],
+  likes: TrackLike[],
+  recentHistory: Track[],
+  currentTrack: Track | null,
+  preferredGenres: string[],
+  skippedIds?: Set<string>
+): ExtractedTasteSeeds {
+  const artistWeight = new Map<string, number>();
+  const genreWeight = new Map<string, number>();
+  const scIdWeight = new Map<string, number>();
+  const trackById = new Map(allTracks.map((t) => [t.id, t]));
+
+  const addTrackSignal = (track: Track, weight: number) => {
+    if (skippedIds?.has(track.id)) return;
+    if (!isEligibleMusicTrack(track, true)) return;
+    if (track.artist && track.artist !== 'Исполнитель' && track.artist !== 'Monq Import') {
+      artistWeight.set(track.artist, (artistWeight.get(track.artist) || 0) + weight);
+    }
+    if (track.genre) {
+      genreWeight.set(track.genre, (genreWeight.get(track.genre) || 0) + weight);
+    }
+    const scId = extractScTrackId(track);
+    if (scId) {
+      scIdWeight.set(scId, (scIdWeight.get(scId) || 0) + weight);
+    }
+  };
+
+  for (const g of preferredGenres) {
+    if (g) genreWeight.set(g, (genreWeight.get(g) || 0) + 2);
+  }
+
+  for (const like of likes) {
+    if (like.artist && like.artist !== 'Исполнитель' && like.artist !== 'SoundCloud Artist') {
+      artistWeight.set(like.artist, (artistWeight.get(like.artist) || 0) + 5);
+    }
+    if (like.genre) {
+      genreWeight.set(like.genre, (genreWeight.get(like.genre) || 0) + 4);
+    }
+    const directSc = like.trackId?.match(/^sc_(\d{3,20})$/)?.[1] || '';
+    if (directSc) {
+      scIdWeight.set(directSc, (scIdWeight.get(directSc) || 0) + 5);
+    }
+    const tr = trackById.get(like.trackId);
+    if (tr) {
+      const scId = extractScTrackId(tr);
+      if (scId) scIdWeight.set(scId, (scIdWeight.get(scId) || 0) + 5);
+    }
+  }
+
+  if (likes.length < 10) {
+    if (currentTrack) {
+      addTrackSignal(currentTrack, 2.5);
+    }
+    recentHistory.forEach((tr, idx) => {
+      addTrackSignal(tr, Math.max(1, 2 - idx * 0.25));
+    });
+  } else if (currentTrack && !skippedIds?.has(currentTrack.id)) {
+    const scId = extractScTrackId(currentTrack);
+    if (scId) scIdWeight.set(scId, (scIdWeight.get(scId) || 0) + 1.5);
+  }
+
+  const seedArtists = Array.from(artistWeight.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([a]) => a);
+
+  const seedGenres = Array.from(genreWeight.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 4)
+    .map(([g]) => g);
+
+  const seedScIds = Array.from(scIdWeight.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 4)
+    .map(([id]) => id);
+
+  return { seedArtists, seedGenres, seedScIds };
+}
+
 export function buildPersonalWaveQueue(
   allTracks: Track[],
   likes: TrackLike[],
   preferredGenres: string[],
   settings: WaveSettings,
-  currentTrackId?: string
+  currentTrackId?: string,
+  skippedIds?: Set<string>
 ): Track[] {
   const genreScores = new Map<string, number>();
   const moodScores = new Map<string, number>();
@@ -40,7 +141,13 @@ export function buildPersonalWaveQueue(
   }
 
   const scored = allTracks
-    .filter((t) => t.audioUrl && t.id !== currentTrackId)
+    .filter(
+      (t) =>
+        t.audioUrl &&
+        t.id !== currentTrackId &&
+        !skippedIds?.has(t.id) &&
+        isEligibleMusicTrack(t, true)
+    )
     .map((track) => {
       let score = 1;
 

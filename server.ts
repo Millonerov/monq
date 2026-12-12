@@ -606,25 +606,55 @@ interface ScApiTrackItem {
 
 const scTrackMetaCache = new Map<string, { item: ScApiTrackItem; cachedAt: number }>();
 
+const MIN_TRACK_DURATION_SEC = 30;
+const MAX_TRACK_DURATION_SEC = 300; // 5 minutes
+const AI_OR_SPAM_MUSIC_REGEX =
+  /(?:\b(?:suno(?:\s*ai)?|udio(?:\s*ai)?|aiva|boomy|mubert|soundraw|aimusic|bgm|royalty[\s-]*free|no[\s-]*copyright|stock[\s-]*music|vinahouse)\b|ai[\s_-]*(?:generated|music|song|track|cover|remix|voice|vocals|slop|version)|нейросет|нейромузык|нейротрек|нейрокавер|ии[\s_-]*кавер|сгенерировано[\s_-]*ии|luxury\s*deep|koifish|deep\s*chill\s*mix|nhạc\s*trẻ|nhac\s*remix|nonstop\s*remix|tuyển\s*tập|sleep\s*music|study\s*music|meditation\s*music|relaxing\s*music|relaxing\s*piano|cafe\s*music|spa\s*music|background\s*music|lofi\s*girl\s*24|24\/7\s*radio|\b1\s*hour\b|\b10\s*hours\b|mega\s*mix|full\s*album\s*mix)/iu;
+const WAVE_FILLER_REGEX =
+  /(?:\btype\s*beat\b|\bfree\s*beat\b|\bfree\s*for\s*profit\b|\bkaraoke\b|\binstrumental\s*remake\b|\b8d\s*audio\b)/iu;
+
+function isAiOrSpamTrack(title?: unknown, artist?: unknown, strictWave = false): boolean {
+  const t = typeof title === 'string' ? title : '';
+  const a = typeof artist === 'string' ? artist : '';
+  const combined = `${a} ${t}`.trim();
+  if (!combined) return true;
+  if (AI_OR_SPAM_MUSIC_REGEX.test(combined)) return true;
+  if (strictWave && WAVE_FILLER_REGEX.test(combined)) return true;
+  return false;
+}
+
+function isCleanTrackRecord(
+  tr?: { title?: unknown; artist?: unknown; durationSec?: unknown } | null,
+  strictWave = false
+): boolean {
+  if (!tr || typeof tr !== 'object') return false;
+  const dur = Number(tr.durationSec);
+  if (!Number.isFinite(dur) || dur < MIN_TRACK_DURATION_SEC || dur > MAX_TRACK_DURATION_SEC) {
+    return false;
+  }
+  return !isAiOrSpamTrack(tr.title, tr.artist, strictWave);
+}
+
+function isPlainScTranscoding(
+  tr?: NonNullable<NonNullable<ScApiTrackItem['media']>['transcodings']>[number]
+): boolean {
+  if (!tr || tr.snipped || !tr.url) return false;
+  const proto = tr.format?.protocol || '';
+  return proto === 'progressive' || proto === 'hls';
+}
+
 function mapScItemsToCandidates(list: ScApiTrackItem[], limitCount: number): ResolvedTrackCandidate[] {
   const playable = list.filter((t) => {
     if (!t?.id || !t.title) return false;
+    const ms = t.full_duration || t.duration || 0;
+    const dur = Math.round(ms / 1000);
+    if (dur < MIN_TRACK_DURATION_SEC || dur > MAX_TRACK_DURATION_SEC) return false;
+    if (isAiOrSpamTrack(t.title, t.user?.username || '', false)) return false;
     const trans = t.media?.transcodings || [];
-    return trans.some(
-      (tr) =>
-        !tr.snipped &&
-        tr.url &&
-        (tr.format?.protocol === 'progressive' ||
-          tr.format?.mime_type?.includes('mp4') ||
-          tr.format?.mime_type?.includes('mpeg'))
-    );
+    return trans.some(isPlainScTranscoding);
   });
-  const fallbackPool =
-    playable.length > 0
-      ? playable
-      : list.filter((t) => t?.id && t.title && (t.media?.transcodings?.length || 0) > 0);
 
-  const sorted = [...fallbackPool].sort((a, b) => {
+  const sorted = [...playable].sort((a, b) => {
     const aFull = (a.full_duration || a.duration || 0) >= 45_000 ? 1 : 0;
     const bFull = (b.full_duration || b.duration || 0) >= 45_000 ? 1 : 0;
     if (bFull !== aFull) return bFull - aFull;
@@ -640,15 +670,17 @@ function mapScItemsToCandidates(list: ScApiTrackItem[], limitCount: number): Res
       if (oldest) scTrackMetaCache.delete(oldest);
     }
     const ms = item.full_duration || item.duration || 180_000;
-    const durationSec = Math.min(7200, Math.max(15, Math.round(ms / 1000)));
+    const durationSec = Math.round(ms / 1000);
+    const title = decodeHtmlEntities(String(item.title || '')).slice(0, 140);
+    const artist = decodeHtmlEntities(String(item.user?.username || 'SoundCloud Artist')).slice(0, 140);
     const cover =
       upgradeScArtworkUrl(item.artwork_url) ||
       upgradeScArtworkUrl(item.user?.avatar_url);
 
     out.push({
       id: `sc_${idStr}`,
-      title: decodeHtmlEntities(String(item.title || '')).slice(0, 140),
-      artist: decodeHtmlEntities(String(item.user?.username || 'SoundCloud Artist')).slice(0, 140),
+      title,
+      artist,
       durationSec,
       coverUrl: cover,
       audioUrl: `/api/stream-sc/${idStr}`,
@@ -850,13 +882,13 @@ async function searchYouTubeTrackList(
         const cleanTitle = decodeHtmlEntities(rawTitle).trim();
         if (!cleanTitle) continue;
         const durationSec = parseClockDurationToSec(vr.lengthText?.simpleText);
-        // Skip ultra-long mixes > 20 mins in single-track search
-        if (durationSec > 1200) continue;
+        if (durationSec < MIN_TRACK_DURATION_SEC || durationSec > MAX_TRACK_DURATION_SEC) continue;
         const channelName = decodeHtmlEntities(
           vr.ownerText?.runs?.map((r) => r.text || '').join('') || 'YouTube'
         )
           .replace(/\s*-\s*Topic$/i, '')
           .trim();
+        if (isAiOrSpamTrack(cleanTitle, channelName, false)) continue;
 
         out.push({
           id: `yt_${vr.videoId}`,
@@ -899,17 +931,24 @@ async function searchAudiusTracks(
       }>;
     };
     const out: ResolvedTrackCandidate[] = [];
-    for (const item of (json.data || []).slice(0, limitCount)) {
-      if (!item.id || !item.title || (item.duration || 0) < 40) continue;
+    for (const item of json.data || []) {
+      const dur = Math.round(Number(item.duration) || 0);
+      if (!item.id || !item.title || dur < MIN_TRACK_DURATION_SEC || dur > MAX_TRACK_DURATION_SEC) {
+        continue;
+      }
+      const title = String(item.title).slice(0, 140);
+      const artist = String(item.user?.name || 'Artist').slice(0, 140);
+      if (isAiOrSpamTrack(title, artist, false)) continue;
       out.push({
         id: `audius_${item.id}`,
-        title: String(item.title).slice(0, 140),
-        artist: String(item.user?.name || 'Artist').slice(0, 140),
-        durationSec: Math.min(7200, Math.max(30, Math.round(Number(item.duration) || 180))),
+        title,
+        artist,
+        durationSec: dur,
         coverUrl: item.artwork?.['480x480'] || item.artwork?.['150x150'] || '',
         audioUrl: `/api/stream-audius/${encodeURIComponent(item.id)}`,
         sourceType: 'catalog',
       });
+      if (out.length >= limitCount) break;
     }
     return out;
   } catch {
@@ -1484,7 +1523,7 @@ async function handleTrackImportRequest(req: express.Request, res: express.Respo
                 upgradeScArtworkUrl(soundEntry.artwork_url) ||
                 upgradeScArtworkUrl(soundEntry.user?.avatar_url);
               if (scCover) coverUrl = scCover;
-              if (soundEntry.id && (soundEntry.media?.transcodings?.length || 0) > 0) {
+              if (soundEntry.id && (soundEntry.media?.transcodings || []).some(isPlainScTranscoding)) {
                 const scIdStr = String(soundEntry.id);
                 scTrackMetaCache.set(scIdStr, { item: soundEntry, cachedAt: Date.now() });
                 directAudioUrl = `/api/stream-sc/${scIdStr}`;
@@ -1640,6 +1679,7 @@ app.post('/api/search-tracks', async (req, res) => {
 
     const pushCandidate = (cand: ResolvedTrackCandidate, baseScore: number) => {
       if (!cand.id || !cand.title || seenIds.has(cand.id)) return;
+      if (!isCleanTrackRecord(cand, false)) return;
       seenIds.add(cand.id);
 
       const normTitle = cand.title.toLowerCase().replace(/\s+/g, ' ').trim();
@@ -1675,28 +1715,10 @@ app.post('/api/search-tracks', async (req, res) => {
       });
     };
 
-    scResults.forEach((sc) => pushCandidate(sc, 75));
-    audiusResults.forEach((au) => pushCandidate(au, 65));
+    scResults.forEach((sc) => pushCandidate(sc, 90));
+    audiusResults.slice(0, 14).forEach((au) => pushCandidate(au, 45));
     const ytBaseScore = scResults.length + audiusResults.length >= 10 ? -45 : 15;
     ytResults.forEach((yt) => pushCandidate(yt, ytBaseScore));
-
-    if (mergedPool.length < 15 && dzResults.length > 0) {
-      dzResults.forEach((d, i) => {
-        if (!d.previewUrl) return;
-        pushCandidate(
-          {
-            id: `dz_${Date.now()}_${i}`,
-            title: d.title,
-            artist: d.artist,
-            durationSec: 30,
-            coverUrl: d.coverUrl,
-            audioUrl: d.previewUrl,
-            sourceType: 'catalog',
-          },
-          5
-        );
-      });
-    }
 
     const items = mergedPool
       .sort((a, b) => b.score - a.score)
@@ -1714,6 +1736,231 @@ app.post('/api/search-tracks', async (req, res) => {
     res.json({ items });
   } catch {
     res.status(502).json({ error: 'Не удалось выполнить поиск треков. Попробуйте ещё раз.' });
+  }
+});
+
+const WAVE_MOOD_QUERIES: Record<string, string[]> = {
+  'Ночной драйв': ['night drive synthwave', 'dark phonk', 'midnight trap'],
+  Фокус: ['lofi chill beats', 'ambient electronic', 'instrumental study'],
+  Энергия: ['phonk drift', 'hyperpop rage', 'electronic bass'],
+  Меланхолия: ['sad indie', 'cloud rap melancholy', 'post punk'],
+  Все: ['russian rap', 'electronic chill', 'phonk', 'indie'],
+};
+
+const WAVE_GENRE_QUERIES: Record<string, string[]> = {
+  Phonk: ['phonk', 'memphis phonk', 'drift phonk'],
+  'Hip-Hop': ['russian rap', 'underground hip hop', 'cloud rap'],
+  Electronic: ['electronic', 'wave electronic', 'idm'],
+  Synthwave: ['synthwave', 'retrowave', 'outrun'],
+  'Deep House': ['deep house', 'melodic house'],
+  'Lo-Fi': ['lofi hip hop', 'chillhop'],
+  Ambient: ['ambient', 'chillwave'],
+  Indie: ['indie', 'post punk', 'alt rock'],
+};
+
+async function fetchSoundCloudRelatedTracks(
+  scTrackId: string,
+  limitCount = 24
+): Promise<ResolvedTrackCandidate[]> {
+  if (!/^\d{3,20}$/.test(scTrackId)) return [];
+  const cid = await ensureSoundCloudClientId();
+  if (!cid) return [];
+  try {
+    const resp = await fetch(
+      `https://api-v2.soundcloud.com/tracks/${encodeURIComponent(scTrackId)}/related?client_id=${encodeURIComponent(cid)}&limit=${Math.min(40, limitCount)}`,
+      { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(3200) }
+    );
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as { collection?: ScApiTrackItem[] };
+    const list = Array.isArray(data.collection) ? data.collection : [];
+    return mapScItemsToCandidates(list, limitCount);
+  } catch {
+    return [];
+  }
+}
+
+app.post('/api/wave', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const seedArtists: string[] = Array.isArray(body.seedArtists)
+      ? body.seedArtists
+          .filter((s: unknown): s is string => typeof s === 'string' && s.trim().length >= 2)
+          .map((s: string) => s.trim().slice(0, 80))
+          .slice(0, 6)
+      : [];
+    const seedGenres: string[] = Array.isArray(body.seedGenres)
+      ? body.seedGenres
+          .filter((s: unknown): s is string => typeof s === 'string' && s.trim().length >= 2)
+          .map((s: string) => s.trim().slice(0, 40))
+          .slice(0, 4)
+      : [];
+    const seedScIds: string[] = Array.isArray(body.seedScIds)
+      ? body.seedScIds
+          .filter((s: unknown): s is string => typeof s === 'string' && /^\d{3,20}$/.test(s.trim()))
+          .map((s: string) => s.trim())
+          .slice(0, 3)
+      : [];
+    const genreFocus = typeof body.genreFocus === 'string' ? body.genreFocus.trim() : 'Все';
+    const mood = typeof body.mood === 'string' ? body.mood.trim() : 'Все';
+    const discovery =
+      body.discovery === 'familiar' || body.discovery === 'discovery' ? body.discovery : 'balanced';
+
+    const excludeIdSet = new Set<string>(
+      Array.isArray(body.excludeIds)
+        ? body.excludeIds
+            .filter((s: unknown): s is string => typeof s === 'string')
+            .slice(0, 250)
+        : []
+    );
+    const excludeKeySet = new Set<string>(
+      Array.isArray(body.excludeKeys)
+        ? body.excludeKeys
+            .filter((s: unknown): s is string => typeof s === 'string')
+            .slice(0, 250)
+        : []
+    );
+
+    const searchQueries: string[] = [];
+    for (const artist of seedArtists.slice(0, 4)) {
+      if (genreFocus !== 'Все') {
+        searchQueries.push(`${artist} ${genreFocus}`);
+      } else {
+        searchQueries.push(artist);
+      }
+    }
+    if (genreFocus !== 'Все') {
+      const gq = WAVE_GENRE_QUERIES[genreFocus] || [genreFocus];
+      searchQueries.push(gq[0]);
+      if (mood !== 'Все') searchQueries.push(`${genreFocus} ${mood}`);
+    }
+    if (mood !== 'Все') {
+      const mq = WAVE_MOOD_QUERIES[mood] || [mood];
+      searchQueries.push(mq[0]);
+    }
+    if (searchQueries.length === 0) {
+      const topGenre = seedGenres[0];
+      if (topGenre && WAVE_GENRE_QUERIES[topGenre]) {
+        searchQueries.push(...WAVE_GENRE_QUERIES[topGenre].slice(0, 2));
+      } else {
+        const pool = WAVE_MOOD_QUERIES.Все;
+        searchQueries.push(pool[0], pool[1]);
+      }
+    }
+
+    const uniqueQueries = Array.from(new Set(searchQueries)).slice(0, 4);
+    const tasks: Array<Promise<{ source: 'related' | 'search'; items: ResolvedTrackCandidate[] }>> = [];
+
+    for (const scId of seedScIds.slice(0, 4)) {
+      tasks.push(
+        fetchSoundCloudRelatedTracks(scId, 28).then((items) => ({ source: 'related', items }))
+      );
+    }
+    for (const q of uniqueQueries) {
+      tasks.push(
+        searchSoundCloudTracks(q, 24).then((items) => ({ source: 'search', items }))
+      );
+    }
+
+    const settled = await Promise.race([
+      Promise.allSettled(tasks),
+      new Promise<PromiseSettledResult<{ source: 'related' | 'search'; items: ResolvedTrackCandidate[] }>[]>(
+        (resolve) => setTimeout(() => resolve([]), 4500)
+      ),
+    ]);
+
+    const lowerSeedArtists = new Set(seedArtists.map((a) => a.toLowerCase()));
+    const lowerSeedGenres = new Set(seedGenres.map((g) => g.toLowerCase()));
+    const seenIds = new Set<string>();
+    const seenKeys = new Set<string>();
+    const scored: Array<{ score: number; item: SearchTrackResponseItem }> = [];
+
+    for (const entry of settled) {
+      if (entry.status !== 'fulfilled') continue;
+      const isRelated = entry.value.source === 'related';
+      for (const cand of entry.value.items) {
+        if (!cand.id || !cand.audioUrl || !cand.title) continue;
+        if (!isCleanTrackRecord(cand, true)) continue;
+        if (excludeIdSet.has(cand.id) || seenIds.has(cand.id)) continue;
+
+        const normArtist = cand.artist.toLowerCase().replace(/\s+/g, ' ').trim();
+        const normTitle = cand.title.toLowerCase().replace(/\s+/g, ' ').trim();
+        const dedupeKey = `${normArtist}::${normTitle}`;
+        if (excludeKeySet.has(dedupeKey) || seenKeys.has(dedupeKey)) continue;
+
+        seenIds.add(cand.id);
+        seenKeys.add(dedupeKey);
+
+        const inferred = inferGenreFromTitle(`${cand.artist} ${cand.title}`);
+        let score = 15;
+
+        const isKnownArtist =
+          lowerSeedArtists.has(normArtist) ||
+          seedArtists.some((a) => normArtist.includes(a.toLowerCase()) || normTitle.includes(a.toLowerCase()));
+
+        if (discovery === 'familiar') {
+          score += isKnownArtist ? 75 : isRelated ? 32 : -5;
+        } else if (discovery === 'discovery') {
+          score += isKnownArtist ? -15 : isRelated ? 75 : 22;
+        } else {
+          score += isRelated ? 65 : isKnownArtist ? 45 : 10;
+        }
+
+        if (genreFocus !== 'Все' && inferred.genre.toLowerCase() === genreFocus.toLowerCase()) {
+          score += 35;
+        } else if (lowerSeedGenres.has(inferred.genre.toLowerCase())) {
+          score += 24;
+        }
+
+        if (mood !== 'Все' && inferred.mood === mood) {
+          score += 28;
+        }
+        if (cand.durationSec >= 60 && cand.durationSec <= 270) {
+          score += 20;
+        }
+        if (cand.coverUrl) {
+          score += 10;
+        }
+        // Subtle variety jitter so each wave refresh feels alive
+        score += Math.random() * 10;
+
+        scored.push({
+          score,
+          item: {
+            ...cand,
+            genre: inferred.genre,
+            mood: inferred.mood,
+            bpm: inferred.bpm,
+          },
+        });
+      }
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+
+    // Interleave artists so no single artist plays more than twice per 10 tracks
+    const artistCount = new Map<string, number>();
+    const waveItems: SearchTrackResponseItem[] = [];
+    const overflow: SearchTrackResponseItem[] = [];
+
+    for (const { item } of scored) {
+      const aKey = item.artist.toLowerCase().trim();
+      const count = artistCount.get(aKey) || 0;
+      if (count < 2) {
+        artistCount.set(aKey, count + 1);
+        waveItems.push(item);
+      } else {
+        overflow.push(item);
+      }
+      if (waveItems.length >= 40) break;
+    }
+    for (const item of overflow) {
+      if (waveItems.length >= 40) break;
+      waveItems.push(item);
+    }
+
+    res.json({ items: waveItems });
+  } catch {
+    res.status(502).json({ error: 'Не удалось собрать волну. Попробуйте ещё раз.' });
   }
 });
 
@@ -2588,75 +2835,208 @@ function sendBufferWithRange(
   res.end(buf);
 }
 
-async function streamScJobToResponse(
-  req: express.Request,
-  res: express.Response,
-  job: ScInFlightStreamJob
-): Promise<boolean> {
-  const minInitialSegments = Math.min(2, job.segmentCount);
-  let clientClosed = false;
-  req.on('close', () => {
-    clientClosed = true;
-  });
 
-  // Wait only for init.mp4 + first audio segment (~200-400ms) instead of entire track
-  await new Promise<void>((resolve) => {
-    const checkReady = () => {
-      let ready = true;
-      for (let i = 0; i < minInitialSegments; i++) {
-        if (!job.partBuffers[i] && !job.failedSegments.has(i)) {
-          ready = false;
-          break;
+async function ensureScTrackBuffered(
+  scId: string
+): Promise<{ buf: Buffer; mime: string } | { redirectUrl: string } | { status: number; error: string }> {
+  const cachedBuf = scAudioBufferCache.get(scId);
+  if (cachedBuf && Date.now() - cachedBuf.cachedAt < 20 * 60 * 1000) {
+    return { buf: cachedBuf.buf, mime: cachedBuf.mime };
+  }
+
+  const existingJob = scInFlightJobs.get(scId);
+  if (existingJob) {
+    const awaited = await existingJob.donePromise;
+    if (awaited) return awaited;
+  }
+
+  let cid = await ensureSoundCloudClientId();
+  if (!cid) {
+    return { status: 502, error: 'SoundCloud client unavailable' };
+  }
+
+  let trackItem = scTrackMetaCache.get(scId)?.item;
+  if (!trackItem || Date.now() - (scTrackMetaCache.get(scId)?.cachedAt || 0) > 10 * 60 * 1000) {
+    let trResp = await fetch(
+      `https://api-v2.soundcloud.com/tracks?ids=${encodeURIComponent(scId)}&client_id=${encodeURIComponent(cid)}`,
+      { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(4500) }
+    ).catch(() => null);
+    if (trResp && (trResp.status === 401 || trResp.status === 403)) {
+      cid = await ensureSoundCloudClientId(undefined, true);
+      trResp = await fetch(
+        `https://api-v2.soundcloud.com/tracks?ids=${encodeURIComponent(scId)}&client_id=${encodeURIComponent(cid)}`,
+        { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(4500) }
+      ).catch(() => null);
+    }
+    if (trResp?.ok) {
+      const arr = (await trResp.json()) as ScApiTrackItem[];
+      if (Array.isArray(arr) && arr[0]) {
+        trackItem = arr[0];
+        scTrackMetaCache.set(scId, { item: trackItem, cachedAt: Date.now() });
+      }
+    }
+  }
+
+  const transcodings = trackItem?.media?.transcodings || [];
+  if (transcodings.length === 0) {
+    return { status: 404, error: 'Поток трека недоступен' };
+  }
+
+  const plainTranscodings = transcodings.filter(isPlainScTranscoding);
+  if (plainTranscodings.length === 0) {
+    if (trackItem?.title) {
+      const cleanQuery = `${trackItem.user?.username || ''} ${trackItem.title}`.replace(/\s+/g, ' ').trim();
+      const [scAlts, auAlts] = await Promise.all([
+        searchSoundCloudTracks(cleanQuery, 4),
+        searchAudiusTracks(cleanQuery, 2),
+      ]);
+      const alt = scAlts.find((x) => x.audioUrl !== `/api/stream-sc/${scId}`) || auAlts[0];
+      if (alt?.audioUrl) {
+        return { redirectUrl: alt.audioUrl };
+      }
+    }
+    return { status: 422, error: 'Этот вариант защищён DRM, выберите другой трек' };
+  }
+
+  const progressive = plainTranscodings.find((t) => t.format?.protocol === 'progressive');
+  if (progressive?.url) {
+    const authParam = trackItem?.track_authorization
+      ? `&track_authorization=${encodeURIComponent(trackItem.track_authorization)}`
+      : '';
+    const infoResp = await fetch(
+      `${progressive.url}${progressive.url.includes('?') ? '&' : '?'}client_id=${encodeURIComponent(cid)}${authParam}`,
+      { signal: AbortSignal.timeout(4000) }
+    ).catch(() => null);
+    if (infoResp?.ok) {
+      const infoJson = (await infoResp.json()) as { url?: string };
+      if (infoJson.url) {
+        const upResp = await fetch(infoJson.url, { signal: AbortSignal.timeout(10_000) }).catch(() => null);
+        if (upResp?.ok) {
+          const buf = Buffer.from(await upResp.arrayBuffer());
+          const mime = upResp.headers.get('content-type') || 'audio/mpeg';
+          if (buf.length > 0) {
+            if (scAudioBufferCache.size >= 48) {
+              const oldestKey = scAudioBufferCache.keys().next().value;
+              if (oldestKey) scAudioBufferCache.delete(oldestKey);
+            }
+            scAudioBufferCache.set(scId, { buf, mime, cachedAt: Date.now() });
+            return { buf, mime };
+          }
         }
       }
-      if (ready || job.finished || clientClosed) {
-        job.listeners.delete(checkReady);
-        resolve();
-      }
-    };
-    job.listeners.add(checkReady);
-    checkReady();
-  });
+    }
+  }
 
-  if (clientClosed) return true;
-  if (!job.partBuffers[0]) return false;
+  const hlsTranscoding =
+    (isVercel
+      ? plainTranscodings.find((t) => t.preset === 'aac_96k')
+      : plainTranscodings.find((t) => t.preset === 'aac_160k')) ||
+    plainTranscodings.find((t) => t.format?.mime_type?.includes('mp4')) ||
+    plainTranscodings.find((t) => t.format?.protocol === 'hls');
 
-  res.status(200);
-  res.setHeader('Content-Type', job.mime);
-  res.setHeader('Cache-Control', 'public, max-age=3600');
+  if (!hlsTranscoding?.url) {
+    return { status: 404, error: 'Формат трека недоступен' };
+  }
 
-  let cursor = 0;
-  await new Promise<void>((resolve) => {
-    const flushNext = () => {
-      if (clientClosed || res.writableEnded || res.destroyed) {
-        job.listeners.delete(flushNext);
-        resolve();
-        return;
-      }
-      while (cursor < job.segmentCount) {
-        const buf = job.partBuffers[cursor];
-        if (buf) {
-          res.write(buf);
-          cursor++;
-        } else if (job.failedSegments.has(cursor)) {
-          cursor++;
+  const authParam = trackItem?.track_authorization
+    ? `&track_authorization=${encodeURIComponent(trackItem.track_authorization)}`
+    : '';
+  const stResp = await fetch(
+    `${hlsTranscoding.url}${hlsTranscoding.url.includes('?') ? '&' : '?'}client_id=${encodeURIComponent(cid)}${authParam}`,
+    { signal: AbortSignal.timeout(4000) }
+  );
+  if (!stResp.ok) {
+    return { status: 502, error: 'Ошибка получения ссылки HLS' };
+  }
+  const stJson = (await stResp.json()) as { url?: string };
+  if (!stJson.url) {
+    return { status: 502, error: 'Пустой URL HLS потока' };
+  }
+
+  const m3u8Text = await (await fetch(stJson.url, { signal: AbortSignal.timeout(4500) })).text();
+  if (m3u8Text.includes('#EXT-X-KEY')) {
+    return { status: 422, error: 'Этот вариант защищён DRM, выберите другой трек' };
+  }
+  const segmentUrls: string[] = [];
+  const mapMatch = m3u8Text.match(/#EXT-X-MAP:URI="([^"]+)"/);
+  if (mapMatch?.[1]) {
+    segmentUrls.push(mapMatch[1]);
+  }
+  for (const line of m3u8Text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed && !trimmed.startsWith('#') && /^https?:\/\//i.test(trimmed)) {
+      segmentUrls.push(trimmed);
+    }
+  }
+
+  if (segmentUrls.length === 0) {
+    return { status: 502, error: 'HLS сегменты не найдены' };
+  }
+
+  const mime =
+    m3u8Text.includes('#EXT-X-MAP') || hlsTranscoding.format?.mime_type?.includes('mp4')
+      ? 'audio/mp4'
+      : 'audio/aac';
+
+  const job: ScInFlightStreamJob = {
+    segmentCount: segmentUrls.length,
+    partBuffers: new Array<Buffer | undefined>(segmentUrls.length),
+    failedSegments: new Set<number>(),
+    mime,
+    listeners: new Set<() => void>(),
+    finished: false,
+    donePromise: Promise.resolve(null),
+  };
+
+  const notifyListeners = () => {
+    for (const fn of job.listeners) {
+      fn();
+    }
+  };
+
+  job.donePromise = (async (): Promise<{ buf: Buffer; mime: string } | null> => {
+    let nextIdx = 0;
+    const workerCount = Math.min(18, segmentUrls.length);
+    const runWorker = async () => {
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= segmentUrls.length) break;
+        const segUrl = segmentUrls[idx];
+        const segResp = await fetch(segUrl, { signal: AbortSignal.timeout(6500) }).catch(() => null);
+        if (segResp?.ok) {
+          job.partBuffers[idx] = Buffer.from(await segResp.arrayBuffer());
         } else {
-          break;
+          job.failedSegments.add(idx);
         }
-      }
-      if (cursor >= job.segmentCount || job.finished) {
-        job.listeners.delete(flushNext);
-        if (!res.writableEnded && !res.destroyed) {
-          res.end();
-        }
-        resolve();
+        notifyListeners();
       }
     };
-    job.listeners.add(flushNext);
-    flushNext();
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    job.finished = true;
+    notifyListeners();
+
+    const fullBuf = Buffer.concat(job.partBuffers.filter((b): b is Buffer => Boolean(b)));
+    if (fullBuf.length === 0) return null;
+
+    if (scAudioBufferCache.size >= 48) {
+      const oldestKey = scAudioBufferCache.keys().next().value;
+      if (oldestKey) scAudioBufferCache.delete(oldestKey);
+    }
+    const entry = { buf: fullBuf, mime, cachedAt: Date.now() };
+    scAudioBufferCache.set(scId, entry);
+    return entry;
+  })().finally(() => {
+    scInFlightJobs.delete(scId);
   });
 
-  return true;
+  scInFlightJobs.set(scId, job);
+
+  const assembled = await job.donePromise;
+  if (!assembled) {
+    return { status: 502, error: 'Не удалось загрузить аудиопоток' };
+  }
+  return assembled;
 }
 
 app.get('/api/stream-sc/:scId', async (req, res) => {
@@ -2666,234 +3046,29 @@ app.get('/api/stream-sc/:scId', async (req, res) => {
     return;
   }
 
-  const cachedBuf = scAudioBufferCache.get(scId);
-  if (cachedBuf && Date.now() - cachedBuf.cachedAt < 20 * 60 * 1000) {
-    sendBufferWithRange(req, res, cachedBuf.buf, cachedBuf.mime);
+  // Background pre-warm trigger: kick off RAM buffering without blocking client response
+  if (req.query?.warm === '1') {
+    const cached = scAudioBufferCache.get(scId);
+    if (cached && Date.now() - cached.cachedAt < 20 * 60 * 1000) {
+      res.status(200).json({ ok: true, cached: true });
+      return;
+    }
+    void ensureScTrackBuffered(scId).catch(() => {});
+    res.status(202).json({ ok: true, warming: true });
     return;
   }
 
-  const rawRange = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
-  const isInitialOpenStream = !rawRange || /^bytes=0-\s*$/i.test(rawRange);
-
-  const existingJob = scInFlightJobs.get(scId);
-  if (existingJob) {
-    if (isInitialOpenStream && !isVercel) {
-      const ok = await streamScJobToResponse(req, res, existingJob);
-      if (!ok && !res.headersSent) {
-        res.status(502).json({ error: 'Не удалось загрузить аудиопоток' });
-      }
-      return;
-    }
-    const awaited = await existingJob.donePromise;
-    if (awaited) {
-      sendBufferWithRange(req, res, awaited.buf, awaited.mime);
-      return;
-    }
-  }
-
   try {
-    let cid = await ensureSoundCloudClientId();
-    if (!cid) {
-      res.status(502).json({ error: 'SoundCloud client unavailable' });
+    const result = await ensureScTrackBuffered(scId);
+    if ('redirectUrl' in result) {
+      res.redirect(307, result.redirectUrl);
       return;
     }
-
-    let trackItem = scTrackMetaCache.get(scId)?.item;
-    if (!trackItem || Date.now() - (scTrackMetaCache.get(scId)?.cachedAt || 0) > 10 * 60 * 1000) {
-      let trResp = await fetch(
-        `https://api-v2.soundcloud.com/tracks?ids=${encodeURIComponent(scId)}&client_id=${encodeURIComponent(cid)}`,
-        { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(4500) }
-      ).catch(() => null);
-      if (trResp && (trResp.status === 401 || trResp.status === 403)) {
-        cid = await ensureSoundCloudClientId(undefined, true);
-        trResp = await fetch(
-          `https://api-v2.soundcloud.com/tracks?ids=${encodeURIComponent(scId)}&client_id=${encodeURIComponent(cid)}`,
-          { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(4500) }
-        ).catch(() => null);
-      }
-      if (trResp?.ok) {
-        const arr = (await trResp.json()) as ScApiTrackItem[];
-        if (Array.isArray(arr) && arr[0]) {
-          trackItem = arr[0];
-          scTrackMetaCache.set(scId, { item: trackItem, cachedAt: Date.now() });
-        }
-      }
-    }
-
-    const transcodings = trackItem?.media?.transcodings || [];
-    if (transcodings.length === 0) {
-      res.status(404).json({ error: 'Поток трека недоступен' });
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
       return;
     }
-
-    const progressive = transcodings.find((t) => t.format?.protocol === 'progressive' && !t.snipped && t.url)
-      || transcodings.find((t) => t.format?.protocol === 'progressive' && t.url);
-
-    if (progressive?.url) {
-      const authParam = trackItem?.track_authorization
-        ? `&track_authorization=${encodeURIComponent(trackItem.track_authorization)}`
-        : '';
-      const infoResp = await fetch(
-        `${progressive.url}${progressive.url.includes('?') ? '&' : '?'}client_id=${encodeURIComponent(cid)}${authParam}`,
-        { signal: AbortSignal.timeout(4500) }
-      ).catch(() => null);
-      if (infoResp?.ok) {
-        const infoJson = (await infoResp.json()) as { url?: string };
-        if (infoJson.url) {
-          const upstreamHeaders: Record<string, string> = {};
-          if (typeof req.headers.range === 'string') {
-            upstreamHeaders.Range = req.headers.range;
-          }
-          const upstream = await fetch(infoJson.url, {
-            headers: upstreamHeaders,
-            signal: AbortSignal.timeout(15_000),
-          });
-          if (upstream.ok || upstream.status === 206) {
-            res.status(upstream.status);
-            res.setHeader('Content-Type', upstream.headers.get('content-type') || 'audio/mpeg');
-            res.setHeader('Accept-Ranges', 'bytes');
-            const cl = upstream.headers.get('content-length');
-            const cr = upstream.headers.get('content-range');
-            if (cl) res.setHeader('Content-Length', cl);
-            if (cr) res.setHeader('Content-Range', cr);
-            if (upstream.body) {
-              const reader = upstream.body.getReader();
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (value) res.write(Buffer.from(value));
-              }
-            }
-            res.end();
-            return;
-          }
-        }
-      }
-    }
-
-    // HLS fMP4 / AAC stream -> sequential sliding-window fetch with immediate byte streaming
-    const hlsTranscoding =
-      (isVercel
-        ? transcodings.find((t) => t.preset === 'aac_96k' && t.url && !t.snipped)
-        : transcodings.find((t) => t.preset === 'aac_160k' && t.url && !t.snipped)) ||
-      transcodings.find((t) => t.format?.mime_type?.includes('mp4') && t.url && !t.snipped) ||
-      transcodings.find((t) => t.format?.protocol === 'hls' && t.url) ||
-      transcodings[0];
-
-    if (!hlsTranscoding?.url) {
-      res.status(404).json({ error: 'Формат трека недоступен' });
-      return;
-    }
-
-    const authParam = trackItem?.track_authorization
-      ? `&track_authorization=${encodeURIComponent(trackItem.track_authorization)}`
-      : '';
-    const stResp = await fetch(
-      `${hlsTranscoding.url}${hlsTranscoding.url.includes('?') ? '&' : '?'}client_id=${encodeURIComponent(cid)}${authParam}`,
-      { signal: AbortSignal.timeout(4500) }
-    );
-    if (!stResp.ok) {
-      res.status(502).json({ error: 'Ошибка получения ссылки HLS' });
-      return;
-    }
-    const stJson = (await stResp.json()) as { url?: string };
-    if (!stJson.url) {
-      res.status(502).json({ error: 'Пустой URL HLS потока' });
-      return;
-    }
-
-    const m3u8Text = await (await fetch(stJson.url, { signal: AbortSignal.timeout(5000) })).text();
-    const segmentUrls: string[] = [];
-    const mapMatch = m3u8Text.match(/#EXT-X-MAP:URI="([^"]+)"/);
-    if (mapMatch?.[1]) {
-      segmentUrls.push(mapMatch[1]);
-    }
-    for (const line of m3u8Text.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (trimmed && !trimmed.startsWith('#') && /^https?:\/\//i.test(trimmed)) {
-        segmentUrls.push(trimmed);
-      }
-    }
-
-    if (segmentUrls.length === 0) {
-      res.status(502).json({ error: 'HLS сегменты не найдены' });
-      return;
-    }
-
-    const mime =
-      m3u8Text.includes('#EXT-X-MAP') || hlsTranscoding.format?.mime_type?.includes('mp4')
-        ? 'audio/mp4'
-        : 'audio/aac';
-
-    const job: ScInFlightStreamJob = {
-      segmentCount: segmentUrls.length,
-      partBuffers: new Array<Buffer | undefined>(segmentUrls.length),
-      failedSegments: new Set<number>(),
-      mime,
-      listeners: new Set<() => void>(),
-      finished: false,
-      donePromise: Promise.resolve(null),
-    };
-
-    const notifyListeners = () => {
-      for (const fn of job.listeners) {
-        fn();
-      }
-    };
-
-    job.donePromise = (async (): Promise<{ buf: Buffer; mime: string } | null> => {
-      let nextIdx = 0;
-      const workerCount = Math.min(14, segmentUrls.length);
-      const runWorker = async () => {
-        while (true) {
-          const idx = nextIdx++;
-          if (idx >= segmentUrls.length) break;
-          const segUrl = segmentUrls[idx];
-          const segResp = await fetch(segUrl, { signal: AbortSignal.timeout(8000) }).catch(() => null);
-          if (segResp?.ok) {
-            job.partBuffers[idx] = Buffer.from(await segResp.arrayBuffer());
-          } else {
-            job.failedSegments.add(idx);
-          }
-          notifyListeners();
-        }
-      };
-
-      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
-      job.finished = true;
-      notifyListeners();
-
-      const fullBuf = Buffer.concat(job.partBuffers.filter((b): b is Buffer => Boolean(b)));
-      if (fullBuf.length === 0) return null;
-
-      if (scAudioBufferCache.size >= 48) {
-        const oldestKey = scAudioBufferCache.keys().next().value;
-        if (oldestKey) scAudioBufferCache.delete(oldestKey);
-      }
-      const entry = { buf: fullBuf, mime, cachedAt: Date.now() };
-      scAudioBufferCache.set(scId, entry);
-      return entry;
-    })().finally(() => {
-      scInFlightJobs.delete(scId);
-    });
-
-    scInFlightJobs.set(scId, job);
-
-    if (isInitialOpenStream && !isVercel) {
-      const ok = await streamScJobToResponse(req, res, job);
-      if (!ok && !res.headersSent) {
-        res.status(502).json({ error: 'Не удалось загрузить аудиопоток' });
-      }
-      return;
-    }
-
-    const assembled = await job.donePromise;
-    if (!assembled) {
-      res.status(502).json({ error: 'Не удалось загрузить аудиопоток' });
-      return;
-    }
-
-    sendBufferWithRange(req, res, assembled.buf, assembled.mime);
+    sendBufferWithRange(req, res, result.buf, result.mime);
   } catch {
     if (!res.headersSent) {
       res.status(502).json({ error: 'Ошибка загрузки полного аудиопотока' });
@@ -2901,12 +3076,49 @@ app.get('/api/stream-sc/:scId', async (req, res) => {
   }
 });
 
+const audiusBufferCache = new Map<string, { buf: Buffer; mime: string; cachedAt: number }>();
+
 app.get('/api/stream-audius/:trackId', async (req, res) => {
   const trackId = String(req.params.trackId || '').trim();
   if (!/^[a-zA-Z0-9_-]{3,40}$/.test(trackId)) {
     res.status(400).json({ error: 'Invalid Audius ID' });
     return;
   }
+
+  const cached = audiusBufferCache.get(trackId);
+  if (cached && Date.now() - cached.cachedAt < 15 * 60 * 1000) {
+    if (req.query?.warm === '1') {
+      res.status(200).json({ ok: true, cached: true });
+      return;
+    }
+    sendBufferWithRange(req, res, cached.buf, cached.mime);
+    return;
+  }
+
+  if (req.query?.warm === '1') {
+    void fetch(`https://discoveryprovider.audius.co/v1/tracks/${encodeURIComponent(trackId)}/stream?app_name=monq`, {
+      signal: AbortSignal.timeout(7000),
+    })
+      .then(async (up) => {
+        if (!up.ok) return;
+        const buf = Buffer.from(await up.arrayBuffer());
+        if (buf.length > 0 && buf.length < 18 * 1024 * 1024) {
+          if (audiusBufferCache.size >= 24) {
+            const oldest = audiusBufferCache.keys().next().value;
+            if (oldest) audiusBufferCache.delete(oldest);
+          }
+          audiusBufferCache.set(trackId, {
+            buf,
+            mime: up.headers.get('content-type') || 'audio/mpeg',
+            cachedAt: Date.now(),
+          });
+        }
+      })
+      .catch(() => {});
+    res.status(202).json({ ok: true, warming: true });
+    return;
+  }
+
   try {
     const upstreamHeaders: Record<string, string> = {};
     if (typeof req.headers.range === 'string') {
@@ -2914,7 +3126,7 @@ app.get('/api/stream-audius/:trackId', async (req, res) => {
     }
     const upstream = await fetch(
       `https://discoveryprovider.audius.co/v1/tracks/${encodeURIComponent(trackId)}/stream?app_name=monq`,
-      { headers: upstreamHeaders, signal: AbortSignal.timeout(12_000) }
+      { headers: upstreamHeaders, signal: AbortSignal.timeout(6500) }
     );
     if (!upstream.ok && upstream.status !== 206) {
       res.status(502).json({ error: 'Audius поток недоступен' });
@@ -3109,6 +3321,10 @@ interface CreatorStarsLedgerEntry {
   uid?: string;
   telegramHandle: string;
   totalStarsReceived: number;
+  spentStars?: number;
+  starsPlusUntil?: number;
+  autoRenewedMonths?: number;
+  lastAutoSubAt?: number;
   tipsCount: number;
   tips: CreatorStarTip[];
   updatedAt: number;
@@ -3363,17 +3579,28 @@ function loadWorkspacesStore() {
       creatorStats?: Record<string, Record<string, unknown>>;
       comments?: Record<string, Array<Record<string, unknown>>>;
     };
+    let purgedDirty = false;
     if (parsed.workspaces && typeof parsed.workspaces === 'object') {
       for (const [uid, ws] of Object.entries(parsed.workspaces)) {
         if (!ws || typeof ws !== 'object') continue;
-        workspacesMap.set(uid, ws);
         if (Array.isArray(ws.userTracks)) {
-          for (const t of ws.userTracks) {
+          const cleanTracks = ws.userTracks.filter((t) =>
+            isCleanTrackRecord(
+              t as { title?: unknown; artist?: unknown; durationSec?: unknown },
+              false
+            )
+          );
+          if (cleanTracks.length !== ws.userTracks.length) {
+            purgedDirty = true;
+            ws.userTracks = cleanTracks;
+          }
+          for (const t of cleanTracks) {
             if (t && t.isPublic && typeof t.id === 'string') {
               publicTracksMap.set(t.id, t);
             }
           }
         }
+        workspacesMap.set(uid, ws);
         if (Array.isArray(ws.userPlaylists)) {
           for (const p of ws.userPlaylists) {
             if (p && p.isPublic && typeof p.id === 'string') {
@@ -3392,6 +3619,9 @@ function loadWorkspacesStore() {
       for (const [trackId, list] of Object.entries(parsed.comments)) {
         if (Array.isArray(list)) trackCommentsMap.set(trackId, list.slice(-60));
       }
+    }
+    if (purgedDirty) {
+      scheduleSaveWorkspacesStore();
     }
   } catch {
     // Non-fatal
@@ -3513,6 +3743,153 @@ function creditCreatorStars(invoice: StarsInvoice): CreatorStarsLedgerEntry | nu
   invoice.creditedToAuthor = true;
   saveCreatorStarsLedger();
   return existing;
+}
+
+function findCreatorLedgerEntry(uid?: string, handle?: string): CreatorStarsLedgerEntry | undefined {
+  const candidates: string[] = [];
+  const pushUid = (u?: string) => {
+    const clean = (u || '').trim();
+    if (clean && clean !== 'monq_featured') candidates.push(`uid:${clean}`);
+  };
+  const pushHandle = (h?: string) => {
+    const clean = (h || '').trim();
+    if (clean) candidates.push(`tg:${normalizeHandleForLedger(clean)}`);
+  };
+
+  pushUid(uid);
+  if (uid?.startsWith('tg_')) {
+    const acc = tgAccountsMap.get(uid.slice(3));
+    if (acc?.linkedUid) pushUid(acc.linkedUid);
+    if (acc?.username) pushHandle(acc.username);
+  }
+  if (uid) {
+    const ws = workspacesMap.get(uid);
+    const wsHandle = (ws?.profile as { telegramHandle?: string } | undefined)?.telegramHandle;
+    if (wsHandle) pushHandle(wsHandle);
+  }
+  pushHandle(handle);
+
+  for (const key of candidates) {
+    const found = creatorStarsLedger.get(key);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+function tryAutoPaySubscriptionFromDonations(params: {
+  uid?: string;
+  telegramId?: string;
+  handle?: string;
+  notify?: boolean;
+}): {
+  applied: boolean;
+  totalStarsReceived: number;
+  spentStars: number;
+  availableStars: number;
+  starsPlusUntil: number;
+  autoRenewedMonths: number;
+} {
+  const entry = findCreatorLedgerEntry(params.uid, params.handle);
+  if (!entry) {
+    return {
+      applied: false,
+      totalStarsReceived: 0,
+      spentStars: 0,
+      availableStars: 0,
+      starsPlusUntil: 0,
+      autoRenewedMonths: 0,
+    };
+  }
+
+  let tgId =
+    params.telegramId?.trim() ||
+    (params.uid?.startsWith('tg_') ? params.uid.slice(3) : undefined) ||
+    (entry.uid?.startsWith('tg_') ? entry.uid.slice(3) : undefined);
+
+  if (!tgId && params.uid) {
+    for (const acc of tgAccountsMap.values()) {
+      if (acc.linkedUid === params.uid) {
+        tgId = acc.telegramId;
+        break;
+      }
+    }
+  }
+
+  const acc = tgId ? tgAccountsMap.get(tgId) : undefined;
+  const wsUid = params.uid || acc?.linkedUid || entry.uid;
+  const ws = wsUid ? workspacesMap.get(wsUid) : undefined;
+  const hasLifetimeSub = Boolean(
+    acc?.subscriptionActive ||
+      (ws?.profile as { subscriptionActive?: boolean } | undefined)?.subscriptionActive
+  );
+
+  const now = Date.now();
+  const totalStarsReceived = Number(entry.totalStarsReceived || 0);
+  let spentStars = Number(entry.spentStars || 0);
+  let availableStars = Math.max(0, totalStarsReceived - spentStars);
+  let starsPlusUntil = Number(entry.starsPlusUntil || 0);
+  let autoRenewedMonths = Number(entry.autoRenewedMonths || 0);
+  let applied = false;
+
+  if (!hasLifetimeSub && starsPlusUntil <= now && availableStars >= MONQ_PLUS_STARS) {
+    const firstSeenAt =
+      acc?.firstSeenAt ||
+      Number((ws?.profile as { createdAt?: number } | undefined)?.createdAt || 0) ||
+      now;
+    const trialEndsAt = firstSeenAt + 7 * 24 * 60 * 60 * 1000;
+    const baseStart = Math.max(now, trialEndsAt, starsPlusUntil);
+    starsPlusUntil = baseStart + 30 * 24 * 60 * 60 * 1000;
+    spentStars += MONQ_PLUS_STARS;
+    availableStars = Math.max(0, totalStarsReceived - spentStars);
+    autoRenewedMonths += 1;
+    entry.spentStars = spentStars;
+    entry.starsPlusUntil = starsPlusUntil;
+    entry.autoRenewedMonths = autoRenewedMonths;
+    entry.lastAutoSubAt = now;
+    entry.updatedAt = now;
+    saveCreatorStarsLedger();
+    applied = true;
+
+    if (ws && ws.profile) {
+      ws.profile = {
+        ...ws.profile,
+        starsPlusUntil,
+      };
+      ws.updatedAt = now;
+      scheduleSaveWorkspacesStore();
+    }
+
+    if (params.notify && BOT_TOKEN) {
+      const recipientChatId =
+        (tgId ? tgUserChatIds.get(tgId) || Number(tgId) : null) ||
+        findRecipientChatId(wsUid, entry.telegramHandle);
+      if (recipientChatId && Number.isFinite(recipientChatId) && recipientChatId > 0) {
+        const untilStr = new Date(starsPlusUntil).toLocaleDateString('ru-RU');
+        void tgApiRequest('sendMessage', {
+          chat_id: recipientChatId,
+          text:
+            `На вашем балансе донатов набралось ${MONQ_PLUS_STARS} зв.!\n\n` +
+            `Автоплатёж сработал: списано ${MONQ_PLUS_STARS} зв., подписка Monq Plus продлена на месяц (до ${untilStr}). Остаток на балансе: ${availableStars} зв.`,
+          ...(PUBLIC_APP_URL.startsWith('https://')
+            ? {
+                reply_markup: {
+                  inline_keyboard: [[{ text: 'Открыть Monq', web_app: { url: PUBLIC_APP_URL } }]],
+                },
+              }
+            : {}),
+        });
+      }
+    }
+  }
+
+  return {
+    applied,
+    totalStarsReceived,
+    spentStars,
+    availableStars,
+    starsPlusUntil,
+    autoRenewedMonths,
+  };
 }
 
 function findRecipientChatId(toUid?: string, toTelegram?: string): number | null {
@@ -3686,6 +4063,11 @@ async function markStarsInvoicePaid(invoice: StarsInvoice, txHash: string) {
   claimedTxHashes.add(txHash);
   if (invoice.kind === 'donation') {
     creditCreatorStars(invoice);
+    tryAutoPaySubscriptionFromDonations({
+      uid: invoice.toUid,
+      handle: invoice.toTelegram,
+      notify: true,
+    });
   } else {
     if (invoice.telegramId) {
       upsertTelegramAccount({
@@ -4082,6 +4464,12 @@ app.post('/api/telegram/verify-init-data', (req, res) => {
   const refRec =
     (accountRecord?.linkedUid ? referralsMap.get(accountRecord.linkedUid) : undefined) ||
     (tgUid ? referralsMap.get(tgUid) : undefined);
+  const autoSub = tryAutoPaySubscriptionFromDonations({
+    uid: accountRecord?.linkedUid || tgUid,
+    telegramId: result.user?.id ? String(result.user.id) : undefined,
+    handle: result.user?.username ? `@${result.user.username}` : undefined,
+    notify: true,
+  });
   res.json({
     valid: true,
     user: result.user || null,
@@ -4089,6 +4477,8 @@ app.post('/api/telegram/verify-init-data', (req, res) => {
     firstSeenAt: accountRecord?.firstSeenAt ?? null,
     trialEndsAt: accountRecord ? accountRecord.firstSeenAt + trialMs : null,
     subscriptionActive: accountRecord?.subscriptionActive ?? false,
+    starsPlusUntil: autoSub.starsPlusUntil,
+    availableDonationStars: autoSub.availableStars,
     bonusPlusUntil: refRec?.bonusPlusUntil || 0,
     referralCreditsCount: refRec?.referralCreditsCount || 0,
     autoLinked: Boolean(result.user?.id),
@@ -4226,14 +4616,21 @@ app.post('/api/promo/verify-receipt', (req, res) => {
 app.get('/api/creator/stars', (req, res) => {
   const uid = typeof req.query?.uid === 'string' ? req.query.uid.trim() : '';
   const handle = typeof req.query?.handle === 'string' ? req.query.handle.trim() : '';
-  const cleanHandleKey = handle ? normalizeHandleForLedger(handle) : '';
 
-  const entry =
-    (uid ? creatorStarsLedger.get(`uid:${uid}`) : undefined) ||
-    (cleanHandleKey ? creatorStarsLedger.get(`tg:${cleanHandleKey}`) : undefined);
+  const entry = findCreatorLedgerEntry(uid, handle);
+  const autoSub = tryAutoPaySubscriptionFromDonations({
+    uid,
+    handle,
+    notify: true,
+  });
 
   res.json({
-    totalStarsReceived: entry?.totalStarsReceived ?? 0,
+    totalStarsReceived: autoSub.totalStarsReceived,
+    spentStars: autoSub.spentStars,
+    availableStars: autoSub.availableStars,
+    starsPlusUntil: autoSub.starsPlusUntil,
+    autoRenewedMonths: autoSub.autoRenewedMonths,
+    autoPaidJustNow: autoSub.applied,
     tipsCount: entry?.tipsCount ?? 0,
     tips: entry?.tips ?? [],
     currency: 'XTR',
@@ -4345,14 +4742,32 @@ app.post('/api/payment/create-invoice', async (req, res) => {
     res.status(400).json({ error: 'Сначала авторизуйтесь в аккаунте Monq' });
     return;
   }
+
+  const now = Date.now();
+  const autoSub = tryAutoPaySubscriptionFromDonations({
+    uid,
+    telegramId,
+    handle: telegramHandle,
+    notify: true,
+  });
+  if (autoSub.starsPlusUntil > now) {
+    res.json({
+      alreadyCoveredByDonations: true,
+      starsPlusUntil: autoSub.starsPlusUntil,
+      availableStars: autoSub.availableStars,
+      amountStars: MONQ_PLUS_STARS,
+      currency: 'XTR',
+      status: 'paid',
+    });
+    return;
+  }
+
   if (!BOT_TOKEN) {
     res.status(503).json({
       error: 'Telegram-бот (bottoken) ещё не настроен на сервере для оплаты Звёздами.',
     });
     return;
   }
-
-  const now = Date.now();
   // Reuse active pending subscription invoice for same uid
   for (const existing of invoices.values()) {
     if (
@@ -4581,12 +4996,26 @@ app.get('/api/account/workspace', (req, res) => {
     refRec?.referralCreditsCount || 0,
     Number((ws?.profile as { referralCreditsCount?: number } | undefined)?.referralCreditsCount || 0)
   );
+  const autoSub = tryAutoPaySubscriptionFromDonations({
+    uid,
+    telegramId: uid.startsWith('tg_') ? uid.slice(3) : undefined,
+    handle: (ws?.profile as { telegramHandle?: string } | undefined)?.telegramHandle,
+    notify: true,
+  });
+  const starsPlusUntil = Math.max(
+    autoSub.starsPlusUntil,
+    Number((ws?.profile as { starsPlusUntil?: number } | undefined)?.starsPlusUntil || 0)
+  );
   res.json({
     found: Boolean(ws),
     workspace: ws,
     subscriptionActive,
     firstSeenAt,
     bonusPlusUntil,
+    starsPlusUntil,
+    availableDonationStars: autoSub.availableStars,
+    spentDonationStars: autoSub.spentStars,
+    totalDonationStars: autoSub.totalStarsReceived,
     referralCreditsCount,
   });
 });
@@ -4601,9 +5030,15 @@ app.put('/api/account/workspace', (req, res) => {
   const prev = workspacesMap.get(uid);
   const incomingProfile =
     req.body?.profile && typeof req.body.profile === 'object' ? req.body.profile : prev?.profile || { uid };
-  const userTracks = Array.isArray(req.body?.userTracks)
-    ? req.body.userTracks.slice(0, 200)
+  const rawUserTracks = Array.isArray(req.body?.userTracks)
+    ? (req.body.userTracks as Array<Record<string, unknown>>).slice(0, 200)
     : prev?.userTracks || [];
+  const userTracks = rawUserTracks.filter((t) =>
+    isCleanTrackRecord(
+      t as { title?: unknown; artist?: unknown; durationSec?: unknown },
+      false
+    )
+  );
   const userPlaylists = Array.isArray(req.body?.userPlaylists)
     ? req.body.userPlaylists.slice(0, 60)
     : prev?.userPlaylists || [];
@@ -4650,8 +5085,16 @@ app.put('/api/account/workspace', (req, res) => {
 });
 
 app.get('/api/catalog/public', (_req, res) => {
+  const cleanPublicTracks = Array.from(publicTracksMap.values())
+    .filter((t) =>
+      isCleanTrackRecord(
+        t as { title?: unknown; artist?: unknown; durationSec?: unknown },
+        false
+      )
+    )
+    .slice(0, 150);
   res.json({
-    tracks: Array.from(publicTracksMap.values()).slice(0, 150),
+    tracks: cleanPublicTracks,
     playlists: Array.from(publicPlaylistsMap.values()).slice(0, 60),
     creatorStats: Array.from(creatorStatsMap.values()).slice(0, 40),
   });

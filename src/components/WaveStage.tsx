@@ -5,17 +5,20 @@ import {
   ChevronUp,
   Flame,
   Heart,
+  Loader2,
   MessageSquarePlus,
   Minus,
   Pause,
   Play,
   Plus,
   Radio,
+  RefreshCw,
   Send,
   Share2,
   ShieldAlert,
   SkipBack,
   SkipForward,
+  SlidersHorizontal,
   Sparkles,
   Users,
   Volume1,
@@ -23,7 +26,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { CreatorStat, ListeningRoom, Track, TrackComment, WaveSettings } from '../types';
+import { CreatorStat, GENRES, ListeningRoom, MOODS, Track, TrackComment, WaveSettings } from '../types';
 import { CrossfadeSec } from '../utils/audioFx';
 import { checkCommentAntiSpam } from '../utils/antiSpam';
 import { formatTime } from '../utils/waveEngine';
@@ -47,8 +50,15 @@ interface WaveStageProps {
   onVolumeChange: (volume: number) => void;
   crossfadeSec: CrossfadeSec;
   onChangeCrossfade: (sec: CrossfadeSec) => void;
+  likesCount?: number;
+  requiredLikes?: number;
+  waveLoading?: boolean;
+  onUpdateWaveSettings?: (next: WaveSettings) => void;
+  onRefreshWave?: () => void;
+  onOpenSearchForLikes?: () => void;
   onSelectTrack: (track: Track) => void;
   onStartWave: () => void;
+  onTogglePlay?: () => void;
   onNext: () => void;
   onPrev: () => void;
   onSeek: (time: number) => void;
@@ -62,6 +72,116 @@ interface WaveStageProps {
 }
 
 const QUICK_REACTIONS = ['🔥', '⚡', '💜', '🎧'] as const;
+
+const DISCOVERY_OPTIONS: Array<{ id: WaveSettings['discovery']; label: string }> = [
+  { id: 'familiar', label: 'Знакомое' },
+  { id: 'balanced', label: 'Баланс' },
+  { id: 'discovery', label: 'Открытия' },
+];
+
+function WaveTunePanel({
+  waveSettings,
+  onUpdateWaveSettings,
+  onRefreshWave,
+  waveLoading,
+}: {
+  waveSettings: WaveSettings;
+  onUpdateWaveSettings?: (next: WaveSettings) => void;
+  onRefreshWave?: () => void;
+  waveLoading?: boolean;
+}) {
+  if (!onUpdateWaveSettings) return null;
+  const moodOptions: Array<WaveSettings['mood']> = ['Все', ...MOODS];
+  const genreOptions: string[] = ['Все', ...GENRES];
+
+  return (
+    <div className="space-y-3 text-left">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-semibold text-white">Настройка волны</span>
+        {onRefreshWave && (
+          <button
+            type="button"
+            disabled={waveLoading}
+            onClick={onRefreshWave}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.08] hover:bg-white/[0.15] text-[10px] text-zinc-200 transition-colors disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3 h-3 ${waveLoading ? 'animate-spin' : ''}`} />
+            <span>Обновить микс</span>
+          </button>
+        )}
+      </div>
+
+      <div className="space-y-1.5">
+        <p className="text-[10px] uppercase tracking-wider text-zinc-400">Настроение</p>
+        <div className="flex flex-wrap gap-1.5">
+          {moodOptions.map((mood) => {
+            const active = waveSettings.mood === mood;
+            return (
+              <button
+                key={mood}
+                type="button"
+                onClick={() => onUpdateWaveSettings({ ...waveSettings, mood })}
+                className={`px-2.5 py-1 rounded-lg text-[11px] transition-colors ${
+                  active
+                    ? 'bg-white text-zinc-950 font-medium'
+                    : 'bg-white/[0.07] text-zinc-300 hover:bg-white/[0.14]'
+                }`}
+              >
+                {mood}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="space-y-1.5">
+        <p className="text-[10px] uppercase tracking-wider text-zinc-400">Характер</p>
+        <div className="grid grid-cols-3 gap-1.5">
+          {DISCOVERY_OPTIONS.map((opt) => {
+            const active = waveSettings.discovery === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => onUpdateWaveSettings({ ...waveSettings, discovery: opt.id })}
+                className={`px-2 py-1.5 rounded-lg text-[11px] text-center transition-colors ${
+                  active
+                    ? 'bg-sky-400 text-zinc-950 font-medium'
+                    : 'bg-white/[0.07] text-zinc-300 hover:bg-white/[0.14]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="space-y-1.5">
+        <p className="text-[10px] uppercase tracking-wider text-zinc-400">Жанр</p>
+        <div className="flex flex-wrap gap-1.5">
+          {genreOptions.map((genre) => {
+            const active = waveSettings.genreFocus === genre;
+            return (
+              <button
+                key={genre}
+                type="button"
+                onClick={() => onUpdateWaveSettings({ ...waveSettings, genreFocus: genre })}
+                className={`px-2.5 py-1 rounded-lg text-[11px] transition-colors ${
+                  active
+                    ? 'bg-white text-zinc-950 font-medium'
+                    : 'bg-white/[0.07] text-zinc-300 hover:bg-white/[0.14]'
+                }`}
+              >
+                {genre}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export function WaveStage({
   currentTrack,
@@ -80,8 +200,15 @@ export function WaveStage({
   onVolumeChange,
   crossfadeSec,
   onChangeCrossfade,
+  likesCount = 0,
+  requiredLikes = 10,
+  waveLoading = false,
+  onUpdateWaveSettings,
+  onRefreshWave,
+  onOpenSearchForLikes,
   onSelectTrack,
   onStartWave,
+  onTogglePlay,
   onNext,
   onPrev,
   onSeek,
@@ -98,9 +225,12 @@ export function WaveStage({
   const [submittingComment, setSubmittingComment] = useState(false);
   const [volumeOpen, setVolumeOpen] = useState(false);
   const [fxOpen, setFxOpen] = useState(false);
+  const [tuneOpen, setTuneOpen] = useState(false);
   const [mobileFxOpen, setMobileFxOpen] = useState(false);
+  const [mobileTuneOpen, setMobileTuneOpen] = useState(false);
   const volumeWrapRef = useRef<HTMLDivElement | null>(null);
   const fxWrapRef = useRef<HTMLDivElement | null>(null);
+  const tuneWrapRef = useRef<HTMLDivElement | null>(null);
   const lastNonZeroVolumeRef = useRef(0.85);
 
   const flowScrollRef = useRef<HTMLDivElement | null>(null);
@@ -162,7 +292,7 @@ export function WaveStage({
   }, [volume]);
 
   useEffect(() => {
-    if (!volumeOpen && !fxOpen) return;
+    if (!volumeOpen && !fxOpen && !tuneOpen) return;
     const handlePointerDown = (e: PointerEvent) => {
       if (volumeOpen && volumeWrapRef.current && !volumeWrapRef.current.contains(e.target as Node)) {
         setVolumeOpen(false);
@@ -170,11 +300,15 @@ export function WaveStage({
       if (fxOpen && fxWrapRef.current && !fxWrapRef.current.contains(e.target as Node)) {
         setFxOpen(false);
       }
+      if (tuneOpen && tuneWrapRef.current && !tuneWrapRef.current.contains(e.target as Node)) {
+        setTuneOpen(false);
+      }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setVolumeOpen(false);
         setFxOpen(false);
+        setTuneOpen(false);
       }
     };
     window.addEventListener('pointerdown', handlePointerDown);
@@ -183,7 +317,25 @@ export function WaveStage({
       window.removeEventListener('pointerdown', handlePointerDown);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [volumeOpen, fxOpen]);
+  }, [volumeOpen, fxOpen, tuneOpen]);
+
+  const isWaveCustomized =
+    waveSettings.mood !== 'Все' ||
+    waveSettings.genreFocus !== 'Все' ||
+    waveSettings.discovery !== 'balanced';
+
+  const waveCalibrated = likesCount >= requiredLikes;
+  const remainingLikes = Math.max(0, requiredLikes - likesCount);
+  const calibrationPct = Math.min(100, Math.round((likesCount / Math.max(1, requiredLikes)) * 100));
+
+  const waveSubtitle = useMemo(() => {
+    const parts: string[] = [];
+    if (waveSettings.mood !== 'Все') parts.push(waveSettings.mood);
+    if (waveSettings.genreFocus !== 'Все') parts.push(waveSettings.genreFocus);
+    if (waveSettings.discovery === 'discovery') parts.push('Открытия');
+    if (waveSettings.discovery === 'familiar') parts.push('Знакомое');
+    return parts.join(' · ');
+  }, [waveSettings]);
 
   const stepVolume = (delta: number) => {
     const next = Math.max(0, Math.min(1, Number((volume + delta).toFixed(2))));
@@ -430,20 +582,33 @@ export function WaveStage({
                 ) : chronologicalBefore.length === 0 && afterTracks.length === 0 ? (
                   <div className="py-6 lg:py-10 space-y-3 text-left">
                     <p className="text-sm text-zinc-300">
-                      Лента волны пока пуста
+                      {waveCalibrated ? 'Лента волны пока пуста' : `Нужно ещё ${remainingLikes} ❤️ для запуска волны`}
                     </p>
                     <p className="text-xs text-zinc-500 leading-relaxed max-w-xs">
-                      Загрузите свой аудиофайл или импортируйте трек по ссылке — здесь появятся треки до и после текущего.
+                      {waveCalibrated
+                        ? 'Нажмите Play или обновите микс — здесь появятся треки до и после текущего.'
+                        : 'Найдите любимых исполнителей через поиск и поставьте им ❤️, чтобы Волна точно подстраивалась под ваш вкус.'}
                     </p>
-                    {onOpenUpload && (
-                      <button
-                        type="button"
-                        onClick={onOpenUpload}
-                        className="mt-1 px-4 py-2 rounded-full bg-white text-zinc-950 hover:bg-zinc-200 text-xs transition-colors"
-                      >
-                        Загрузить трек
-                      </button>
-                    )}
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      {!waveCalibrated && onOpenSearchForLikes && (
+                        <button
+                          type="button"
+                          onClick={onOpenSearchForLikes}
+                          className="px-4 py-2 rounded-full bg-white text-zinc-950 hover:bg-zinc-200 text-xs transition-colors"
+                        >
+                          Найти треки ({likesCount}/{requiredLikes})
+                        </button>
+                      )}
+                      {onOpenUpload && (
+                        <button
+                          type="button"
+                          onClick={onOpenUpload}
+                          className="px-4 py-2 rounded-full bg-white/[0.08] hover:bg-white/[0.15] text-zinc-200 text-xs transition-colors"
+                        >
+                          Загрузить трек
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ) : (
                   <>
@@ -576,22 +741,54 @@ export function WaveStage({
                   <h1 className="font-display text-3xl sm:text-4xl text-white tracking-normal leading-tight">
                     Предпочтения
                   </h1>
-                  {waveSettings.genreFocus !== 'Все' && (
-                    <p className="text-[11px] text-white/70">
-                      Волна · {waveSettings.genreFocus}
-                    </p>
+                  {!waveCalibrated ? (
+                    <div className="mx-auto max-w-[270px] space-y-2 pt-1">
+                      <div className="flex items-center justify-between text-[11px] text-zinc-300">
+                        <span>Настройка вкуса</span>
+                        <span className="font-mono-nums text-rose-400">{likesCount} / {requiredLikes} ❤️</span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-rose-400 to-sky-400 transition-all duration-300"
+                          style={{ width: `${calibrationPct}%` }}
+                        />
+                      </div>
+                      <p className="text-[11px] text-zinc-400 leading-snug">
+                        Лайкните ещё {remainingLikes} трек(ов), чтобы Волна поняла ваш вкус
+                      </p>
+                    </div>
+                  ) : (
+                    waveSubtitle && (
+                      <p className="text-[11px] text-white/70">
+                        Волна · {waveSubtitle}
+                      </p>
+                    )
                   )}
                 </div>
 
-                <motion.button
-                  type="button"
-                  onClick={onStartWave}
-                  whileTap={{ scale: 0.93 }}
-                  aria-label="Включить волну"
-                  className="w-20 h-20 rounded-full bg-white text-zinc-950 flex items-center justify-center hover:bg-zinc-200 transition-colors"
-                >
-                  <Play className="w-8 h-8 fill-current ml-1" />
-                </motion.button>
+                {!waveCalibrated && onOpenSearchForLikes ? (
+                  <button
+                    type="button"
+                    onClick={onOpenSearchForLikes}
+                    className="px-6 py-3.5 rounded-full bg-white text-zinc-950 font-medium text-xs hover:bg-zinc-200 active:scale-95 transition-all"
+                  >
+                    Выбрать любимые треки ({likesCount}/{requiredLikes})
+                  </button>
+                ) : (
+                  <motion.button
+                    type="button"
+                    onClick={onStartWave}
+                    whileTap={{ scale: 0.93 }}
+                    aria-label="Включить волну"
+                    className="w-20 h-20 rounded-full bg-white text-zinc-950 flex items-center justify-center hover:bg-zinc-200 transition-colors"
+                  >
+                    {waveLoading ? (
+                      <Loader2 className="w-8 h-8 animate-spin" />
+                    ) : (
+                      <Play className="w-8 h-8 fill-current ml-1" />
+                    )}
+                  </motion.button>
+                )}
 
                 {currentTrack && (
                   <div className="w-full max-w-[300px] px-4 py-2.5 rounded-full bg-white/[0.08] backdrop-blur-md flex items-center justify-between gap-3">
@@ -618,9 +815,43 @@ export function WaveStage({
                     </button>
                   </div>
                 )}
+
+                <AnimatePresence>
+                  {mobileTuneOpen && (
+                    <motion.div
+                      initial={{ opacity: 0, height: 0 }}
+                      animate={{ opacity: 1, height: 'auto' }}
+                      exit={{ opacity: 0, height: 0 }}
+                      className="w-full max-w-sm overflow-hidden"
+                    >
+                      <div className="p-3.5 rounded-2xl bg-black/85 backdrop-blur-md border border-white/15">
+                        <WaveTunePanel
+                          waveSettings={waveSettings}
+                          onUpdateWaveSettings={onUpdateWaveSettings}
+                          onRefreshWave={onRefreshWave}
+                          waveLoading={waveLoading}
+                        />
+                      </div>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
               </div>
 
-              <div className="pt-2 pb-1 shrink-0">
+              <div className="pt-2 pb-1 shrink-0 flex items-center justify-center gap-2.5 flex-wrap">
+                {onUpdateWaveSettings && (
+                  <button
+                    type="button"
+                    onClick={() => setMobileTuneOpen((prev) => !prev)}
+                    className={`font-dela min-h-[44px] px-4 py-2.5 rounded-full active:scale-[0.98] border text-xs inline-flex items-center gap-2 transition-all ${
+                      mobileTuneOpen || isWaveCustomized
+                        ? 'bg-white/[0.14] border-white/25 text-white'
+                        : 'bg-white/[0.06] hover:bg-white/[0.12] border-white/10 text-zinc-200'
+                    }`}
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    <span>Настроить</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={onOpenDuoWave}
@@ -725,12 +956,16 @@ export function WaveStage({
 
                   <motion.button
                     type="button"
-                    onClick={onStartWave}
+                    onClick={() => (isPlaying && onTogglePlay ? onTogglePlay() : onStartWave())}
                     whileTap={{ scale: 0.92 }}
                     aria-label="Пауза"
                     className="w-16 h-16 rounded-full bg-white text-zinc-950 flex items-center justify-center hover:bg-zinc-200 transition-colors"
                   >
-                    <Pause className="w-7 h-7 fill-current" />
+                    {waveLoading ? (
+                      <Loader2 className="w-7 h-7 animate-spin" />
+                    ) : (
+                      <Pause className="w-7 h-7 fill-current" />
+                    )}
                   </motion.button>
 
                   <button
@@ -754,8 +989,8 @@ export function WaveStage({
                   </button>
                 </div>
 
-                {/* Subtle secondary row for Share, Donate, Audio FX */}
-                <div className="flex items-center justify-center gap-5 text-[10px] text-zinc-400">
+                {/* Subtle secondary row for Share, Donate, Wave Tune, Audio FX */}
+                <div className="flex items-center justify-center flex-wrap gap-4 text-[10px] text-zinc-400">
                   <button
                     type="button"
                     onClick={() => onOpenShare(currentTrack)}
@@ -772,9 +1007,27 @@ export function WaveStage({
                     <Sparkles className="w-3.5 h-3.5" />
                     <span>Донат</span>
                   </button>
+                  {onUpdateWaveSettings && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileFxOpen(false);
+                        setMobileTuneOpen((prev) => !prev);
+                      }}
+                      className={`inline-flex items-center gap-1.5 py-1 transition-colors ${
+                        mobileTuneOpen || isWaveCustomized ? 'text-white' : 'hover:text-white'
+                      }`}
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-sky-400" />
+                      <span>Волна</span>
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => setMobileFxOpen((prev) => !prev)}
+                    onClick={() => {
+                      setMobileTuneOpen(false);
+                      setMobileFxOpen((prev) => !prev);
+                    }}
                     className={`inline-flex items-center gap-1.5 py-1 transition-colors ${
                       mobileFxOpen || crossfadeSec > 0 ? 'text-white' : 'hover:text-white'
                     }`}
@@ -783,6 +1036,26 @@ export function WaveStage({
                     <span>Кроссфейд</span>
                   </button>
                 </div>
+
+                <AnimatePresence>
+                  {mobileTuneOpen && (
+                    <motion.div
+                      initial={{ opacity: 0, height: 0 }}
+                      animate={{ opacity: 1, height: 'auto' }}
+                      exit={{ opacity: 0, height: 0 }}
+                      className="overflow-hidden"
+                    >
+                      <div className="p-3.5 rounded-2xl bg-black/85 backdrop-blur-md border border-white/15">
+                        <WaveTunePanel
+                          waveSettings={waveSettings}
+                          onUpdateWaveSettings={onUpdateWaveSettings}
+                          onRefreshWave={onRefreshWave}
+                          waveLoading={waveLoading}
+                        />
+                      </div>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
 
                 <AnimatePresence>
                   {mobileFxOpen && (
@@ -892,20 +1165,89 @@ export function WaveStage({
                   animate={{ opacity: 1, x: 0 }}
                   exit={{ opacity: 0, x: 70 }}
                   transition={{ duration: 0.34, ease: [0.22, 1, 0.36, 1] }}
-                  className="text-right space-y-2"
+                  className="text-right space-y-2.5"
                 >
                   <h1 className="font-display text-4xl xl:text-5xl tracking-normal text-white leading-tight">
                     Предпочтения
                   </h1>
-                  {currentTrack && (
-                    <p className="text-xs sm:text-sm text-zinc-400">
-                      Готово: <span className="text-zinc-200">{currentTrack.artist} — {currentTrack.title}</span>
-                    </p>
-                  )}
-                  {waveSettings.genreFocus !== 'Все' && (
-                    <p className="text-xs text-white/75">
-                      Волна · {waveSettings.genreFocus}
-                    </p>
+                  {!waveCalibrated ? (
+                    <div className="ml-auto max-w-[270px] space-y-2 pt-1">
+                      <div className="flex items-center justify-between text-xs text-zinc-300">
+                        <span>Настройка вкуса</span>
+                        <span className="font-mono-nums text-rose-400">{likesCount} / {requiredLikes} ❤️</span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-rose-400 to-sky-400 transition-all duration-300"
+                          style={{ width: `${calibrationPct}%` }}
+                        />
+                      </div>
+                      <p className="text-[11px] text-zinc-400 leading-relaxed">
+                        Лайкните ещё {remainingLikes} трек(ов) через поиск — Волна запомнит вкус и будет включать только похожие
+                      </p>
+                      {onOpenSearchForLikes && (
+                        <button
+                          type="button"
+                          onClick={onOpenSearchForLikes}
+                          className="px-4 py-2 rounded-full bg-white text-zinc-950 text-xs font-medium hover:bg-zinc-200 transition-colors"
+                        >
+                          Найти треки ({likesCount}/{requiredLikes})
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <>
+                      {waveCalibrated ? (
+                        <>
+                          {currentTrack && (
+                            <p className="text-xs sm:text-sm text-zinc-400">
+                              Готово: <span className="text-zinc-200">{currentTrack.artist} — {currentTrack.title}</span>
+                            </p>
+                          )}
+                          {waveSubtitle && (
+                            <p className="text-xs text-white/75">
+                              Волна · {waveSubtitle}
+                            </p>
+                          )}
+                          <div className="pt-3 flex items-center justify-end gap-2.5">
+                            {currentTrack && (
+                              <button
+                                type="button"
+                                onClick={onPrev}
+                                aria-label="Предыдущий трек"
+                                className="w-10 h-10 rounded-full bg-white/[0.08] hover:bg-white/[0.18] border border-white/15 text-white flex items-center justify-center transition-all active:scale-95"
+                              >
+                                <SkipBack className="w-4 h-4 fill-current" />
+                              </button>
+                            )}
+                            <motion.button
+                              type="button"
+                              onClick={onStartWave}
+                              whileHover={{ scale: 1.05 }}
+                              whileTap={{ scale: 0.94 }}
+                              aria-label="Включить волну"
+                              className="w-14 h-14 rounded-full bg-white text-zinc-950 flex items-center justify-center hover:bg-zinc-200 transition-colors shrink-0"
+                            >
+                              {waveLoading ? (
+                                <Loader2 className="w-6 h-6 animate-spin" />
+                              ) : (
+                                <Play className="w-6 h-6 fill-current ml-0.5" />
+                              )}
+                            </motion.button>
+                            {currentTrack && (
+                              <button
+                                type="button"
+                                onClick={onNext}
+                                aria-label="Следующий трек"
+                                className="w-10 h-10 rounded-full bg-white/[0.08] hover:bg-white/[0.18] border border-white/15 text-white flex items-center justify-center transition-all active:scale-95"
+                              >
+                                <SkipForward className="w-4 h-4 fill-current" />
+                              </button>
+                            )}
+                          </div>
+                        </>
+                      ) : null}
+                    </>
                   )}
                 </motion.div>
               ) : (
@@ -941,14 +1283,52 @@ export function WaveStage({
                   <p className="relative mt-0.5 text-xs sm:text-sm text-white/80 truncate max-w-full">
                     {currentTrack.artist} · {currentTrack.creatorTelegram}
                   </p>
+
+                  {/* Primary Transport Controls directly under Cover & Title */}
+                  <div className="relative z-20 mt-4 flex items-center justify-end gap-3">
+                    <button
+                      type="button"
+                      onClick={onPrev}
+                      aria-label="Предыдущий трек"
+                      className="w-10 h-10 rounded-full bg-white/[0.1] hover:bg-white/[0.2] border border-white/15 text-white flex items-center justify-center transition-all active:scale-95"
+                    >
+                      <SkipBack className="w-4 h-4 fill-current" />
+                    </button>
+
+                    <motion.button
+                      type="button"
+                      onClick={() => (isPlaying && onTogglePlay ? onTogglePlay() : onStartWave())}
+                      whileHover={{ scale: 1.05 }}
+                      whileTap={{ scale: 0.94 }}
+                      aria-label={isPlaying ? 'Пауза' : 'Включить волну'}
+                      className="w-14 h-14 rounded-full bg-white text-zinc-950 flex items-center justify-center hover:bg-zinc-200 transition-colors shrink-0"
+                    >
+                      {waveLoading ? (
+                        <Loader2 className="w-6 h-6 animate-spin" />
+                      ) : isPlaying ? (
+                        <Pause className="w-6 h-6 fill-current" />
+                      ) : (
+                        <Play className="w-6 h-6 fill-current ml-0.5" />
+                      )}
+                    </motion.button>
+
+                    <button
+                      type="button"
+                      onClick={onNext}
+                      aria-label="Следующий трек"
+                      className="w-10 h-10 rounded-full bg-white/[0.1] hover:bg-white/[0.2] border border-white/15 text-white flex items-center justify-center transition-all active:scale-95"
+                    >
+                      <SkipForward className="w-4 h-4 fill-current" />
+                    </button>
+                  </div>
                 </motion.div>
               )}
             </AnimatePresence>
           </div>
         </div>
 
-        {/* Bottom-Right Cluster: Waveform + Anti-Spam Comments + Playback */}
-        <div className="space-y-3 pt-2 pr-8">
+        {/* Lower Bottom-Right Cluster: Waveform + Anti-Spam Comments + Donations & FX */}
+        <div className="space-y-2.5 pt-6 pb-1 pr-8">
           {currentTrack && (
             <div className="ml-auto w-full max-w-md space-y-2.5">
               <WaveformTimeline
@@ -1006,23 +1386,14 @@ export function WaveStage({
             </div>
           )}
 
-          <div className="flex items-center justify-end gap-3">
+          <div className="flex items-center justify-end gap-2">
             {currentTrack && (
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={onPrev}
-                  aria-label="Предыдущий трек"
-                  className="w-11 h-11 rounded-full bg-white/[0.08] hover:bg-white/[0.16] border border-white/15 text-white flex items-center justify-center transition-all active:scale-95"
-                >
-                  <SkipBack className="w-4 h-4 fill-current" />
-                </button>
-
+              <>
                 <button
                   type="button"
                   onClick={onToggleLike}
                   aria-label="Мне нравится"
-                  className={`w-11 h-11 rounded-full bg-white/[0.08] hover:bg-white/[0.16] border border-white/15 flex items-center justify-center transition-all active:scale-95 ${
+                  className={`w-10 h-10 rounded-full bg-white/[0.08] hover:bg-white/[0.16] border border-white/15 flex items-center justify-center transition-all active:scale-95 ${
                     isLiked ? 'text-rose-400' : 'text-white'
                   }`}
                 >
@@ -1034,7 +1405,7 @@ export function WaveStage({
                   onClick={() => onOpenShare(currentTrack)}
                   aria-label="Поделиться карточкой в Telegram"
                   title="Поделиться карточкой в Telegram"
-                  className="w-11 h-11 rounded-full bg-white/[0.08] hover:bg-white/[0.16] border border-white/15 text-white flex items-center justify-center transition-all active:scale-95"
+                  className="w-10 h-10 rounded-full bg-white/[0.08] hover:bg-white/[0.16] border border-white/15 text-white flex items-center justify-center transition-all active:scale-95"
                 >
                   <Share2 className="w-4 h-4" />
                 </button>
@@ -1044,20 +1415,11 @@ export function WaveStage({
                   onClick={() => onOpenDonate(currentTrack)}
                   aria-label="Донат автору"
                   title="Донат Звёздами Telegram"
-                  className="w-11 h-11 rounded-full bg-white/[0.08] hover:bg-white/[0.16] border border-white/15 text-amber-300 flex items-center justify-center transition-all active:scale-95"
+                  className="w-10 h-10 rounded-full bg-white/[0.08] hover:bg-white/[0.16] border border-white/15 text-amber-300 flex items-center justify-center transition-all active:scale-95"
                 >
                   <Sparkles className="w-4 h-4" />
                 </button>
-
-                <button
-                  type="button"
-                  onClick={onNext}
-                  aria-label="Следующий трек"
-                  className="w-11 h-11 rounded-full bg-white/[0.08] hover:bg-white/[0.16] border border-white/15 text-white flex items-center justify-center transition-all active:scale-95"
-                >
-                  <SkipForward className="w-4 h-4 fill-current" />
-                </button>
-              </div>
+              </>
             )}
 
             <div
@@ -1133,7 +1495,7 @@ export function WaveStage({
                 }}
                 aria-label={`Громкость: ${Math.round(volume * 100)}%`}
                 title={`Громкость: ${Math.round(volume * 100)}% (клик или колёсико)`}
-                className={`w-11 h-11 rounded-full border flex items-center justify-center transition-all active:scale-95 ${
+                className={`w-10 h-10 rounded-full border flex items-center justify-center transition-all active:scale-95 ${
                   volumeOpen
                     ? 'bg-white text-zinc-950 border-white'
                     : 'bg-white/[0.08] hover:bg-white/[0.16] border-white/15 text-white'
@@ -1165,11 +1527,12 @@ export function WaveStage({
                 type="button"
                 onClick={() => {
                   setVolumeOpen(false);
+                  setTuneOpen(false);
                   setFxOpen((prev) => !prev);
                 }}
                 aria-label="Кроссфейд треков"
                 title="Кроссфейд треков"
-                className={`relative w-11 h-11 rounded-full border flex items-center justify-center transition-all active:scale-95 ${
+                className={`relative w-10 h-10 rounded-full border flex items-center justify-center transition-all active:scale-95 ${
                   fxOpen
                     ? 'bg-white text-zinc-950 border-white'
                     : 'bg-white/[0.08] hover:bg-white/[0.16] border-white/15 text-white'
@@ -1182,20 +1545,49 @@ export function WaveStage({
               </button>
             </div>
 
-            <motion.button
-              type="button"
-              onClick={onStartWave}
-              whileHover={{ scale: 1.05 }}
-              whileTap={{ scale: 0.94 }}
-              aria-label={isPlaying ? 'Пауза' : 'Включить волну'}
-              className="w-15 h-15 rounded-full bg-white text-zinc-950 flex items-center justify-center hover:bg-zinc-200 transition-colors shrink-0"
-            >
-              {isPlaying ? (
-                <Pause className="w-6 h-6 fill-current" />
-              ) : (
-                <Play className="w-6 h-6 fill-current ml-0.5" />
-              )}
-            </motion.button>
+            {onUpdateWaveSettings && (
+              <div ref={tuneWrapRef} className="relative flex items-center">
+                <AnimatePresence>
+                  {tuneOpen && (
+                    <motion.div
+                      initial={{ opacity: 0, y: 8, scale: 0.96 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: 6, scale: 0.96 }}
+                      transition={{ duration: 0.16 }}
+                      className="font-dela absolute bottom-full right-0 mb-3 z-30 w-80 p-4 rounded-2xl bg-black/95 border border-white/15 backdrop-blur-xl shadow-2xl"
+                    >
+                      <WaveTunePanel
+                        waveSettings={waveSettings}
+                        onUpdateWaveSettings={onUpdateWaveSettings}
+                        onRefreshWave={onRefreshWave}
+                        waveLoading={waveLoading}
+                      />
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVolumeOpen(false);
+                    setFxOpen(false);
+                    setTuneOpen((prev) => !prev);
+                  }}
+                  aria-label="Настройка волны"
+                  title="Настройка волны по вкусу"
+                  className={`relative w-10 h-10 rounded-full border flex items-center justify-center transition-all active:scale-95 ${
+                    tuneOpen
+                      ? 'bg-white text-zinc-950 border-white'
+                      : 'bg-white/[0.08] hover:bg-white/[0.16] border-white/15 text-white'
+                  }`}
+                >
+                  <SlidersHorizontal className="w-4 h-4" />
+                  {isWaveCustomized && !tuneOpen && (
+                    <span className="absolute top-2 right-2 w-1.5 h-1.5 rounded-full bg-sky-400" />
+                  )}
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </div>

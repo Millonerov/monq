@@ -114,7 +114,15 @@ import {
   loadCrossfadeSec,
   saveCrossfadeSec,
 } from './utils/audioFx';
-import { buildPersonalWaveQueue, formatTime } from './utils/waveEngine';
+import {
+  buildPersonalWaveQueue,
+  extractTasteSeeds,
+  formatTime,
+} from './utils/waveEngine';
+import {
+  isEligibleMusicTrack,
+  WAVE_REQUIRED_LIKES,
+} from './utils/trackFilter';
 
 type NavSection = 'preferences' | 'for_you' | 'playlists' | 'settings';
 
@@ -169,7 +177,10 @@ function MonqWorkspace() {
   const [activeSection, setActiveSection] = useState<NavSection>('preferences');
   const [openDroplet, setOpenDroplet] = useState<'duo' | 'chart' | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const mobileSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const desktopSearchInputRef = useRef<HTMLInputElement | null>(null);
 
   const [authUser, setAuthUser] = useState<FirebaseUser | null>(null);
   const [autoWebUid] = useState<string>(() => {
@@ -207,6 +218,7 @@ function MonqWorkspace() {
   const crossfadeRafRef = useRef<number>(0);
   const isAutoCrossfadingRef = useRef(false);
   const crossfadePreloadedRef = useRef<{ deckIdx: 0 | 1; url: string } | null>(null);
+  const standbyPreloadedRef = useRef<{ deckIdx: 0 | 1; url: string } | null>(null);
 
   const [queue, setQueue] = useState<Track[]>([]);
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
@@ -228,12 +240,36 @@ function MonqWorkspace() {
   const getActiveAudio = (): HTMLAudioElement | null =>
     getDeckAudio(activeDeckRef.current);
 
-  // "Это я буду слушать" Wave Settings
+  // "Это я буду слушать" Wave Settings & Adaptive State
   const [waveSettings, setWaveSettings] = useState<WaveSettings>({
     mood: 'Все',
     discovery: 'balanced',
     genreFocus: 'Все',
   });
+  const [waveModeActive, setWaveModeActive] = useState(false);
+  const [waveLoading, setWaveLoading] = useState(false);
+  const [skippedWaveVersion, setSkippedWaveVersion] = useState(0);
+  const skippedWaveIdsRef = useRef<Set<string>>(new Set());
+  const waveFetchAbortRef = useRef<AbortController | null>(null);
+  const waveReplenishingRef = useRef(false);
+  const waveNeedsRefreshRef = useRef(false);
+  const wavePrewarmTriggeredRef = useRef('');
+
+  const focusSearchForLikes = () => {
+    setMobileMenuOpen(false);
+    if (typeof window !== 'undefined' && window.innerWidth < 640) {
+      setMobileSearchOpen(true);
+      window.setTimeout(() => mobileSearchInputRef.current?.focus(), 60);
+    } else {
+      desktopSearchInputRef.current?.focus();
+    }
+  };
+
+  const warmAudioUrl = (audioUrl?: string, signal?: AbortSignal) => {
+    if (!audioUrl || !audioUrl.startsWith('/api/stream-')) return;
+    const sep = audioUrl.includes('?') ? '&' : '?';
+    fetch(`${audioUrl}${sep}warm=1`, { signal }).catch(() => {});
+  };
 
   // Sub-views
   const [selectedPlaylist, setSelectedPlaylist] = useState<Playlist | null>(null);
@@ -293,6 +329,8 @@ function MonqWorkspace() {
     }
   });
   const [bonusPlusUntil, setBonusPlusUntil] = useState<number>(0);
+  const [starsPlusUntil, setStarsPlusUntil] = useState<number>(0);
+  const [creatorAvailableStars, setCreatorAvailableStars] = useState<number>(0);
   const [referralCreditsCount, setReferralCreditsCount] = useState<number>(0);
   const [shareServiceOpen, setShareServiceOpen] = useState(false);
   const [referralCopied, setReferralCopied] = useState(false);
@@ -356,6 +394,8 @@ function MonqWorkspace() {
             user?: TelegramWebAppUser;
             firstSeenAt?: number;
             subscriptionActive?: boolean;
+            starsPlusUntil?: number;
+            availableDonationStars?: number;
             bonusPlusUntil?: number;
             referralCreditsCount?: number;
           }>(r) : null))
@@ -368,6 +408,12 @@ function MonqWorkspace() {
               }
               if (data.subscriptionActive === true) {
                 setTgSubscriptionActive(true);
+              }
+              if (typeof data.starsPlusUntil === 'number' && data.starsPlusUntil > 0) {
+                setStarsPlusUntil((prev) => Math.max(prev, data.starsPlusUntil || 0));
+              }
+              if (typeof data.availableDonationStars === 'number') {
+                setCreatorAvailableStars(data.availableDonationStars);
               }
               if (typeof data.bonusPlusUntil === 'number' && data.bonusPlusUntil > 0) {
                 setBonusPlusUntil((prev) => Math.max(prev, data.bonusPlusUntil || 0));
@@ -490,11 +536,12 @@ function MonqWorkspace() {
 
   const loadPublicData = async () => {
     const localCat = readPublicCatalogLocal();
-    if (localCat.tracks.length > 0) setPublicTracks(localCat.tracks);
+    const cleanLocalTracks = localCat.tracks.filter((t) => isEligibleMusicTrack(t, false));
+    if (cleanLocalTracks.length > 0) setPublicTracks(cleanLocalTracks);
     if (localCat.playlists.length > 0) setPublicPlaylists(localCat.playlists);
     if (localCat.creatorStats.length > 0) setCreatorStats(localCat.creatorStats);
 
-    let nextTracks = localCat.tracks;
+    let nextTracks = cleanLocalTracks;
     let nextPlaylists = localCat.playlists;
     let nextStats = localCat.creatorStats;
 
@@ -508,7 +555,7 @@ function MonqWorkspace() {
         }>(res);
         const data = parsed.ok && parsed.data ? parsed.data : {};
         if (Array.isArray(data.tracks)) {
-          nextTracks = data.tracks;
+          nextTracks = data.tracks.filter((t) => isEligibleMusicTrack(t, false));
           setPublicTracks(nextTracks);
         }
         if (Array.isArray(data.playlists)) {
@@ -542,10 +589,16 @@ function MonqWorkspace() {
       );
 
       const tMap = new Map<string, Track>();
-      nextTracks.forEach((t) => tMap.set(t.id, t));
+      nextTracks.forEach((t) => {
+        if (isEligibleMusicTrack(t, false)) tMap.set(t.id, t);
+      });
       tracksSnap.docs.forEach((d) => {
         const t = d.data() as Track;
-        tMap.set(t.id, t);
+        if (isEligibleMusicTrack(t, false)) {
+          tMap.set(t.id, t);
+        } else if (authUser && t.ownerUid === authUser.uid) {
+          deleteDoc(d.ref).catch(() => {});
+        }
       });
       nextTracks = Array.from(tMap.values());
 
@@ -646,7 +699,8 @@ function MonqWorkspace() {
         }
       : buildProfileFromIdentity();
 
-    const localTracks = localWs?.userTracks || [];
+    const rawLocalTracks = localWs?.userTracks || [];
+    const localTracks = rawLocalTracks.filter((t) => isEligibleMusicTrack(t, false));
     const localPlaylists = localWs?.userPlaylists || [];
     const localLikes = localWs?.likes || [];
     const localDonations = localWs?.donations || [];
@@ -674,6 +728,8 @@ function MonqWorkspace() {
         subscriptionActive?: boolean;
         firstSeenAt?: number;
         bonusPlusUntil?: number;
+        starsPlusUntil?: number;
+        availableDonationStars?: number;
         referralCreditsCount?: number;
         workspace?: AccountWorkspace | null;
       }>(r) : null))
@@ -682,6 +738,12 @@ function MonqWorkspace() {
         if (!data || cancelled || activeUidRef.current !== uid) return;
         if (data?.subscriptionActive) {
           setTgSubscriptionActive(true);
+        }
+        if (typeof data?.starsPlusUntil === 'number' && data.starsPlusUntil > 0) {
+          setStarsPlusUntil((prev) => Math.max(prev, data.starsPlusUntil || 0));
+        }
+        if (typeof data?.availableDonationStars === 'number') {
+          setCreatorAvailableStars(data.availableDonationStars);
         }
         if (typeof data?.bonusPlusUntil === 'number' && data.bonusPlusUntil > 0) {
           setBonusPlusUntil((prev) => Math.max(prev, data.bonusPlusUntil || 0));
@@ -711,7 +773,10 @@ function MonqWorkspace() {
             return Array.from(m.values());
           };
 
-          const mergedTracks = mergeById(localTracks, remote.userTracks || []);
+          const cleanRemoteTracks = (remote.userTracks || []).filter((t) =>
+            isEligibleMusicTrack(t, false)
+          );
+          const mergedTracks = mergeById(localTracks, cleanRemoteTracks);
           const mergedPlaylists = mergeById(localPlaylists, remote.userPlaylists || []);
           const mergedDonations = mergeById(localDonations, remote.donations || []);
 
@@ -765,9 +830,15 @@ function MonqWorkspace() {
 
   const allTracks = useMemo(() => {
     const map = new Map<string, Track>();
-    STARTER_TRACKS.forEach((t) => map.set(t.id, t));
-    publicTracks.forEach((t) => map.set(t.id, t));
-    userTracks.forEach((t) => map.set(t.id, t));
+    STARTER_TRACKS.forEach((t) => {
+      if (isEligibleMusicTrack(t, false)) map.set(t.id, t);
+    });
+    publicTracks.forEach((t) => {
+      if (isEligibleMusicTrack(t, false)) map.set(t.id, t);
+    });
+    userTracks.forEach((t) => {
+      if (isEligibleMusicTrack(t, false)) map.set(t.id, t);
+    });
     return Array.from(map.values());
   }, [publicTracks, userTracks]);
 
@@ -797,9 +868,10 @@ function MonqWorkspace() {
       likes,
       profile?.likedGenres || [],
       waveSettings,
-      undefined
+      currentTrack?.id,
+      skippedWaveIdsRef.current
     );
-  }, [allTracks, likes, profile?.likedGenres, waveSettings]);
+  }, [allTracks, likes, profile?.likedGenres, waveSettings, currentTrack?.id, skippedWaveVersion]);
 
   const searchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -888,30 +960,32 @@ function MonqWorkspace() {
           throw new Error(parsed.errorMessage || 'Не удалось выполнить поиск треков');
         }
         const now = Date.now();
-        const mapped: Track[] = parsed.data.items.map((item, idx) => ({
-          id: item.id,
-          title: item.title,
-          artist: item.artist,
-          genre: item.genre || 'Electronic',
-          mood: item.mood || 'Ночной драйв',
-          bpm: item.bpm || 122,
-          durationSec: item.durationSec || 180,
-          coverUrl: item.coverUrl || COVER_PRESETS[idx % COVER_PRESETS.length],
-          audioUrl: item.audioUrl,
-          sourceType: item.sourceType || 'soundcloud',
-          ownerUid: 'global_search',
-          creatorTelegram: item.id.startsWith('au_')
-            ? 'Audius'
-            : item.sourceType === 'youtube'
-              ? 'YouTube'
-              : item.sourceType === 'soundcloud'
-                ? 'SoundCloud'
-                : 'Monq',
-          isPublic: false,
-          playsCount: 0,
-          createdAt: now,
-          updatedAt: now,
-        }));
+        const mapped: Track[] = parsed.data.items
+          .filter((item) => isEligibleMusicTrack(item, false))
+          .map((item, idx) => ({
+            id: item.id,
+            title: item.title,
+            artist: item.artist,
+            genre: item.genre || 'Electronic',
+            mood: item.mood || 'Ночной драйв',
+            bpm: item.bpm || 122,
+            durationSec: item.durationSec || 180,
+            coverUrl: item.coverUrl || COVER_PRESETS[idx % COVER_PRESETS.length],
+            audioUrl: item.audioUrl,
+            sourceType: item.sourceType || 'soundcloud',
+            ownerUid: 'global_search',
+            creatorTelegram: item.id.startsWith('au_')
+              ? 'Audius'
+              : item.sourceType === 'youtube'
+                ? 'YouTube'
+                : item.sourceType === 'soundcloud'
+                  ? 'SoundCloud'
+                  : 'Monq',
+            isPublic: false,
+            playsCount: 0,
+            createdAt: now,
+            updatedAt: now,
+          }));
         if (mapped.length > 0) {
           if (onlineSearchCacheRef.current.size >= 60) {
             const oldest = onlineSearchCacheRef.current.keys().next().value;
@@ -1169,11 +1243,14 @@ function MonqWorkspace() {
   const activeAccent: AccentPreset = profile?.accentPreset ?? guestAccent;
   const accent = ACCENT_THEMES[activeAccent];
 
+  const effectiveStarsPlusUntil = Math.max(starsPlusUntil, Number(profile?.starsPlusUntil || 0));
+  const starsPlusMsLeft = Math.max(0, effectiveStarsPlusUntil - nowMs);
+  const starsPlusDaysLeft = starsPlusMsLeft > 0 ? Math.ceil(starsPlusMsLeft / (24 * 60 * 60 * 1000)) : 0;
   const effectiveBonusUntil = Math.max(bonusPlusUntil, Number(profile?.bonusPlusUntil || 0));
   const bonusMsLeft = Math.max(0, effectiveBonusUntil - nowMs);
   const bonusDaysLeft = bonusMsLeft > 0 ? Math.ceil(bonusMsLeft / (24 * 60 * 60 * 1000)) : 0;
   const isPaidSubscription = Boolean(profile?.subscriptionActive || tgSubscriptionActive);
-  const hasPlusAccess = Boolean(isPaidSubscription || bonusMsLeft > 0);
+  const hasPlusAccess = Boolean(isPaidSubscription || bonusMsLeft > 0 || starsPlusMsLeft > 0);
   const entryTimestampMs = useMemo(() => {
     const candidates = [
       parseCreatedAtMs(profile?.createdAt),
@@ -1267,30 +1344,70 @@ function MonqWorkspace() {
     activeAudio.play().catch(() => {});
   }, [currentTrack, isPlaying, hasListeningAccess]);
 
-  // Pre-warm next track stream buffer in server RAM while current track plays
+  // Continuous dual-deck pre-loader: warms Track 1 when idle & buffers Track 2 into standby <audio> while Track 1 plays
+  const nextWarmTrackId = afterTracks[0]?.id;
+  const nextWarmAudioUrl = afterTracks[0]?.audioUrl;
+  const afterNextWarmAudioUrl = afterTracks[1]?.audioUrl;
+
   useEffect(() => {
-    if (!currentTrack || !isPlaying || !hasListeningAccess) return;
-    const pool = queue.length > 0 ? queue : waveRecommendations;
-    if (pool.length <= 1) return;
-    const idx = pool.findIndex((t) => t.id === currentTrack.id);
-    const nextTrack = pool[idx >= 0 && idx + 1 < pool.length ? idx + 1 : 0];
-    if (!nextTrack || nextTrack.id === currentTrack.id || !nextTrack.audioUrl.startsWith('/api/stream-')) {
+    if (!currentTrack || !hasListeningAccess) return;
+
+    if (!isPlaying && currentTrack.audioUrl) {
+      warmAudioUrl(currentTrack.audioUrl);
+      const activeAudio = getActiveAudio();
+      const curResolved = new URL(currentTrack.audioUrl, window.location.origin).href;
+      if (activeAudio && activeAudio.src !== curResolved) {
+        activeAudio.pause();
+        activeAudio.src = curResolved;
+        activeAudio.preload = 'auto';
+        activeAudio.load();
+      }
+    }
+
+    if (!nextWarmAudioUrl || !nextWarmTrackId || nextWarmTrackId === currentTrack.id) {
       return;
     }
 
     const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      fetch(nextTrack.audioUrl, {
-        headers: { Range: 'bytes=0-1' },
-        signal: controller.signal,
-      }).catch(() => {});
-    }, 2500);
+    const resolvedNextUrl = new URL(nextWarmAudioUrl, window.location.origin).href;
+
+    const standbyTimer = window.setTimeout(() => {
+      warmAudioUrl(nextWarmAudioUrl, controller.signal);
+
+      if (isPlaying && !isAutoCrossfadingRef.current) {
+        const standbyIdx: 0 | 1 = activeDeckRef.current === 0 ? 1 : 0;
+        const standbyAudio = getDeckAudio(standbyIdx);
+        if (standbyAudio && standbyAudio.src !== resolvedNextUrl) {
+          standbyAudio.pause();
+          standbyAudio.volume = 0;
+          standbyAudio.src = resolvedNextUrl;
+          standbyAudio.preload = 'auto';
+          standbyAudio.load();
+        }
+        standbyPreloadedRef.current = { deckIdx: standbyIdx, url: resolvedNextUrl };
+      }
+    }, isPlaying ? 250 : 600);
+
+    const track3Timer = window.setTimeout(() => {
+      if (afterNextWarmAudioUrl && afterNextWarmAudioUrl !== nextWarmAudioUrl) {
+        warmAudioUrl(afterNextWarmAudioUrl, controller.signal);
+      }
+    }, 1600);
 
     return () => {
-      window.clearTimeout(timer);
+      window.clearTimeout(standbyTimer);
+      window.clearTimeout(track3Timer);
       controller.abort();
     };
-  }, [currentTrack?.id, isPlaying, hasListeningAccess, queue, waveRecommendations]);
+  }, [
+    currentTrack?.id,
+    currentTrack?.audioUrl,
+    nextWarmTrackId,
+    nextWarmAudioUrl,
+    afterNextWarmAudioUrl,
+    isPlaying,
+    hasListeningAccess,
+  ]);
 
   const pushHistoryAndSetTrack = (nextTrack: Track) => {
     if (currentTrack && currentTrack.id !== nextTrack.id) {
@@ -1307,6 +1424,11 @@ function MonqWorkspace() {
     const outgoing = getDeckAudio(oldIdx);
     const incoming = getDeckAudio(newIdx);
     const resolvedUrl = new URL(nextTrack.audioUrl, window.location.origin).href;
+    const isStandbyReady =
+      Boolean(incoming) &&
+      standbyPreloadedRef.current?.deckIdx === newIdx &&
+      standbyPreloadedRef.current?.url === resolvedUrl &&
+      incoming!.src === resolvedUrl;
 
     if (
       fadeDurationSec > 0 &&
@@ -1322,16 +1444,24 @@ function MonqWorkspace() {
         crossfadeRafRef.current = 0;
       }
 
-      incoming.src = resolvedUrl;
+      if (!isStandbyReady) {
+        incoming.src = resolvedUrl;
+        incoming.preload = 'auto';
+        incoming.load();
+      }
       incoming.currentTime = 0;
-      incoming.load();
+      standbyPreloadedRef.current = null;
 
       setDeckFadeGains(oldIdx === 0 ? 1 : 0, oldIdx === 1 ? 1 : 0);
 
       activeDeckRef.current = newIdx;
       crossfadePreloadedRef.current = { deckIdx: newIdx, url: resolvedUrl };
       setCurrentTime(0);
-      setDuration(nextTrack.durationSec || 28);
+      setDuration(
+        Number.isFinite(incoming.duration) && incoming.duration > 0
+          ? incoming.duration
+          : nextTrack.durationSec || 30
+      );
       pushHistoryAndSetTrack(nextTrack);
       setIsPlaying(true);
 
@@ -1367,29 +1497,51 @@ function MonqWorkspace() {
       return;
     }
 
-    // Instant zero-delay switch: cancel any active fade & start playback synchronously inside user click
+    // Instant zero-delay switch: swap to already-buffered standby deck if ready
     if (crossfadeRafRef.current) {
       cancelAnimationFrame(crossfadeRafRef.current);
       crossfadeRafRef.current = 0;
     }
     isAutoCrossfadingRef.current = false;
-    if (incoming) {
-      incoming.pause();
-      incoming.currentTime = 0;
-    }
-    setDeckFadeGains(oldIdx === 0 ? 1 : 0, oldIdx === 1 ? 1 : 0);
 
-    if (outgoing && hasListeningAccess) {
-      if (outgoing.src !== resolvedUrl) {
-        outgoing.src = resolvedUrl;
+    let knownDuration = nextTrack.durationSec || 30;
+    if (isStandbyReady && incoming) {
+      if (outgoing) {
+        outgoing.pause();
+        outgoing.currentTime = 0;
       }
-      outgoing.currentTime = 0;
-      crossfadePreloadedRef.current = { deckIdx: oldIdx, url: resolvedUrl };
-      outgoing.play().catch(() => {});
+      activeDeckRef.current = newIdx;
+      standbyPreloadedRef.current = null;
+      setDeckFadeGains(newIdx === 0 ? 1 : 0, newIdx === 1 ? 1 : 0);
+      if (Number.isFinite(incoming.duration) && incoming.duration > 0) {
+        knownDuration = incoming.duration;
+      }
+      if (hasListeningAccess) {
+        incoming.currentTime = 0;
+        crossfadePreloadedRef.current = { deckIdx: newIdx, url: resolvedUrl };
+        incoming.play().catch(() => {});
+      }
+    } else {
+      if (incoming) {
+        incoming.pause();
+        incoming.currentTime = 0;
+      }
+      standbyPreloadedRef.current = null;
+      setDeckFadeGains(oldIdx === 0 ? 1 : 0, oldIdx === 1 ? 1 : 0);
+
+      if (outgoing && hasListeningAccess) {
+        if (outgoing.src !== resolvedUrl) {
+          outgoing.src = resolvedUrl;
+          outgoing.preload = 'auto';
+        }
+        outgoing.currentTime = 0;
+        crossfadePreloadedRef.current = { deckIdx: oldIdx, url: resolvedUrl };
+        outgoing.play().catch(() => {});
+      }
     }
 
     setCurrentTime(0);
-    setDuration(nextTrack.durationSec || 28);
+    setDuration(knownDuration);
     pushHistoryAndSetTrack(nextTrack);
     setIsPlaying(true);
   };
@@ -1405,14 +1557,20 @@ function MonqWorkspace() {
   };
 
   const handleTogglePlay = () => {
-    if (!guardListeningAccess()) return;
-    if (!currentTrack) return;
-    const activeAudio = getActiveAudio();
     if (isPlaying) {
-      activeAudio?.pause();
+      if (crossfadeRafRef.current) {
+        cancelAnimationFrame(crossfadeRafRef.current);
+        crossfadeRafRef.current = 0;
+      }
+      isAutoCrossfadingRef.current = false;
+      deck0Ref.current?.pause();
+      deck1Ref.current?.pause();
       setIsPlaying(false);
       return;
     }
+    if (!guardListeningAccess()) return;
+    if (!currentTrack) return;
+    const activeAudio = getActiveAudio();
     if (activeAudio) {
       const resolvedUrl = new URL(currentTrack.audioUrl, window.location.origin).href;
       if (activeAudio.src !== resolvedUrl) {
@@ -1428,7 +1586,10 @@ function MonqWorkspace() {
 
   const playTrack = (track: Track, customQueue?: Track[]) => {
     if (!guardListeningAccess()) return;
-    if (customQueue) setQueue(customQueue);
+    if (customQueue) {
+      setWaveModeActive(false);
+      setQueue(customQueue);
+    }
     if (currentTrack?.id === track.id) {
       handleTogglePlay();
       return;
@@ -1445,29 +1606,344 @@ function MonqWorkspace() {
     }
   };
 
-  const handleStartPersonalWave = () => {
-    if (!guardListeningAccess()) return;
-    if (waveRecommendations.length === 0) {
-      showToast('Сначала загрузите свой трек или найдите через поиск');
-      setCreateMusicOpen(true);
-      return;
+  const mapRemoteTracks = (
+    items: Array<{
+      id: string;
+      title: string;
+      artist: string;
+      durationSec: number;
+      coverUrl?: string;
+      audioUrl: string;
+      sourceType?: TrackSourceType;
+      genre?: string;
+      mood?: string;
+      bpm?: number;
+    }>,
+    ownerUid: string
+  ): Track[] => {
+    const now = Date.now();
+    return items
+      .filter((item) => isEligibleMusicTrack(item, true))
+      .map((item, idx) => ({
+        id: item.id,
+        title: item.title,
+        artist: item.artist,
+        genre: item.genre || 'Electronic',
+        mood: item.mood || 'Ночной драйв',
+        bpm: item.bpm || 122,
+        durationSec: item.durationSec || 180,
+        coverUrl: item.coverUrl || COVER_PRESETS[idx % COVER_PRESETS.length],
+        audioUrl: item.audioUrl,
+        sourceType: item.sourceType || 'soundcloud',
+        ownerUid,
+        creatorTelegram: item.id.startsWith('au_')
+          ? 'Audius'
+          : item.sourceType === 'youtube'
+            ? 'YouTube'
+            : item.sourceType === 'soundcloud'
+              ? 'SoundCloud'
+              : 'Monq',
+        isPublic: false,
+        playsCount: 0,
+        createdAt: now,
+        updatedAt: now,
+      }));
+  };
+
+  const fetchWaveQueueBatch = async (
+    settingsToUse: WaveSettings,
+    options: { append?: boolean; autoPlay?: boolean; forceFresh?: boolean } = {}
+  ) => {
+    const { append = false, autoPlay = false, forceFresh = false } = options;
+    if (append) {
+      if (waveReplenishingRef.current) return;
+      waveReplenishingRef.current = true;
+    } else {
+      if (waveFetchAbortRef.current) {
+        waveFetchAbortRef.current.abort();
+      }
+      if (autoPlay) {
+        setWaveLoading(true);
+      }
     }
-    if (currentTrack && queue.some((t) => t.id === currentTrack.id)) {
+
+    const ctrl = new AbortController();
+    if (!append) {
+      waveFetchAbortRef.current = ctrl;
+    }
+
+    try {
+      const seeds = extractTasteSeeds(
+        allTracks,
+        likes,
+        recentHistory,
+        forceFresh ? null : currentTrack,
+        profile?.likedGenres || [],
+        skippedWaveIdsRef.current
+      );
+
+      const excludeIdSet = new Set<string>(skippedWaveIdsRef.current);
+      const excludeKeySet = new Set<string>();
+      const addExcluded = (tr?: Track | null) => {
+        if (!tr) return;
+        excludeIdSet.add(tr.id);
+        const key = `${tr.artist}::${tr.title}`.toLowerCase().trim();
+        if (key.length > 3) excludeKeySet.add(key);
+      };
+
+      recentHistory.forEach(addExcluded);
+      if (append || forceFresh) {
+        addExcluded(currentTrack);
+      }
+      if (append) {
+        queue.forEach(addExcluded);
+      }
+
+      const resp = await fetch('/api/wave', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          seedArtists: seeds.seedArtists,
+          seedGenres: seeds.seedGenres,
+          seedScIds: seeds.seedScIds,
+          genreFocus: settingsToUse.genreFocus,
+          mood: settingsToUse.mood,
+          discovery: settingsToUse.discovery,
+          excludeIds: Array.from(excludeIdSet).slice(0, 80),
+          excludeKeys: Array.from(excludeKeySet).slice(0, 80),
+        }),
+        signal: ctrl.signal,
+      });
+
+      const parsed = await parseJsonSafe<{
+        items?: Array<{
+          id: string;
+          title: string;
+          artist: string;
+          durationSec: number;
+          coverUrl?: string;
+          audioUrl: string;
+          sourceType?: TrackSourceType;
+          genre?: string;
+          mood?: string;
+          bpm?: number;
+        }>;
+      }>(resp, 'Не удалось собрать волну');
+
+      if (ctrl.signal.aborted) return;
+
+      const remoteTracks =
+        parsed.ok && parsed.data && Array.isArray(parsed.data.items)
+          ? mapRemoteTracks(parsed.data.items, 'wave_stream')
+          : [];
+
+      const localFallback = buildPersonalWaveQueue(
+        allTracks,
+        likes,
+        profile?.likedGenres || [],
+        settingsToUse,
+        forceFresh ? currentTrack?.id : undefined,
+        skippedWaveIdsRef.current
+      );
+
+      if (append) {
+        if (remoteTracks.length > 0) {
+          setQueue((prev) => {
+            const seen = new Set(prev.map((t) => t.id));
+            const nextAdd = remoteTracks.filter((t) => !seen.has(t.id));
+            return nextAdd.length > 0 ? [...prev, ...nextAdd].slice(-60) : prev;
+          });
+        }
+        return;
+      }
+
+      // Fresh wave mix: blend local favorites with remote discoveries according to discovery mode
+      const merged: Track[] = [];
+      const seenIds = new Set<string>();
+      const pushUnique = (tr: Track) => {
+        if (!tr || !tr.audioUrl || seenIds.has(tr.id) || skippedWaveIdsRef.current.has(tr.id)) {
+          return;
+        }
+        seenIds.add(tr.id);
+        merged.push(tr);
+      };
+
+      if (settingsToUse.discovery === 'familiar' && localFallback.length > 0) {
+        localFallback.slice(0, 6).forEach(pushUnique);
+        remoteTracks.forEach(pushUnique);
+        localFallback.slice(6).forEach(pushUnique);
+      } else if (settingsToUse.discovery === 'balanced' && localFallback.length > 0) {
+        const maxLen = Math.max(remoteTracks.length, localFallback.length);
+        for (let i = 0; i < maxLen; i++) {
+          if (i % 3 === 0 && localFallback[Math.floor(i / 3)]) {
+            pushUnique(localFallback[Math.floor(i / 3)]);
+          }
+          if (remoteTracks[i]) {
+            pushUnique(remoteTracks[i]);
+          }
+        }
+        localFallback.forEach(pushUnique);
+      } else {
+        remoteTracks.forEach(pushUnique);
+        localFallback.forEach(pushUnique);
+      }
+
+      if (merged.length === 0) {
+        if (autoPlay) {
+          showToast('Не удалось подобрать треки — попробуйте другой жанр или поиск');
+        }
+        return;
+      }
+
+      setWaveModeActive(true);
+      waveNeedsRefreshRef.current = false;
+      setQueue(merged);
+
+      // Immediately pre-warm first two Wave tracks on server RAM
+      warmAudioUrl(merged[0]?.audioUrl);
+      warmAudioUrl(merged[1]?.audioUrl);
+
+      if (autoPlay) {
+        transitionToTrack(merged[0], 0);
+        showToast(
+          settingsToUse.mood !== 'Все'
+            ? `Волна · ${settingsToUse.mood}`
+            : settingsToUse.genreFocus !== 'Все'
+              ? `Волна · ${settingsToUse.genreFocus}`
+              : 'Персональная волна запущена'
+        );
+      } else if (!isPlaying) {
+        setCurrentTrack(merged[0]);
+        setDuration(merged[0].durationSec || 180);
+        const activeAudio = getActiveAudio();
+        if (activeAudio && merged[0].audioUrl) {
+          const resolvedUrl = new URL(merged[0].audioUrl, window.location.origin).href;
+          if (activeAudio.src !== resolvedUrl) {
+            activeAudio.pause();
+            activeAudio.src = resolvedUrl;
+            activeAudio.preload = 'auto';
+            activeAudio.load();
+          }
+        }
+      }
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError' || ctrl.signal.aborted) return;
+      if (!append) {
+        const localFallback = buildPersonalWaveQueue(
+          allTracks,
+          likes,
+          profile?.likedGenres || [],
+          settingsToUse,
+          undefined,
+          skippedWaveIdsRef.current
+        );
+        if (localFallback.length > 0) {
+          setWaveModeActive(true);
+          setQueue(localFallback);
+          if (autoPlay) {
+            transitionToTrack(localFallback[0], 0);
+          }
+        } else {
+          showToast('Не удалось запустить волну — проверьте соединение');
+        }
+      }
+    } finally {
+      if (append) {
+        waveReplenishingRef.current = false;
+      } else if (waveFetchAbortRef.current === ctrl) {
+        waveFetchAbortRef.current = null;
+        setWaveLoading(false);
+      }
+    }
+  };
+
+  const maybeReplenishWave = (pool: Track[], nextIdx: number) => {
+    if (!waveModeActive || waveReplenishingRef.current) return;
+    if (pool.length - 1 - nextIdx <= 3) {
+      void fetchWaveQueueBatch(waveSettings, { append: true, autoPlay: false });
+    }
+  };
+
+  const handleStartPersonalWave = () => {
+    if (isPlaying) {
       handleTogglePlay();
       return;
     }
-    setQueue(waveRecommendations);
-    transitionToTrack(waveRecommendations[0], 0);
-    showToast('Волна «Предпочтения» запущена');
+    if (!guardListeningAccess()) return;
+    if (likes.length < WAVE_REQUIRED_LIKES) {
+      const remaining = WAVE_REQUIRED_LIKES - likes.length;
+      showToast(
+        `Лайкните ещё ${remaining} трек(ов) через поиск, чтобы настроить волну (${likes.length}/${WAVE_REQUIRED_LIKES})`
+      );
+      if (activeSection !== 'preferences') {
+        setSelectedPlaylist(null);
+        setActiveSection('preferences');
+      }
+      focusSearchForLikes();
+      return;
+    }
+    if (
+      waveModeActive &&
+      !waveNeedsRefreshRef.current &&
+      currentTrack &&
+      queue.some((t) => t.id === currentTrack.id)
+    ) {
+      handleTogglePlay();
+      return;
+    }
+    if (activeSection !== 'preferences') {
+      setSelectedPlaylist(null);
+      setActiveSection('preferences');
+    }
+    setWaveModeActive(true);
+    waveNeedsRefreshRef.current = false;
+    void fetchWaveQueueBatch(waveSettings, { append: false, autoPlay: true });
   };
 
-  const handleNext = () => {
+  const handleUpdateWaveSettings = (next: WaveSettings) => {
+    setWaveSettings(next);
+    if (likes.length < WAVE_REQUIRED_LIKES) {
+      const remaining = WAVE_REQUIRED_LIKES - likes.length;
+      showToast(`Сначала лайкните ещё ${remaining} трек(ов) для точной Волны`);
+      return;
+    }
+    if (waveModeActive || isPlaying) {
+      waveNeedsRefreshRef.current = false;
+      void fetchWaveQueueBatch(next, { append: false, autoPlay: true, forceFresh: true });
+    } else {
+      waveNeedsRefreshRef.current = true;
+    }
+  };
+
+  const handleRefreshWave = () => {
+    if (!guardListeningAccess()) return;
+    if (likes.length < WAVE_REQUIRED_LIKES) {
+      const remaining = WAVE_REQUIRED_LIKES - likes.length;
+      showToast(`Сначала лайкните ещё ${remaining} трек(ов) через поиск`);
+      focusSearchForLikes();
+      return;
+    }
+    waveNeedsRefreshRef.current = false;
+    void fetchWaveQueueBatch(waveSettings, { append: false, autoPlay: true, forceFresh: true });
+  };
+
+  const handleNext = (fromEnded = false) => {
     if (!guardListeningAccess()) return;
     const pool = queue.length > 0 ? queue : waveRecommendations;
-    if (pool.length === 0) return;
+    if (pool.length === 0) {
+      if (waveModeActive) {
+        void fetchWaveQueueBatch(waveSettings, { append: false, autoPlay: true, forceFresh: true });
+      }
+      return;
+    }
+    if (!fromEnded && waveModeActive && currentTrack && currentTime < 15 && duration > 20) {
+      skippedWaveIdsRef.current.add(currentTrack.id);
+      setSkippedWaveVersion((v) => v + 1);
+    }
     const idx = pool.findIndex((t) => t.id === currentTrack?.id);
     const nextIdx = idx >= 0 && idx + 1 < pool.length ? idx + 1 : 0;
     transitionToTrack(pool[nextIdx], 0);
+    maybeReplenishWave(pool, nextIdx);
   };
 
   const handlePrev = () => {
@@ -1536,6 +2012,7 @@ function MonqWorkspace() {
         const nextIdx = idx >= 0 && idx + 1 < pool.length ? idx + 1 : 0;
         isAutoCrossfadingRef.current = true;
         transitionToTrack(pool[nextIdx], cf);
+        maybeReplenishWave(pool, nextIdx);
       }
     }
   };
@@ -1551,7 +2028,7 @@ function MonqWorkspace() {
 
   const handleDeckEnded = (deckIdx: 0 | 1) => {
     if (deckIdx !== activeDeckRef.current || isAutoCrossfadingRef.current) return;
-    handleNext();
+    handleNext(true);
   };
 
   const mediaActionsRef = useRef<{
@@ -1587,11 +2064,17 @@ function MonqWorkspace() {
       setIsPlaying(true);
     },
     pause: () => {
-      getActiveAudio()?.pause();
+      if (crossfadeRafRef.current) {
+        cancelAnimationFrame(crossfadeRafRef.current);
+        crossfadeRafRef.current = 0;
+      }
+      isAutoCrossfadingRef.current = false;
+      deck0Ref.current?.pause();
+      deck1Ref.current?.pause();
       setIsPlaying(false);
     },
     prev: () => handlePrev(),
-    next: () => handleNext(),
+    next: () => handleNext(false),
     seekTo: (val: number) => handleSeek(val),
     seekBy: (delta: number) => {
       const activeAudio = getActiveAudio();
@@ -1685,25 +2168,6 @@ function MonqWorkspace() {
         : 'paused';
   }, [currentTrack, isPlaying, hasListeningAccess]);
 
-  // Pre-warm next track stream in background so clicking Next starts playback without delay
-  const nextWarmTrackId = afterTracks[0]?.id;
-  const nextWarmAudioUrl = afterTracks[0]?.audioUrl;
-  useEffect(() => {
-    if (!isPlaying || !hasListeningAccess || !nextWarmAudioUrl || !nextWarmAudioUrl.startsWith('/api/stream-')) {
-      return;
-    }
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => {
-      fetch(nextWarmAudioUrl, {
-        headers: { Range: 'bytes=0-1' },
-        signal: ctrl.signal,
-      }).catch(() => {});
-    }, 450);
-    return () => {
-      clearTimeout(timer);
-      ctrl.abort();
-    };
-  }, [currentTrack?.id, nextWarmTrackId, nextWarmAudioUrl, isPlaying, hasListeningAccess]);
 
   const handleTelegramSessionLogin = (
     user: TelegramWebAppUser,
@@ -1763,7 +2227,16 @@ function MonqWorkspace() {
         nextProfile = { ...profile, likedGenres: nextGenres, updatedAt: Date.now() };
         setProfile(nextProfile);
       }
-      showToast('Добавлено в Любимое — волна обновилась');
+      waveNeedsRefreshRef.current = true;
+      if (nextLikes.length < WAVE_REQUIRED_LIKES) {
+        showToast(
+          `❤️ ${nextLikes.length}/${WAVE_REQUIRED_LIKES} — ещё ${WAVE_REQUIRED_LIKES - nextLikes.length} для точной Волны`
+        );
+      } else if (likes.length < WAVE_REQUIRED_LIKES) {
+        showToast('Волна настроена под ваш вкус! Нажмите Play');
+      } else {
+        showToast('Добавлено в Любимое — волна обновилась');
+      }
     }
 
     if (nextProfile) {
@@ -2605,6 +3078,33 @@ function MonqWorkspace() {
 
   const isWaveScreen = activeSection === 'preferences' && !searchResults && !selectedPlaylist;
 
+  // Pre-fetch & pre-buffer first calibrated Wave track in background once user reaches 10 likes
+  useEffect(() => {
+    if (likes.length < WAVE_REQUIRED_LIKES) return;
+    if (!hasListeningAccess || !isWaveScreen || isPlaying) return;
+    if (waveModeActive && !waveNeedsRefreshRef.current && queue.length > 0) return;
+    const sig = `${likes
+      .map((l) => l.trackId)
+      .slice(-10)
+      .join(',')}|${waveSettings.mood}|${waveSettings.genreFocus}|${waveSettings.discovery}`;
+    if (wavePrewarmTriggeredRef.current === sig && !waveNeedsRefreshRef.current) return;
+    wavePrewarmTriggeredRef.current = sig;
+    const timer = window.setTimeout(() => {
+      void fetchWaveQueueBatch(waveSettings, { append: false, autoPlay: false });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [
+    likes,
+    hasListeningAccess,
+    isWaveScreen,
+    isPlaying,
+    waveModeActive,
+    queue.length,
+    waveSettings.mood,
+    waveSettings.genreFocus,
+    waveSettings.discovery,
+  ]);
+
   const handleRootPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isWaveScreen) return;
     const rect = e.currentTarget.getBoundingClientRect();
@@ -2842,9 +3342,35 @@ function MonqWorkspace() {
               </div>
             )}
 
+            <button
+              type="button"
+              onClick={() => {
+                if (mobileSearchOpen || searchQuery.trim().length > 0) {
+                  setMobileSearchOpen(false);
+                  setSearchQuery('');
+                } else {
+                  setMobileSearchOpen(true);
+                  window.setTimeout(() => mobileSearchInputRef.current?.focus(), 40);
+                }
+              }}
+              aria-label="Поиск музыки и плейлистов"
+              className={`sm:hidden w-7 h-7 rounded-full flex items-center justify-center transition-colors ${
+                mobileSearchOpen || searchQuery.trim().length > 0
+                  ? 'bg-white text-zinc-950'
+                  : 'bg-white/[0.08] text-zinc-200 hover:bg-white/[0.16]'
+              }`}
+            >
+              {mobileSearchOpen || searchQuery.trim().length > 0 ? (
+                <X className="w-3.5 h-3.5" />
+              ) : (
+                <Search className="w-3.5 h-3.5" />
+              )}
+            </button>
+
             <div className="relative hidden sm:block w-36 lg:w-44">
               <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
+                ref={desktopSearchInputRef}
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
@@ -2877,6 +3403,42 @@ function MonqWorkspace() {
             </button>
           </div>
         </div>
+
+        {(mobileSearchOpen || searchQuery.trim().length > 0) && (
+          <div className="sm:hidden pointer-events-auto px-3 pb-2.5">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                ref={mobileSearchInputRef}
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setSearchQuery('');
+                    setMobileSearchOpen(false);
+                  }
+                }}
+                placeholder="Поиск треков, артистов, плейлистов..."
+                aria-label="Поиск музыки и плейлистов"
+                className="w-full rounded-full bg-zinc-950/90 backdrop-blur-md border border-white/15 pl-9 pr-9 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-white/35 transition-colors"
+              />
+              {(searchQuery || mobileSearchOpen) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setMobileSearchOpen(false);
+                  }}
+                  aria-label="Закрыть поиск"
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
       </header>
 
       {/* Mobile Drawer Menu */}
@@ -2916,16 +3478,33 @@ function MonqWorkspace() {
                   </button>
                 </div>
 
-                <div className="relative">
-                  <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="text"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Поиск"
-                    className="w-full rounded-full bg-white/[0.06] border border-white/10 pl-9 pr-4 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
-                  />
-                </div>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    setMobileMenuOpen(false);
+                    setMobileSearchOpen(true);
+                  }}
+                  className="space-y-2"
+                >
+                  <div className="relative">
+                    <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Поиск"
+                      className="w-full rounded-full bg-white/[0.06] border border-white/10 pl-9 pr-4 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+                    />
+                  </div>
+                  {searchQuery.trim().length > 0 && (
+                    <button
+                      type="submit"
+                      className="w-full py-1.5 px-3 rounded-full bg-white text-zinc-950 text-[11px] font-medium hover:bg-zinc-200 transition-colors"
+                    >
+                      Показать результаты
+                    </button>
+                  )}
+                </form>
 
                 <nav className="space-y-1">
                   {navItems.map((item) => {
@@ -2986,15 +3565,38 @@ function MonqWorkspace() {
                 transition={{ duration: 0.18 }}
                 className="font-dela flex-1 min-h-0 overflow-y-auto rounded-2xl bg-black/95 p-4 sm:p-6 space-y-6"
               >
-                <div className="flex items-center justify-between">
-                  <h2 className="text-xl font-bold text-white">Поиск: «{searchQuery}»</h2>
-                  <button
-                    type="button"
-                    onClick={() => setSearchQuery('')}
-                    className="text-xs text-zinc-400 hover:text-white"
-                  >
-                    Закрыть
-                  </button>
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <div>
+                    <h2 className="text-xl font-bold text-white">Поиск: «{searchQuery}»</h2>
+                    {likes.length < WAVE_REQUIRED_LIKES && (
+                      <p className="text-xs text-rose-300 mt-1">
+                        Настройка Волны: лайкните {WAVE_REQUIRED_LIKES} треков ❤️ ({likes.length}/{WAVE_REQUIRED_LIKES})
+                      </p>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-3">
+                    {likes.length >= WAVE_REQUIRED_LIKES && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearchQuery('');
+                          setSelectedPlaylist(null);
+                          setActiveSection('preferences');
+                          handleStartPersonalWave();
+                        }}
+                        className="px-3.5 py-1.5 rounded-full bg-white text-zinc-950 text-xs font-medium hover:bg-zinc-200 transition-colors"
+                      >
+                        Включить Волну
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      className="text-xs text-zinc-400 hover:text-white"
+                    >
+                      Закрыть
+                    </button>
+                  </div>
                 </div>
 
                 {searchResults.playlists.length > 0 && (
@@ -3061,6 +3663,7 @@ function MonqWorkspace() {
                         const active = currentTrack?.id === track.id;
                         const alreadySaved = userTracks.some((u) => u.audioUrl === track.audioUrl);
                         const isSavingThis = savingOnlineId === track.id;
+                        const trackLiked = likedTrackSet.has(track.id);
                         return (
                           <div
                             key={track.id}
@@ -3105,6 +3708,19 @@ function MonqWorkspace() {
                             </button>
 
                             <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleLike(track)}
+                                aria-label={trackLiked ? 'Убрать из Любимого' : 'Нравится для Волны'}
+                                title={trackLiked ? 'Убрать из Любимого' : 'Лайкнуть для Волны'}
+                                className={`p-1.5 rounded-lg transition-colors ${
+                                  trackLiked
+                                    ? 'bg-rose-500/20 text-rose-400'
+                                    : 'bg-white/10 hover:bg-white/20 text-zinc-300 hover:text-rose-300'
+                                }`}
+                              >
+                                <Heart className={`w-3.5 h-3.5 ${trackLiked ? 'fill-current' : ''}`} />
+                              </button>
                               <button
                                 type="button"
                                 disabled={alreadySaved || isSavingThis}
@@ -3307,9 +3923,16 @@ function MonqWorkspace() {
                   onVolumeChange={setVolume}
                   crossfadeSec={crossfadeSec}
                   onChangeCrossfade={handleChangeCrossfade}
+                  likesCount={likes.length}
+                  requiredLikes={WAVE_REQUIRED_LIKES}
+                  waveLoading={waveLoading}
+                  onUpdateWaveSettings={handleUpdateWaveSettings}
+                  onRefreshWave={handleRefreshWave}
+                  onOpenSearchForLikes={focusSearchForLikes}
                   onSelectTrack={(track) => playTrack(track)}
                   onStartWave={handleStartPersonalWave}
-                  onNext={handleNext}
+                  onTogglePlay={handleTogglePlay}
+                  onNext={() => handleNext(false)}
                   onPrev={handlePrev}
                   onSeek={handleSeek}
                   onToggleLike={() => currentTrack && handleToggleLike(currentTrack)}
@@ -3762,12 +4385,14 @@ function MonqWorkspace() {
                         <p className="text-sm font-semibold text-white">Monq Plus · 99 звёзд</p>
                         <p className="text-xs text-zinc-400 mt-0.5">
                           {isPaidSubscription
-                            ? 'Подписка активна · без автосписаний'
-                            : bonusDaysLeft > 0
-                              ? `Бонус по приглашениям активен: осталось ${bonusDaysLeft} дн.`
-                              : isTrialActive
-                                ? `7 дней бесплатно: осталось ${trialDaysLeft} дн. · дальше 99 звёзд вручную`
-                                : 'Бесплатные 7 дней истекли · оформите за 99 звёзд вручную'}
+                            ? 'Подписка активна · без автосписаний с карты'
+                            : starsPlusDaysLeft > 0
+                              ? `Оплачено с донатных звёзд: осталось ${starsPlusDaysLeft} дн. (баланс: ${creatorAvailableStars} зв.)`
+                              : bonusDaysLeft > 0
+                                ? `Бонус по приглашениям активен: осталось ${bonusDaysLeft} дн.`
+                                : isTrialActive
+                                  ? `7 дней бесплатно: осталось ${trialDaysLeft} дн. · автооплата при 99 донатных зв.`
+                                  : 'Бесплатные 7 дней истекли · оформите за 99 звёзд или накопите с донатов'}
                         </p>
                       </div>
                       <button
@@ -4104,7 +4729,7 @@ function MonqWorkspace() {
               isLiked={currentTrack ? likedTrackSet.has(currentTrack.id) : false}
               accentPreset={activeAccent}
               onTogglePlay={handleTogglePlay}
-              onNext={handleNext}
+              onNext={() => handleNext(false)}
               onPrev={handlePrev}
               onSeek={handleSeek}
               onVolumeChange={setVolume}
@@ -4154,6 +4779,8 @@ function MonqWorkspace() {
         targetTrack={donateTargetTrack}
         targetPlaylist={donateTargetPlaylist}
         subscriptionActive={hasPlusAccess}
+        starsPlusUntil={effectiveStarsPlusUntil}
+        availableDonationStars={creatorAvailableStars}
         trialDaysLeft={trialDaysLeft}
         isTrialExpired={isTrialExpired}
         accentPreset={activeAccent}
@@ -4179,6 +4806,10 @@ function MonqWorkspace() {
           setDonateTargetPlaylist(null);
         }}
         onActivateSubscription={handleActivateSubscription}
+        onSyncStarsPlus={(until, available) => {
+          setStarsPlusUntil((prev) => Math.max(prev, until));
+          setCreatorAvailableStars(available);
+        }}
         onSendDonation={handleSendDonation}
       />
 
@@ -4199,6 +4830,10 @@ function MonqWorkspace() {
         onRequireAuth={() => {
           setCreatorModalOpen(false);
           setTelegramModalOpen(true);
+        }}
+        onDonationAutoSubSynced={(until, available) => {
+          if (until > 0) setStarsPlusUntil((prev) => Math.max(prev, until));
+          setCreatorAvailableStars(available);
         }}
       />
 

@@ -24,6 +24,7 @@ export interface UserProfile {
   totalDonatedStars?: number;
   totalDonatedGram?: number;
   bonusPlusUntil?: number;
+  starsPlusUntil?: number;
   referralCreditsCount?: number;
   createdAt?: unknown;
   updatedAt?: unknown;
