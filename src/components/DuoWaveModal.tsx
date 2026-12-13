@@ -7,6 +7,10 @@ interface DuoWaveModalProps {
   onClose: () => void;
   activeRoom: ListeningRoom | null;
   currentTrack: Track | null;
+  botUsername?: string;
+  supportsInline?: boolean;
+  userUid?: string;
+  telegramId?: string;
   isAuthenticated: boolean;
   subscriptionActive: boolean;
   onRequireAuth: () => void;
@@ -24,6 +28,10 @@ export function DuoWaveModal({
   onClose,
   activeRoom,
   currentTrack,
+  botUsername,
+  supportsInline = false,
+  userUid,
+  telegramId,
   isAuthenticated,
   subscriptionActive,
   onRequireAuth,
@@ -40,12 +48,10 @@ export function DuoWaveModal({
 
   if (!isOpen) return null;
 
-  const siteOrigin =
-    typeof window !== 'undefined' && window.location?.origin
-      ? window.location.origin
-      : 'https://monq.onrender.com';
+  const effectiveBot = (botUsername || 'MonqMusic_bot').replace(/^@/, '');
+  const startParam = activeRoom ? `room_${activeRoom.id}` : '';
   const shareUrl = activeRoom
-    ? `${siteOrigin}/?room=${encodeURIComponent(activeRoom.id)}`
+    ? `https://t.me/${effectiveBot}?startapp=${encodeURIComponent(startParam)}`
     : '';
   const telegramShareHref = activeRoom
     ? `https://t.me/share/url?url=${encodeURIComponent(shareUrl)}&text=${encodeURIComponent(
@@ -61,6 +67,35 @@ export function DuoWaveModal({
       setTimeout(() => setCopied(false), 2000);
     } catch {
       setError('Не удалось скопировать ссылку');
+    }
+  };
+
+  const handleInviteInTelegram = () => {
+    if (!activeRoom) return;
+    const tgApp = window.Telegram?.WebApp;
+
+    if (tgApp && supportsInline && typeof tgApp.switchInlineQuery === 'function') {
+      tgApp.switchInlineQuery(startParam, ['users', 'groups', 'channels']);
+      return;
+    }
+
+    if (telegramId || (userUid && userUid.startsWith('tg_'))) {
+      fetch('/api/share/send-card', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'room',
+          roomId: activeRoom.id,
+          uid: userUid,
+          telegramId,
+        }),
+      }).catch(() => {});
+    }
+
+    if (tgApp && typeof tgApp.openTelegramLink === 'function') {
+      tgApp.openTelegramLink(telegramShareHref);
+    } else {
+      window.open(telegramShareHref, '_blank', 'noopener,noreferrer');
     }
   };
 
@@ -88,8 +123,13 @@ export function DuoWaveModal({
   const handleJoin = async (e: React.FormEvent) => {
     e.preventDefault();
     const raw = joinCode.trim();
-    const match = raw.match(/room=([a-zA-Z0-9_-]+)/);
-    const extracted = match ? match[1] : raw.replace(/[^a-zA-Z0-9_-]/g, '');
+    const startMatch = raw.match(/startapp=room_([a-zA-Z0-9_-]+)/);
+    const roomQueryMatch = raw.match(/room=([a-zA-Z0-9_-]+)/);
+    const extracted = startMatch
+      ? startMatch[1]
+      : roomQueryMatch
+        ? roomQueryMatch[1]
+        : raw.replace(/[^a-zA-Z0-9_-]/g, '');
     if (!extracted) {
       setError('Вставьте код или ссылку комнаты');
       return;
@@ -167,18 +207,17 @@ export function DuoWaveModal({
                     className="w-full sm:flex-1 min-h-[42px] py-2.5 px-3.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium text-white flex items-center justify-center gap-1.5 transition-colors"
                   >
                     {copied ? <Check className="w-4 h-4 text-emerald-400 shrink-0" /> : <Copy className="w-4 h-4 shrink-0" />}
-                    <span>{copied ? 'Скопировано' : 'Копировать ссылку'}</span>
+                    <span>{copied ? 'Скопировано' : 'Ссылка для ТГ'}</span>
                   </button>
 
-                  <a
-                    href={telegramShareHref}
-                    target="_blank"
-                    rel="noopener noreferrer"
+                  <button
+                    type="button"
+                    onClick={handleInviteInTelegram}
                     className="w-full sm:flex-1 min-h-[42px] py-2.5 px-3.5 rounded-xl bg-sky-400 hover:bg-sky-300 text-zinc-950 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
                   >
                     <Send className="w-3.5 h-3.5 shrink-0" />
                     <span>Позвать в ТГ</span>
-                  </a>
+                  </button>
                 </div>
               </div>
 

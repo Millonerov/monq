@@ -73,6 +73,7 @@ export interface TrackLike {
   mood: string;
   artist: string;
   createdAt?: unknown;
+  trackSnapshot?: Track;
 }
 
 export interface Donation {

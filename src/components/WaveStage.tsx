@@ -66,7 +66,6 @@ interface WaveStageProps {
   onOpenDonate: (track: Track) => void;
   onOpenShare: (track: Track) => void;
   onOpenDuoWave: () => void;
-  onOpenUpload?: () => void;
   onSendReaction: (emoji: string) => void;
   onAddComment: (text: string, reaction?: string) => Promise<void>;
 }
@@ -216,7 +215,6 @@ export function WaveStage({
   onOpenDonate,
   onOpenShare,
   onOpenDuoWave,
-  onOpenUpload,
   onSendReaction,
   onAddComment,
 }: WaveStageProps) {
@@ -354,10 +352,11 @@ export function WaveStage({
       >
         {openDroplet === null && (chronologicalBefore.length > 0 || afterTracks.length > 0) && (
           <div className="flex items-center justify-between shrink-0">
-            <span className="text-[11px] text-zinc-500">
-              Лента волны · до и после
+            <span className="text-[11px] text-zinc-400 lg:text-zinc-500">
+              <span className="lg:hidden">Лента · 2 до и 2 после</span>
+              <span className="hidden lg:inline">Лента волны · до и после</span>
             </span>
-            <div className="flex items-center gap-1.5">
+            <div className="hidden lg:flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => scrollVerticalBy(-220)}
@@ -517,18 +516,12 @@ export function WaveStage({
               <motion.div
                 key="track-flow-vertical"
                 initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: isPlaying ? 0.34 : 1, y: 0 }}
+                animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -6 }}
                 transition={{ duration: 0.4 }}
                 ref={flowScrollRef}
-                style={{
-                  maskImage:
-                    'linear-gradient(to bottom, transparent 0%, black 7%, black 93%, transparent 100%)',
-                  WebkitMaskImage:
-                    'linear-gradient(to bottom, transparent 0%, black 7%, black 93%, transparent 100%)',
-                }}
-                className={`no-scrollbar max-h-[300px] lg:max-h-none lg:flex-1 min-h-0 overflow-y-auto scroll-smooth py-3 pr-2 space-y-4 ${
-                  isPlaying ? 'hover:opacity-95 transition-opacity duration-300' : ''
+                className={`no-scrollbar lg:flex-1 min-h-0 overflow-visible lg:overflow-y-auto scroll-smooth py-2 lg:py-3 lg:pr-2 space-y-3.5 lg:space-y-4 ${
+                  isPlaying ? 'lg:opacity-35 lg:hover:opacity-95 transition-opacity duration-300' : ''
                 }`}
               >
                 {chronologicalBefore.length === 0 && afterTracks.length === 0 && currentTrack ? (
@@ -568,16 +561,6 @@ export function WaveStage({
                         {formatTime(currentTrack.durationSec)}
                       </span>
                     </button>
-
-                    {onOpenUpload && (
-                      <button
-                        type="button"
-                        onClick={onOpenUpload}
-                        className="mt-1 px-4 py-2 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-zinc-200 text-xs transition-colors"
-                      >
-                        + Добавить ещё трек в волну
-                      </button>
-                    )}
                   </div>
                 ) : chronologicalBefore.length === 0 && afterTracks.length === 0 ? (
                   <div className="py-6 lg:py-10 space-y-3 text-left">
@@ -599,53 +582,72 @@ export function WaveStage({
                           Найти треки ({likesCount}/{requiredLikes})
                         </button>
                       )}
-                      {onOpenUpload && (
-                        <button
-                          type="button"
-                          onClick={onOpenUpload}
-                          className="px-4 py-2 rounded-full bg-white/[0.08] hover:bg-white/[0.15] text-zinc-200 text-xs transition-colors"
-                        >
-                          Загрузить трек
-                        </button>
-                      )}
                     </div>
                   </div>
                 ) : (
                   <>
-                    {chronologicalBefore.map((track) => (
-                      <button
-                        key={`before-${track.id}`}
-                        type="button"
-                        onClick={() => onSelectTrack(track)}
-                        className="group w-full flex items-center justify-between gap-4 text-left py-1 transition-transform duration-200 hover:translate-x-1.5"
-                      >
-                        <div className="flex items-center gap-3.5 sm:gap-4 min-w-0">
-                          <div className="relative w-14 h-14 sm:w-16 sm:h-16 rounded-2xl overflow-hidden bg-zinc-950 shrink-0">
-                            <img
-                              src={track.coverUrl}
-                              alt={track.title}
-                              referrerPolicy="no-referrer"
-                              className="w-full h-full object-cover opacity-70 group-hover:opacity-100 group-hover:scale-105 transition-all duration-300"
-                            />
-                            <div className="absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity">
-                              <Play className="w-5 h-5 text-white fill-current ml-0.5" />
+                    {chronologicalBefore.map((track, idx) => {
+                      const showOnMobile = idx >= chronologicalBefore.length - 2;
+                      return (
+                        <button
+                          key={`before-${track.id}`}
+                          type="button"
+                          onClick={() => onSelectTrack(track)}
+                          className={`group w-full items-center justify-between gap-4 text-left py-1 transition-transform duration-200 hover:translate-x-1.5 ${
+                            showOnMobile ? 'flex' : 'hidden lg:flex'
+                          }`}
+                        >
+                          <div className="flex items-center gap-3.5 sm:gap-4 min-w-0">
+                            <div className="relative w-14 h-14 sm:w-16 sm:h-16 rounded-2xl overflow-hidden bg-zinc-950 shrink-0">
+                              <img
+                                src={track.coverUrl}
+                                alt={track.title}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover opacity-70 group-hover:opacity-100 group-hover:scale-105 transition-all duration-300"
+                              />
+                              <div className="absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity">
+                                <Play className="w-5 h-5 text-white fill-current ml-0.5" />
+                              </div>
+                            </div>
+                            <div className="min-w-0 space-y-0.5">
+                              <p className="text-[11px] text-zinc-500">Слушали до</p>
+                              <p className="text-sm sm:text-base text-zinc-200 group-hover:text-white truncate">
+                                {track.title}
+                              </p>
+                              <p className="text-xs text-zinc-500 truncate">
+                                {track.artist}
+                              </p>
                             </div>
                           </div>
+                          <span className="font-mono-nums text-xs text-zinc-500 shrink-0">
+                            {formatTime(track.durationSec)}
+                          </span>
+                        </button>
+                      );
+                    })}
+
+                    {currentTrack && (
+                      <div className="lg:hidden flex items-center justify-between gap-4 py-1.5 px-2.5 rounded-2xl bg-white/[0.06] border border-white/10">
+                        <div className="flex items-center gap-3.5 min-w-0">
+                          <div className="relative w-14 h-14 rounded-2xl overflow-hidden bg-zinc-950 shrink-0">
+                            <img
+                              src={currentTrack.coverUrl}
+                              alt={currentTrack.title}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                          </div>
                           <div className="min-w-0 space-y-0.5">
-                            <p className="text-[11px] text-zinc-500">Слушали до</p>
-                            <p className="text-sm sm:text-base text-zinc-200 group-hover:text-white truncate">
-                              {track.title}
-                            </p>
-                            <p className="text-xs text-zinc-500 truncate">
-                              {track.artist}
-                            </p>
+                            <p className="text-[11px] text-sky-400">Сейчас играет</p>
+                            <p className="text-sm text-white truncate">{currentTrack.title}</p>
+                            <p className="text-xs text-zinc-400 truncate">{currentTrack.artist}</p>
                           </div>
                         </div>
-                        <span className="font-mono-nums text-xs text-zinc-500 shrink-0">
-                          {formatTime(track.durationSec)}
+                        <span className="font-mono-nums text-xs text-sky-300 shrink-0">
+                          {formatTime(currentTrack.durationSec)}
                         </span>
-                      </button>
-                    ))}
+                      </div>
+                    )}
 
                     <div
                       ref={dividerRef}
@@ -658,42 +660,47 @@ export function WaveStage({
                       <div className="h-px flex-1 bg-gradient-to-r from-white/25 to-transparent" />
                     </div>
 
-                    {afterTracks.map((track, idx) => (
-                      <button
-                        key={`after-${track.id}`}
-                        type="button"
-                        onClick={() => onSelectTrack(track)}
-                        className="group w-full flex items-center justify-between gap-4 text-left py-1 transition-transform duration-200 hover:translate-x-1.5"
-                      >
-                        <div className="flex items-center gap-3.5 sm:gap-4 min-w-0">
-                          <div className="relative w-14 h-14 sm:w-16 sm:h-16 rounded-2xl overflow-hidden bg-zinc-950 shrink-0">
-                            <img
-                              src={track.coverUrl}
-                              alt={track.title}
-                              referrerPolicy="no-referrer"
-                              className="w-full h-full object-cover opacity-90 group-hover:opacity-100 group-hover:scale-105 transition-all duration-300"
-                            />
-                            <div className="absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity">
-                              <Play className="w-5 h-5 text-white fill-current ml-0.5" />
+                    {afterTracks.map((track, idx) => {
+                      const showOnMobile = idx < 2;
+                      return (
+                        <button
+                          key={`after-${track.id}`}
+                          type="button"
+                          onClick={() => onSelectTrack(track)}
+                          className={`group w-full items-center justify-between gap-4 text-left py-1 transition-transform duration-200 hover:translate-x-1.5 ${
+                            showOnMobile ? 'flex' : 'hidden lg:flex'
+                          }`}
+                        >
+                          <div className="flex items-center gap-3.5 sm:gap-4 min-w-0">
+                            <div className="relative w-14 h-14 sm:w-16 sm:h-16 rounded-2xl overflow-hidden bg-zinc-950 shrink-0">
+                              <img
+                                src={track.coverUrl}
+                                alt={track.title}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover opacity-90 group-hover:opacity-100 group-hover:scale-105 transition-all duration-300"
+                              />
+                              <div className="absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity">
+                                <Play className="w-5 h-5 text-white fill-current ml-0.5" />
+                              </div>
+                            </div>
+                            <div className="min-w-0 space-y-0.5">
+                              <p className="text-[11px] text-sky-400/85">
+                                {idx === 0 ? 'Следующий' : `Дальше · #${idx + 1}`}
+                              </p>
+                              <p className="text-sm sm:text-base text-white truncate">
+                                {track.title}
+                              </p>
+                              <p className="text-xs text-zinc-400 truncate">
+                                {track.artist}
+                              </p>
                             </div>
                           </div>
-                          <div className="min-w-0 space-y-0.5">
-                            <p className="text-[11px] text-sky-400/85">
-                              {idx === 0 ? 'Следующий' : `Дальше · #${idx + 1}`}
-                            </p>
-                            <p className="text-sm sm:text-base text-white truncate">
-                              {track.title}
-                            </p>
-                            <p className="text-xs text-zinc-400 truncate">
-                              {track.artist}
-                            </p>
-                          </div>
-                        </div>
-                        <span className="font-mono-nums text-xs text-zinc-400 shrink-0">
-                          {formatTime(track.durationSec)}
-                        </span>
-                      </button>
-                    ))}
+                          <span className="font-mono-nums text-xs text-zinc-400 shrink-0">
+                            {formatTime(track.durationSec)}
+                          </span>
+                        </button>
+                      );
+                    })}
                   </>
                 )}
               </motion.div>
@@ -837,29 +844,37 @@ export function WaveStage({
                 </AnimatePresence>
               </div>
 
-              <div className="pt-2 pb-1 shrink-0 flex items-center justify-center gap-2.5 flex-wrap">
-                {onUpdateWaveSettings && (
+              <div className="pt-2 pb-1 shrink-0 flex flex-col items-center gap-2">
+                <div className="flex items-center justify-center gap-2.5 flex-wrap">
+                  {onUpdateWaveSettings && (
+                    <button
+                      type="button"
+                      onClick={() => setMobileTuneOpen((prev) => !prev)}
+                      className={`font-dela min-h-[44px] px-4 py-2.5 rounded-full active:scale-[0.98] border text-xs inline-flex items-center gap-2 transition-all ${
+                        mobileTuneOpen || isWaveCustomized
+                          ? 'bg-white/[0.14] border-white/25 text-white'
+                          : 'bg-white/[0.06] hover:bg-white/[0.12] border-white/10 text-zinc-200'
+                      }`}
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                      <span>Настроить</span>
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => setMobileTuneOpen((prev) => !prev)}
-                    className={`font-dela min-h-[44px] px-4 py-2.5 rounded-full active:scale-[0.98] border text-xs inline-flex items-center gap-2 transition-all ${
-                      mobileTuneOpen || isWaveCustomized
-                        ? 'bg-white/[0.14] border-white/25 text-white'
-                        : 'bg-white/[0.06] hover:bg-white/[0.12] border-white/10 text-zinc-200'
-                    }`}
+                    onClick={onOpenDuoWave}
+                    className="font-dela min-h-[44px] px-5 py-2.5 rounded-full bg-white/[0.06] hover:bg-white/[0.12] active:scale-[0.98] border border-white/10 text-zinc-200 hover:text-white text-xs inline-flex items-center gap-2 transition-all"
                   >
-                    <SlidersHorizontal className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                    <span>Настроить</span>
+                    <Users className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    <span>Слушать вдвоём</span>
                   </button>
+                </div>
+                {(beforeTracks.length > 0 || afterTracks.length > 0) && (
+                  <p className="inline-flex items-center gap-1 text-[10px] text-zinc-500">
+                    <ChevronDown className="w-3 h-3" />
+                    <span>Листайте вниз · 2 до и 2 после</span>
+                  </p>
                 )}
-                <button
-                  type="button"
-                  onClick={onOpenDuoWave}
-                  className="font-dela min-h-[44px] px-5 py-2.5 rounded-full bg-white/[0.06] hover:bg-white/[0.12] active:scale-[0.98] border border-white/10 text-zinc-200 hover:text-white text-xs inline-flex items-center gap-2 transition-all"
-                >
-                  <Users className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                  <span>Слушать вдвоём</span>
-                </button>
               </div>
             </motion.div>
           ) : (
@@ -1117,6 +1132,13 @@ export function WaveStage({
                     </motion.div>
                   )}
                 </AnimatePresence>
+
+                {(beforeTracks.length > 0 || afterTracks.length > 0) && (
+                  <div className="flex items-center justify-center gap-1 pt-1 text-[10px] text-zinc-500">
+                    <ChevronDown className="w-3 h-3" />
+                    <span>Листайте вниз · 2 до и 2 после</span>
+                  </div>
+                )}
               </div>
             </motion.div>
           )}

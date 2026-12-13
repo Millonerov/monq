@@ -1748,8 +1748,9 @@ app.post('/api/search-tracks', async (req, res) => {
 
     scResults.forEach((sc) => pushCandidate(sc, 90));
     audiusResults.slice(0, 14).forEach((au) => pushCandidate(au, 45));
-    const ytBaseScore = scResults.length + audiusResults.length >= 10 ? -45 : 15;
-    ytResults.forEach((yt) => pushCandidate(yt, ytBaseScore));
+    if (scResults.length + audiusResults.length < 6) {
+      ytResults.forEach((yt) => pushCandidate(yt, 15));
+    }
 
     const items = mergedPool
       .sort((a, b) => b.score - a.score)
@@ -3446,16 +3447,8 @@ app.get('/api/stream-sc/:scId', async (req, res) => {
       return;
     }
 
-    // HLS streaming job: stream bytes live from segment 0 unless client sent a probe/offset Range
-    const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
-    const isTinyProbe = /^bytes=0-\d{1,3}$/i.test(rangeHeader);
-    const isOffsetSeek = /^bytes=[1-9]\d*-/i.test(rangeHeader);
-
-    if (!isTinyProbe && !isOffsetSeek) {
-      streamScHlsJobLive(req, res, desc.job);
-      return;
-    }
-
+    // Wait for assembled fMP4/audio buffer so ALL clients (Telegram Desktop QtWebEngine, iOS Safari, Android WebView)
+    // receive proper HTTP 206 Partial Content with Accept-Ranges: bytes and exact Content-Length / Content-Range.
     const assembled = await desc.job.donePromise;
     if (!assembled) {
       if (!res.headersSent) {
@@ -3900,6 +3893,138 @@ loadReferralsStore();
 let botUsername = '';
 let botFirstName = 'Monq';
 let botActive = false;
+let botSupportsInline = false;
+
+interface SharedTrackRecord {
+  token: string;
+  track: Record<string, unknown>;
+  createdAt: number;
+}
+
+const sharesStorePath = path.join(uploadsDir, 'monq_shares.json');
+const sharesMap = new Map<string, SharedTrackRecord>();
+
+function loadSharesStore() {
+  try {
+    if (!fs.existsSync(sharesStorePath)) return;
+    const raw = JSON.parse(fs.readFileSync(sharesStorePath, 'utf-8')) as Record<string, SharedTrackRecord>;
+    if (raw && typeof raw === 'object') {
+      for (const [k, v] of Object.entries(raw)) {
+        if (v && v.track && typeof v.token === 'string') {
+          sharesMap.set(k, v);
+        }
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+let sharesFlushTimer: ReturnType<typeof setTimeout> | null = null;
+function scheduleSaveSharesStore() {
+  if (sharesFlushTimer) return;
+  sharesFlushTimer = setTimeout(() => {
+    sharesFlushTimer = null;
+    try {
+      if (!sharesStorePath.startsWith(uploadsDir + path.sep)) return;
+      const obj: Record<string, SharedTrackRecord> = {};
+      sharesMap.forEach((v, k) => {
+        obj[k] = v;
+      });
+      fs.writeFileSync(sharesStorePath, JSON.stringify(obj), 'utf-8');
+    } catch {
+      // Non-fatal
+    }
+  }, 150);
+}
+
+loadSharesStore();
+
+function escapeTgHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function buildShareTokenForTrack(track: Record<string, unknown>): string {
+  const id = typeof track.id === 'string' ? track.id.trim() : '';
+  const scMatch = id.match(/^sc_(\d{3,20})$/);
+  if (scMatch?.[1]) {
+    return `sc_${scMatch[1]}`;
+  }
+  const audioUrl = typeof track.audioUrl === 'string' ? track.audioUrl.trim() : '';
+  const urlScMatch = audioUrl.match(/\/api\/stream-sc\/(\d{3,20})/);
+  if (urlScMatch?.[1]) {
+    return `sc_${urlScMatch[1]}`;
+  }
+  const digest = crypto.createHash('sha1').update(`${id}:${audioUrl}`).digest('hex').slice(0, 12);
+  return `s_${digest}`;
+}
+
+async function resolveSharedTrackByToken(rawToken: string): Promise<Record<string, unknown> | null> {
+  const token = rawToken.replace(/^trk_/, '').trim();
+  if (!token || !/^[a-zA-Z0-9_-]{3,56}$/.test(token)) return null;
+
+  const stored = sharesMap.get(token);
+  if (stored?.track) {
+    const audioUrl = typeof stored.track.audioUrl === 'string' ? stored.track.audioUrl : '';
+    const scWarmMatch = audioUrl.match(/\/api\/stream-sc\/(\d{3,20})/);
+    if (scWarmMatch?.[1]) {
+      void warmScTrackId(scWarmMatch[1]);
+    }
+    return stored.track;
+  }
+
+  const scMatch = token.match(/^sc_(\d{3,20})$/);
+  if (scMatch?.[1]) {
+    const scId = scMatch[1];
+    void warmScTrackId(scId);
+    let item = scTrackMetaCache.get(scId)?.item;
+    if (!item) {
+      const cid = await ensureSoundCloudClientId();
+      if (cid) {
+        const resp = await fetch(
+          `https://api-v2.soundcloud.com/tracks?ids=${encodeURIComponent(scId)}&client_id=${encodeURIComponent(cid)}`,
+          { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(3500) }
+        ).catch(() => null);
+        if (resp?.ok) {
+          const arr = (await resp.json().catch(() => null)) as ScApiTrackItem[] | null;
+          if (Array.isArray(arr) && arr[0]) {
+            item = arr[0];
+            scTrackMetaCache.set(scId, { item, cachedAt: Date.now() });
+          }
+        }
+      }
+    }
+    if (item && item.title) {
+      const title = decodeHtmlEntities(String(item.title)).slice(0, 140);
+      const artist = decodeHtmlEntities(String(item.user?.username || 'SoundCloud')).slice(0, 140);
+      const inferred = inferGenreFromTitle(`${artist} ${title}`);
+      const ms = item.full_duration || item.duration || 180_000;
+      const trackObj: Record<string, unknown> = {
+        id: `sc_${scId}`,
+        ownerUid: 'global_search',
+        creatorTelegram: 'SoundCloud',
+        title,
+        artist,
+        genre: inferred.genre,
+        mood: inferred.mood,
+        bpm: inferred.bpm,
+        durationSec: Math.max(30, Math.min(300, Math.round(ms / 1000))),
+        coverUrl: upgradeScArtworkUrl(item.artwork_url) || upgradeScArtworkUrl(item.user?.avatar_url) || `${PUBLIC_APP_URL}/pwa-512x512.png`,
+        audioUrl: `/api/stream-sc/${scId}`,
+        sourceType: 'soundcloud',
+        isPublic: false,
+        playsCount: 0,
+      };
+      sharesMap.set(token, { token, track: trackObj, createdAt: Date.now() });
+      scheduleSaveSharesStore();
+      return trackObj;
+    }
+  }
+  return null;
+}
 
 interface StoredTelegramAccount {
   telegramId: string;
@@ -4049,22 +4174,9 @@ function loadWorkspacesStore() {
     if (parsed.workspaces && typeof parsed.workspaces === 'object') {
       for (const [uid, ws] of Object.entries(parsed.workspaces)) {
         if (!ws || typeof ws !== 'object') continue;
-        if (Array.isArray(ws.userTracks)) {
-          const cleanTracks = ws.userTracks.filter((t) =>
-            isCleanTrackRecord(
-              t as { title?: unknown; artist?: unknown; durationSec?: unknown },
-              false
-            )
-          );
-          if (cleanTracks.length !== ws.userTracks.length) {
-            purgedDirty = true;
-            ws.userTracks = cleanTracks;
-          }
-          for (const t of cleanTracks) {
-            if (t && t.isPublic && typeof t.id === 'string') {
-              publicTracksMap.set(t.id, t);
-            }
-          }
+        if (Array.isArray(ws.userTracks) && ws.userTracks.length > 0) {
+          ws.userTracks = [];
+          purgedDirty = true;
         }
         workspacesMap.set(uid, ws);
         if (Array.isArray(ws.userPlaylists)) {
@@ -4568,7 +4680,99 @@ async function handleBotUpdate(update: {
     total_amount: number;
     invoice_payload: string;
   };
+  inline_query?: {
+    id: string;
+    from: { id: number; username?: string; first_name?: string };
+    query: string;
+    offset?: string;
+  };
 }) {
+  if (update.inline_query) {
+    const iq = update.inline_query;
+    const rawQ = (iq.query || '').trim();
+    const effectiveBot = botUsername || 'MonqMusic_bot';
+    const serviceCover = `${PUBLIC_APP_URL}/pwa-512x512.png`;
+
+    if (rawQ.startsWith('trk_')) {
+      const resolvedTrack = await resolveSharedTrackByToken(rawQ);
+      if (resolvedTrack) {
+        const title = String(resolvedTrack.title || 'Трек');
+        const artist = String(resolvedTrack.artist || 'Monq');
+        const rawCover = typeof resolvedTrack.coverUrl === 'string' ? resolvedTrack.coverUrl : '';
+        const coverUrl = rawCover.startsWith('https://') ? rawCover : serviceCover;
+        const deepLink = `https://t.me/${effectiveBot}?startapp=${encodeURIComponent(rawQ)}`;
+        await tgApiRequest('answerInlineQuery', {
+          inline_query_id: iq.id,
+          cache_time: 10,
+          results: [
+            {
+              type: 'photo',
+              id: rawQ.slice(0, 60),
+              photo_url: coverUrl,
+              thumbnail_url: coverUrl,
+              title: `${title} — ${artist}`,
+              description: 'Включить трек в Monq (Telegram)',
+              caption: `🎧 <b>${escapeTgHtml(title)}</b> — ${escapeTgHtml(artist)}\n\nНажми кнопку ниже, чтобы сразу включить трек в Monq`,
+              parse_mode: 'HTML',
+              reply_markup: {
+                inline_keyboard: [[{ text: '▶️ Слушать трек в Monq', url: deepLink }]],
+              },
+            },
+          ],
+        });
+        return;
+      }
+    }
+
+    if (rawQ.startsWith('room_')) {
+      const deepLink = `https://t.me/${effectiveBot}?startapp=${encodeURIComponent(rawQ)}`;
+      const roomCover = `${PUBLIC_APP_URL}/assets/aistudio/Monq_Blue_Avatar_920ef078.jpg`;
+      await tgApiRequest('answerInlineQuery', {
+        inline_query_id: iq.id,
+        cache_time: 5,
+        results: [
+          {
+            type: 'photo',
+            id: rawQ.slice(0, 60),
+            photo_url: roomCover,
+            thumbnail_url: roomCover,
+            title: 'Волна на двоих · Monq',
+            description: 'Слушать музыку синхронно вместе в Telegram',
+            caption: `🎧 <b>Волна на двоих в Monq</b>\nПрисоединяйся — будем слушать треки синхронно!`,
+            parse_mode: 'HTML',
+            reply_markup: {
+              inline_keyboard: [[{ text: '▶️ Подключиться в Monq', url: deepLink }]],
+            },
+          },
+        ],
+      });
+      return;
+    }
+
+    const refParam = rawQ.startsWith('ref_') && /^ref_[a-zA-Z0-9_-]{3,60}$/.test(rawQ) ? rawQ : 'monq';
+    const serviceLink = `https://t.me/${effectiveBot}?startapp=${encodeURIComponent(refParam)}`;
+    await tgApiRequest('answerInlineQuery', {
+      inline_query_id: iq.id,
+      cache_time: 15,
+      results: [
+        {
+          type: 'photo',
+          id: `monq_${refParam.slice(0, 50)}`,
+          photo_url: serviceCover,
+          thumbnail_url: serviceCover,
+          title: 'Monq — музыка без цензуры в Telegram',
+          description: '7 дней бесплатно, персональная волна и плейлисты',
+          caption: `🎧 <b>Monq Music</b> — слушай любимые треки прямо в Telegram!\nПервые 7 дней бесплатно, далее Monq Plus за ${MONQ_PLUS_STARS} звёзд.`,
+          parse_mode: 'HTML',
+          reply_markup: {
+            inline_keyboard: [[{ text: '🎧 Открыть Monq', url: serviceLink }]],
+          },
+        },
+      ],
+    });
+    return;
+  }
+
   if (update.pre_checkout_query) {
     const pcq = update.pre_checkout_query;
     const inv = invoices.get(pcq.invoice_payload);
@@ -4648,6 +4852,52 @@ async function handleBotUpdate(update: {
 
   if (cmd === '/start') {
     const startArg = text.split(/\s+/)[1]?.trim() || '';
+    if (startArg.startsWith('trk_') && PUBLIC_APP_URL.startsWith('https://')) {
+      const trk = await resolveSharedTrackByToken(startArg);
+      const effectiveBot = botUsername || 'MonqMusic_bot';
+      const title = trk ? String(trk.title || 'Трек') : 'Трек в Monq';
+      const artist = trk ? String(trk.artist || 'Monq') : '';
+      const cover = trk && typeof trk.coverUrl === 'string' && trk.coverUrl.startsWith('https://')
+        ? trk.coverUrl
+        : `${PUBLIC_APP_URL}/pwa-512x512.png`;
+      const caption = artist
+        ? `🎧 <b>${escapeTgHtml(title)}</b> — ${escapeTgHtml(artist)}\nНажмите кнопку ниже, чтобы включить трек в Monq`
+        : `🎧 Нажмите кнопку ниже, чтобы включить трек в Monq`;
+      const replyMarkup = {
+        inline_keyboard: [
+          [{ text: '▶️ Слушать трек в Monq', web_app: { url: `${PUBLIC_APP_URL}/?startapp=${encodeURIComponent(startArg)}` } }],
+          [{ text: 'Открыть через Mini App', url: `https://t.me/${effectiveBot}?startapp=${encodeURIComponent(startArg)}` }],
+        ],
+      };
+      const sentPhoto = await tgApiRequest('sendPhoto', {
+        chat_id: msg.chat.id,
+        photo: cover,
+        caption,
+        parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: [replyMarkup.inline_keyboard[0]] },
+      });
+      if (!sentPhoto) {
+        await tgApiRequest('sendMessage', {
+          chat_id: msg.chat.id,
+          text: caption,
+          parse_mode: 'HTML',
+          reply_markup: { inline_keyboard: [replyMarkup.inline_keyboard[0]] },
+        });
+      }
+      return;
+    }
+    if (startArg.startsWith('room_') && PUBLIC_APP_URL.startsWith('https://')) {
+      await tgApiRequest('sendMessage', {
+        chat_id: msg.chat.id,
+        text: '🎧 Вас пригласили в «Волну на двоих»! Нажмите ниже, чтобы подключиться к совместному эфиру в Monq:',
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: '▶️ Присоединиться в Monq', web_app: { url: `${PUBLIC_APP_URL}/?startapp=${encodeURIComponent(startArg)}` } }],
+          ],
+        },
+      });
+      return;
+    }
     if (startArg.startsWith('ref_')) {
       const refUid = startArg.slice(4).trim();
       if (/^[a-zA-Z0-9_-]{3,128}$/.test(refUid) && PUBLIC_APP_URL.startsWith('https://')) {
@@ -4740,12 +4990,18 @@ async function handleBotUpdate(update: {
 async function initTelegramBot() {
   if (!BOT_TOKEN) return;
   try {
-    const me = await tgApiRequest<{ id: number; username?: string; first_name?: string }>('getMe');
+    const me = await tgApiRequest<{
+      id: number;
+      username?: string;
+      first_name?: string;
+      supports_inline_queries?: boolean;
+    }>('getMe');
     if (!me) return;
     botUsername = me.username || '';
     botFirstName = me.first_name || 'Monq';
+    botSupportsInline = Boolean(me.supports_inline_queries);
     botActive = true;
-    console.log(`Monq Telegram bot connected: @${botUsername}`);
+    console.log(`Monq Telegram bot connected: @${botUsername} (inline=${botSupportsInline})`);
 
     await tgApiRequest('setMyCommands', {
       commands: [
@@ -4775,7 +5031,7 @@ async function initTelegramBot() {
       const webhookSet = await tgApiRequest<boolean>('setWebhook', {
         url: webhookUrl,
         secret_token: TELEGRAM_WEBHOOK_SECRET,
-        allowed_updates: ['message', 'pre_checkout_query'],
+        allowed_updates: ['message', 'pre_checkout_query', 'inline_query'],
         drop_pending_updates: false,
       });
       if (webhookSet) {
@@ -4793,7 +5049,7 @@ async function initTelegramBot() {
         try {
           const updates = await tgApiRequest<Array<{ update_id: number } & Record<string, unknown>>>(
             'getUpdates',
-            { offset, timeout: 25, allowed_updates: ['message', 'pre_checkout_query'] }
+            { offset, timeout: 25, allowed_updates: ['message', 'pre_checkout_query', 'inline_query'] }
           );
           if (Array.isArray(updates)) {
             for (const upd of updates) {
@@ -4866,10 +5122,16 @@ function verifyTelegramWebAppInitData(initData: string): {
 app.get('/api/telegram/config', async (_req, res) => {
   if (BOT_TOKEN && !botUsername) {
     try {
-      const me = await tgApiRequest<{ id: number; username?: string; first_name?: string }>('getMe');
+      const me = await tgApiRequest<{
+        id: number;
+        username?: string;
+        first_name?: string;
+        supports_inline_queries?: boolean;
+      }>('getMe');
       if (me?.username) {
         botUsername = me.username;
         botFirstName = me.first_name || 'Monq';
+        botSupportsInline = Boolean(me.supports_inline_queries);
       }
     } catch {
       // ignore lazy lookup failure
@@ -4881,11 +5143,135 @@ app.get('/api/telegram/config', async (_req, res) => {
     botActive,
     botUsername: effectiveBotUsername,
     botFirstName,
+    supportsInline: botSupportsInline,
     miniAppUrl: `https://t.me/${effectiveBotUsername}?startapp=monq`,
     siteUrl: PUBLIC_APP_URL,
     starsCurrency: 'XTR',
     subscriptionStars: MONQ_PLUS_STARS,
   });
+});
+
+app.post('/api/share/track', (req, res) => {
+  const track = req.body?.track;
+  if (!track || typeof track !== 'object' || typeof track.title !== 'string' || typeof track.audioUrl !== 'string') {
+    res.status(400).json({ error: 'Invalid track payload' });
+    return;
+  }
+  const token = buildShareTokenForTrack(track as Record<string, unknown>);
+  if (sharesMap.size > 2000) {
+    const oldest = sharesMap.keys().next().value;
+    if (oldest) sharesMap.delete(oldest);
+  }
+  sharesMap.set(token, {
+    token,
+    track: track as Record<string, unknown>,
+    createdAt: Date.now(),
+  });
+  scheduleSaveSharesStore();
+  const effectiveBotUsername = botUsername || 'MonqMusic_bot';
+  const startParam = `trk_${token}`;
+  res.json({
+    ok: true,
+    token,
+    startParam,
+    tgDeepLink: `https://t.me/${effectiveBotUsername}?startapp=${encodeURIComponent(startParam)}`,
+  });
+});
+
+app.get('/api/share/track/:token', async (req, res) => {
+  const rawToken = String(req.params.token || '').trim();
+  const track = await resolveSharedTrackByToken(rawToken);
+  if (!track) {
+    res.status(404).json({ error: 'Трек не найден' });
+    return;
+  }
+  res.json({ ok: true, track });
+});
+
+app.post('/api/share/send-card', async (req, res) => {
+  if (!BOT_TOKEN) {
+    res.status(503).json({ ok: false, error: 'Бот не настроен' });
+    return;
+  }
+  const telegramId = typeof req.body?.telegramId === 'string' ? req.body.telegramId.trim() : '';
+  const uid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+  let chatId: number | null = null;
+  if (telegramId && /^\d+$/.test(telegramId)) {
+    chatId = tgUserChatIds.get(telegramId) || Number(telegramId);
+  } else if (uid.startsWith('tg_') && /^\d+$/.test(uid.slice(3))) {
+    const rawId = uid.slice(3);
+    chatId = tgUserChatIds.get(rawId) || Number(rawId);
+  }
+  if (!chatId || !Number.isFinite(chatId) || chatId <= 0) {
+    res.status(400).json({ ok: false, error: 'Сначала нажмите /start в боте Monq' });
+    return;
+  }
+
+  const effectiveBot = botUsername || 'MonqMusic_bot';
+  const kind = req.body?.kind === 'room' ? 'room' : req.body?.kind === 'service' ? 'service' : 'track';
+
+  if (kind === 'track') {
+    const incomingTrack = req.body?.track && typeof req.body.track === 'object' ? req.body.track : null;
+    let token = typeof req.body?.token === 'string' ? req.body.token.replace(/^trk_/, '').trim() : '';
+    if (!token && incomingTrack) {
+      token = buildShareTokenForTrack(incomingTrack as Record<string, unknown>);
+      sharesMap.set(token, { token, track: incomingTrack as Record<string, unknown>, createdAt: Date.now() });
+      scheduleSaveSharesStore();
+    }
+    const trk = (token ? await resolveSharedTrackByToken(token) : null) || incomingTrack;
+    if (!trk) {
+      res.status(404).json({ ok: false, error: 'Трек не найден' });
+      return;
+    }
+    const title = String(trk.title || 'Трек');
+    const artist = String(trk.artist || 'Monq');
+    const rawCover = typeof trk.coverUrl === 'string' ? trk.coverUrl : '';
+    const photo = rawCover.startsWith('https://') ? rawCover : `${PUBLIC_APP_URL}/pwa-512x512.png`;
+    const deepLink = `https://t.me/${effectiveBot}?startapp=${encodeURIComponent(`trk_${token}`)}`;
+    const sent = await tgApiRequest('sendPhoto', {
+      chat_id: chatId,
+      photo,
+      caption: `🎧 <b>${escapeTgHtml(title)}</b> — ${escapeTgHtml(artist)}\nНажми кнопку ниже, чтобы сразу включить трек в Monq`,
+      parse_mode: 'HTML',
+      reply_markup: {
+        inline_keyboard: [[{ text: '▶️ Слушать трек в Monq', url: deepLink }]],
+      },
+    });
+    res.json({ ok: Boolean(sent), tgDeepLink: deepLink });
+    return;
+  }
+
+  if (kind === 'room') {
+    const roomId = typeof req.body?.roomId === 'string' ? req.body.roomId.trim() : '';
+    const deepLink = `https://t.me/${effectiveBot}?startapp=${encodeURIComponent(`room_${roomId}`)}`;
+    const photo = `${PUBLIC_APP_URL}/assets/aistudio/Monq_Blue_Avatar_920ef078.jpg`;
+    const sent = await tgApiRequest('sendPhoto', {
+      chat_id: chatId,
+      photo,
+      caption: `🎧 <b>Волна на двоих в Monq</b>\nПереходи по кнопке, чтобы слушать треки синхронно!`,
+      parse_mode: 'HTML',
+      reply_markup: {
+        inline_keyboard: [[{ text: '▶️ Присоединиться в Monq', url: deepLink }]],
+      },
+    });
+    res.json({ ok: Boolean(sent), tgDeepLink: deepLink });
+    return;
+  }
+
+  const refUid = uid || 'monq';
+  const startParam = /^ref_/.test(refUid) ? refUid : `ref_${refUid}`;
+  const deepLink = `https://t.me/${effectiveBot}?startapp=${encodeURIComponent(startParam)}`;
+  const photo = `${PUBLIC_APP_URL}/pwa-512x512.png`;
+  const sent = await tgApiRequest('sendPhoto', {
+    chat_id: chatId,
+    photo,
+    caption: `🎧 <b>Monq Music</b> — музыка без цензуры прямо в Telegram!\nПервые 7 дней бесплатно, дальше Monq Plus за ${MONQ_PLUS_STARS} звёзд.`,
+    parse_mode: 'HTML',
+    reply_markup: {
+      inline_keyboard: [[{ text: '🎧 Открыть Monq', url: deepLink }]],
+    },
+  });
+  res.json({ ok: Boolean(sent), tgDeepLink: deepLink });
 });
 
 // Telegram Webhook handler for serverless and sleeping PaaS hosts (Render/Koyeb/Vercel)
@@ -5513,14 +5899,9 @@ app.put('/api/account/workspace', (req, res) => {
     ? req.body.donations.slice(0, 100)
     : prev?.donations || [];
 
-  // Reconcile public catalog entries for this uid
+  // Public tracks feed disabled — users discover tracks via Search & Personal Wave
   for (const [id, trk] of publicTracksMap.entries()) {
     if (trk.ownerUid === uid) publicTracksMap.delete(id);
-  }
-  for (const t of userTracks) {
-    if (t && t.isPublic && typeof t.id === 'string') {
-      publicTracksMap.set(t.id, t);
-    }
   }
 
   for (const [id, pl] of publicPlaylistsMap.entries()) {
@@ -5539,7 +5920,7 @@ app.put('/api/account/workspace', (req, res) => {
   const next: WorkspaceRecord = {
     uid,
     profile: incomingProfile,
-    userTracks,
+    userTracks: [],
     userPlaylists,
     likes,
     donations,
@@ -5551,16 +5932,8 @@ app.put('/api/account/workspace', (req, res) => {
 });
 
 app.get('/api/catalog/public', (_req, res) => {
-  const cleanPublicTracks = Array.from(publicTracksMap.values())
-    .filter((t) =>
-      isCleanTrackRecord(
-        t as { title?: unknown; artist?: unknown; durationSec?: unknown },
-        false
-      )
-    )
-    .slice(0, 150);
   res.json({
-    tracks: cleanPublicTracks,
+    tracks: [],
     playlists: Array.from(publicPlaylistsMap.values()).slice(0, 60),
     creatorStats: Array.from(creatorStatsMap.values()).slice(0, 40),
   });

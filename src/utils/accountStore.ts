@@ -36,20 +36,18 @@ const PUBLIC_CATALOG_KEY = 'monq_public_catalog_v2';
 const COMMENTS_KEY_PREFIX = 'monq_comments_v2:';
 const TG_SESSION_KEY = 'monq_tg_session_v1';
 const AUTO_WEB_UID_KEY = 'monq_auto_web_uid_v1';
-const DB_RESET_EPOCH_KEY = 'monq_clean_db_epoch_v1';
+const DB_RESET_EPOCH_KEY = 'monq_clean_db_epoch_v2';
 
-/** One-time cleanup of pre-deploy test tracks from browser cache so cleared server DB stays empty */
+/** One-time cleanup of pre-deploy test tracks from browser cache while preserving user likes & playlists */
 export function runOneTimeCleanCatalogMigration(): void {
   try {
-    if (localStorage.getItem(DB_RESET_EPOCH_KEY) === '1') return;
+    if (localStorage.getItem(DB_RESET_EPOCH_KEY) === '2') return;
     localStorage.removeItem(PUBLIC_CATALOG_KEY);
     const keysToUpdate: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
       if (k && k.startsWith(WORKSPACE_KEY_PREFIX)) {
         keysToUpdate.push(k);
-      } else if (k && k.startsWith(COMMENTS_KEY_PREFIX)) {
-        localStorage.removeItem(k);
       }
     }
     for (const k of keysToUpdate) {
@@ -63,8 +61,6 @@ export function runOneTimeCleanCatalogMigration(): void {
             JSON.stringify({
               ...parsed,
               userTracks: [],
-              userPlaylists: [],
-              likes: [],
               updatedAt: Date.now(),
             })
           );
@@ -73,7 +69,7 @@ export function runOneTimeCleanCatalogMigration(): void {
         localStorage.removeItem(k);
       }
     }
-    localStorage.setItem(DB_RESET_EPOCH_KEY, '1');
+    localStorage.setItem(DB_RESET_EPOCH_KEY, '2');
   } catch {
     // ignore storage errors
   }

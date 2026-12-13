@@ -1,34 +1,134 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Check, Copy, Download, Send, Sparkles, X } from 'lucide-react';
 import { Track } from '../types';
+import { parseJsonSafe } from '../utils/api';
 
 interface ShareCardModalProps {
   track: Track | null;
+  botUsername?: string;
+  supportsInline?: boolean;
+  userUid?: string;
+  telegramId?: string;
+  onNotify?: (msg: string) => void;
   onClose: () => void;
 }
 
-export function ShareCardModal({ track, onClose }: ShareCardModalProps) {
+export function ShareCardModal({
+  track,
+  botUsername,
+  supportsInline = false,
+  userUid,
+  telegramId,
+  onNotify,
+  onClose,
+}: ShareCardModalProps) {
   const [copied, setCopied] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const [shareMeta, setShareMeta] = useState<{
+    token: string;
+    startParam: string;
+    tgDeepLink: string;
+  } | null>(null);
+
+  const effectiveBot = (botUsername || 'MonqMusic_bot').replace(/^@/, '');
+
+  useEffect(() => {
+    if (!track) {
+      setShareMeta(null);
+      return;
+    }
+    let cancelled = false;
+    const scMatch = track.id.match(/^sc_(\d{3,20})$/);
+    const optimisticToken = scMatch ? track.id : track.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+    const optimisticStart = `trk_${optimisticToken}`;
+    setShareMeta({
+      token: optimisticToken,
+      startParam: optimisticStart,
+      tgDeepLink: `https://t.me/${effectiveBot}?startapp=${encodeURIComponent(optimisticStart)}`,
+    });
+
+    fetch('/api/share/track', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ track }),
+    })
+      .then((r) =>
+        r.ok
+          ? parseJsonSafe<{
+              ok?: boolean;
+              token?: string;
+              startParam?: string;
+              tgDeepLink?: string;
+            }>(r)
+          : null
+      )
+      .then((parsed) => {
+        const data = parsed?.ok ? parsed.data : null;
+        if (!cancelled && data?.ok && data.token && data.startParam && data.tgDeepLink) {
+          setShareMeta({
+            token: data.token,
+            startParam: data.startParam,
+            tgDeepLink: data.tgDeepLink,
+          });
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [track?.id, effectiveBot]);
 
   if (!track) return null;
 
-  const siteOrigin =
-    typeof window !== 'undefined' && window.location?.origin
-      ? window.location.origin
-      : 'https://monq.onrender.com';
-  const trackUrl = `${siteOrigin}/?track=${encodeURIComponent(track.id)}`;
+  const fallbackStart = `trk_${track.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+  const startParam = shareMeta?.startParam || fallbackStart;
+  const tgDeepLink =
+    shareMeta?.tgDeepLink ||
+    `https://t.me/${effectiveBot}?startapp=${encodeURIComponent(startParam)}`;
+
   const tgShareHref = `https://t.me/share/url?url=${encodeURIComponent(
-    trackUrl
-  )}&text=${encodeURIComponent(`Сейчас слушаю на Monq: ${track.title} — ${track.artist}`)}`;
+    tgDeepLink
+  )}&text=${encodeURIComponent(`🎧 Слушаю в Monq: ${track.title} — ${track.artist}`)}`;
 
   const handleCopyLink = async () => {
     try {
-      await navigator.clipboard.writeText(trackUrl);
+      await navigator.clipboard.writeText(tgDeepLink);
       setCopied(true);
+      onNotify?.('Ссылка для запуска в Telegram скопирована');
       setTimeout(() => setCopied(false), 2000);
     } catch {
       // ignore
+    }
+  };
+
+  const handleShareTelegram = () => {
+    const tgApp = window.Telegram?.WebApp;
+
+    if (tgApp && supportsInline && typeof tgApp.switchInlineQuery === 'function') {
+      tgApp.switchInlineQuery(startParam, ['users', 'groups', 'channels']);
+      return;
+    }
+
+    // Send a rich cover-photo card in bot DM as well so the user can also forward it directly with cover
+    if (telegramId || (userUid && userUid.startsWith('tg_'))) {
+      fetch('/api/share/send-card', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'track',
+          token: shareMeta?.token,
+          track,
+          uid: userUid,
+          telegramId,
+        }),
+      }).catch(() => {});
+    }
+
+    if (tgApp && typeof tgApp.openTelegramLink === 'function') {
+      tgApp.openTelegramLink(tgShareHref);
+    } else {
+      window.open(tgShareHref, '_blank', 'noopener,noreferrer');
     }
   };
 
@@ -91,7 +191,7 @@ export function ShareCardModal({ track, onClose }: ShareCardModalProps) {
 
       ctx.fillStyle = 'rgba(56, 189, 248, 0.9)';
       ctx.font = 'bold 30px sans-serif';
-      ctx.fillText('Monq · Telegram Music Streaming', 540, 1235);
+      ctx.fillText(`@${effectiveBot} · Telegram Mini App`, 540, 1235);
 
       const url = canvas.toDataURL('image/png');
       const a = document.createElement('a');
@@ -153,7 +253,7 @@ export function ShareCardModal({ track, onClose }: ShareCardModalProps) {
               </div>
 
               <span className="text-[10px] font-medium text-sky-300/80">
-                {track.genre} · Monq Music
+                {track.genre} · Открывается в Telegram
               </span>
             </div>
           </div>
@@ -176,19 +276,18 @@ export function ShareCardModal({ track, onClose }: ShareCardModalProps) {
               className="py-2.5 px-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium text-white flex items-center justify-center gap-1.5 transition-colors"
             >
               {copied ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
-              {copied ? 'Скопировано' : 'Ссылка на трек'}
+              {copied ? 'Скопировано' : 'Ссылка для ТГ'}
             </button>
           </div>
 
-          <a
-            href={tgShareHref}
-            target="_blank"
-            rel="noopener noreferrer"
+          <button
+            type="button"
+            onClick={handleShareTelegram}
             className="w-full py-3 px-4 rounded-xl bg-sky-400 hover:bg-sky-300 text-zinc-950 text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
           >
             <Send className="w-4 h-4" />
             Поделиться в Telegram
-          </a>
+          </button>
         </div>
       </div>
     </div>

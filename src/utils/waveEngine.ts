@@ -74,7 +74,7 @@ export function extractTasteSeeds(
     if (directSc) {
       scIdWeight.set(directSc, (scIdWeight.get(directSc) || 0) + 5);
     }
-    const tr = trackById.get(like.trackId);
+    const tr = trackById.get(like.trackId) || like.trackSnapshot;
     if (tr) {
       const scId = extractScTrackId(tr);
       if (scId) scIdWeight.set(scId, (scIdWeight.get(scId) || 0) + 5);
@@ -123,6 +123,11 @@ export function buildPersonalWaveQueue(
   const moodScores = new Map<string, number>();
   const artistScores = new Map<string, number>();
   const likedIds = new Set<string>();
+  const poolMap = new Map<string, Track>();
+
+  for (const t of allTracks) {
+    if (t?.id) poolMap.set(t.id, t);
+  }
 
   for (const g of preferredGenres) {
     genreScores.set(g, (genreScores.get(g) || 0) + 2);
@@ -130,6 +135,9 @@ export function buildPersonalWaveQueue(
 
   for (const like of likes) {
     likedIds.add(like.trackId);
+    if (like.trackSnapshot && like.trackSnapshot.id && !poolMap.has(like.trackSnapshot.id)) {
+      poolMap.set(like.trackSnapshot.id, like.trackSnapshot);
+    }
     genreScores.set(like.genre, (genreScores.get(like.genre) || 0) + 4);
     moodScores.set(like.mood, (moodScores.get(like.mood) || 0) + 2.5);
     artistScores.set(like.artist, (artistScores.get(like.artist) || 0) + 3);
@@ -140,7 +148,7 @@ export function buildPersonalWaveQueue(
     }
   }
 
-  const scored = allTracks
+  const scored = Array.from(poolMap.values())
     .filter(
       (t) =>
         t.audioUrl &&

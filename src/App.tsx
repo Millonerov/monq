@@ -45,7 +45,6 @@ import {
   Sparkles,
   Trash2,
   Trophy,
-  Upload,
   UserCircle2,
   Users,
   X,
@@ -53,11 +52,6 @@ import {
 import { AddToPlaylistModal } from './components/AddToPlaylistModal';
 import { CrossfadePanel } from './components/AudioFxPopover';
 import { BottomPlayerBar } from './components/BottomPlayerBar';
-import {
-  BulkImportOptions,
-  CreateMusicModal,
-  TrackCreateInput,
-} from './components/CreateMusicModal';
 import { CreatorModal } from './components/CreatorModal';
 import { CustomizationModal } from './components/CustomizationModal';
 import { DuoWaveModal } from './components/DuoWaveModal';
@@ -71,7 +65,6 @@ import { SplashLoader } from './components/SplashLoader';
 import { TelegramLinkModal } from './components/TelegramLinkModal';
 import { TrialDisclaimerModal } from './components/TrialDisclaimerModal';
 import { WaveStage } from './components/WaveStage';
-import { STARTER_TRACKS } from './data/catalog';
 import { auth, db } from './firebase';
 import {
   ACCENT_THEMES,
@@ -147,6 +140,11 @@ declare global {
           url: string,
           callback?: (status: 'paid' | 'cancelled' | 'failed' | 'pending') => void
         ) => void;
+        openTelegramLink?: (url: string) => void;
+        switchInlineQuery?: (
+          query: string,
+          choose_chat_types?: Array<'users' | 'bots' | 'groups' | 'channels'>
+        ) => void;
       };
     };
   }
@@ -195,9 +193,9 @@ function MonqWorkspace() {
     () => manualTgSession?.user ?? null
   );
   const [botUsername, setBotUsername] = useState<string>('');
+  const [supportsInline, setSupportsInline] = useState<boolean>(false);
 
   // Content Data
-  const [publicTracks, setPublicTracks] = useState<Track[]>([]);
   const [userTracks, setUserTracks] = useState<Track[]>([]);
   const [publicPlaylists, setPublicPlaylists] = useState<Playlist[]>([]);
   const [userPlaylists, setUserPlaylists] = useState<Playlist[]>([]);
@@ -210,6 +208,8 @@ function MonqWorkspace() {
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
   const [activeRoom, setActiveRoom] = useState<ListeningRoom | null>(null);
   const isRemoteRoomSyncRef = useRef(false);
+  const [pendingSharedTrack, setPendingSharedTrack] = useState<Track | null>(null);
+  const audioErrorStreakRef = useRef(0);
 
   // Dual-Deck Audio Player & Native Crossfade State
   const deck0Ref = useRef<HTMLAudioElement | null>(null);
@@ -300,7 +300,6 @@ function MonqWorkspace() {
   const [guestAccent, setGuestAccent] = useState<AccentPreset>('cyan');
 
   // Modals
-  const [createMusicOpen, setCreateMusicOpen] = useState(false);
   const [playlistModalOpen, setPlaylistModalOpen] = useState(false);
   const [editingPlaylist, setEditingPlaylist] = useState<Playlist | null>(null);
   const [gramModalMode, setGramModalMode] = useState<'subscription' | 'donate' | null>(null);
@@ -435,7 +434,14 @@ function MonqWorkspace() {
           })
           .catch(() => {});
       }
-      const startParam = tgApp.initDataUnsafe?.start_param || '';
+      const params = new URLSearchParams(window.location.search);
+      const startParam = (
+        tgApp.initDataUnsafe?.start_param ||
+        params.get('startapp') ||
+        params.get('tgWebAppStartParam') ||
+        ''
+      ).trim();
+
       if (startParam === 'plus') {
         setGramModalMode('subscription');
       } else if (startParam.startsWith('ref_')) {
@@ -448,19 +454,44 @@ function MonqWorkspace() {
             // ignore
           }
         }
+      } else if (startParam.startsWith('room_')) {
+        const roomFromTg = startParam.slice(5).trim();
+        if (/^[a-zA-Z0-9_-]{3,128}$/.test(roomFromTg)) {
+          setActiveRoomId(roomFromTg);
+          setDuoWaveOpen(true);
+        }
+      } else if (startParam.startsWith('trk_')) {
+        const token = startParam.slice(4).trim();
+        if (token) {
+          fetch(`/api/share/track/${encodeURIComponent(token)}`)
+            .then((r) => (r.ok ? parseJsonSafe<{ ok?: boolean; track?: Track }>(r) : null))
+            .then((parsed) => {
+              const shared = parsed?.ok ? parsed.data?.track : null;
+              if (shared && shared.audioUrl) {
+                setPendingSharedTrack(shared);
+              }
+            })
+            .catch(() => {});
+        }
       }
     }
 
     fetch('/api/telegram/config')
-      .then((r) => (r.ok ? parseJsonSafe<{ botUsername?: string }>(r) : null))
+      .then((r) =>
+        r.ok
+          ? parseJsonSafe<{ botUsername?: string; supportsInline?: boolean }>(r)
+          : null
+      )
       .then((parsed) => {
         const cfg = parsed?.ok ? parsed.data : null;
         if (cfg?.botUsername) setBotUsername(cfg.botUsername);
+        if (cfg?.supportsInline) setSupportsInline(true);
       })
       .catch(() => {});
 
     const params = new URLSearchParams(window.location.search);
-    const refParam = params.get('ref')?.trim() || '';
+    const urlStartParam = (params.get('startapp') || params.get('tgWebAppStartParam') || '').trim();
+    const refParam = params.get('ref')?.trim() || (urlStartParam.startsWith('ref_') ? urlStartParam.slice(4).trim() : '');
     if (refParam && /^[a-zA-Z0-9_-]{3,128}$/.test(refParam)) {
       setReferredByUid(refParam);
       try {
@@ -469,13 +500,29 @@ function MonqWorkspace() {
         // ignore
       }
     }
-    const roomParam = params.get('room');
+    const roomParam =
+      params.get('room') ||
+      (urlStartParam.startsWith('room_') ? urlStartParam.slice(5).trim() : '');
     if (roomParam && /^[a-zA-Z0-9_-]{3,128}$/.test(roomParam)) {
       setActiveRoomId(roomParam);
       setDuoWaveOpen(true);
     }
-    if (params.get('plus') === '1') {
+    if (params.get('plus') === '1' || urlStartParam === 'plus') {
       setGramModalMode('subscription');
+    }
+    if (!window.Telegram?.WebApp && urlStartParam.startsWith('trk_')) {
+      const token = urlStartParam.slice(4).trim();
+      if (token) {
+        fetch(`/api/share/track/${encodeURIComponent(token)}`)
+          .then((r) => (r.ok ? parseJsonSafe<{ ok?: boolean; track?: Track }>(r) : null))
+          .then((parsed) => {
+            const shared = parsed?.ok ? parsed.data?.track : null;
+            if (shared && shared.audioUrl) {
+              setPendingSharedTrack(shared);
+            }
+          })
+          .catch(() => {});
+      }
     }
 
     try {
@@ -546,12 +593,9 @@ function MonqWorkspace() {
 
   const loadPublicData = async () => {
     const localCat = readPublicCatalogLocal();
-    const cleanLocalTracks = localCat.tracks.filter((t) => isEligibleMusicTrack(t, false));
-    if (cleanLocalTracks.length > 0) setPublicTracks(cleanLocalTracks);
     if (localCat.playlists.length > 0) setPublicPlaylists(localCat.playlists);
     if (localCat.creatorStats.length > 0) setCreatorStats(localCat.creatorStats);
 
-    let nextTracks = cleanLocalTracks;
     let nextPlaylists = localCat.playlists;
     let nextStats = localCat.creatorStats;
 
@@ -559,15 +603,10 @@ function MonqWorkspace() {
       const res = await fetch('/api/catalog/public');
       if (res.ok) {
         const parsed = await parseJsonSafe<{
-          tracks?: Track[];
           playlists?: Playlist[];
           creatorStats?: CreatorStat[];
         }>(res);
         const data = parsed.ok && parsed.data ? parsed.data : {};
-        if (Array.isArray(data.tracks)) {
-          nextTracks = data.tracks.filter((t) => isEligibleMusicTrack(t, false));
-          setPublicTracks(nextTracks);
-        }
         if (Array.isArray(data.playlists)) {
           nextPlaylists = data.playlists;
           setPublicPlaylists(nextPlaylists);
@@ -577,7 +616,7 @@ function MonqWorkspace() {
           setCreatorStats(nextStats);
         }
         writePublicCatalogLocal({
-          tracks: nextTracks,
+          tracks: [],
           playlists: nextPlaylists,
           creatorStats: nextStats,
           updatedAt: Date.now(),
@@ -589,28 +628,13 @@ function MonqWorkspace() {
 
     // Non-blocking optional Firestore merge with strict 2s timeout
     try {
-      const [tracksSnap, plSnap, statsSnap] = await withTimeout(
+      const [plSnap, statsSnap] = await withTimeout(
         Promise.all([
-          getDocs(query(collection(db, 'tracks'), where('isPublic', '==', true), limit(80))),
           getDocs(query(collection(db, 'playlists'), where('isPublic', '==', true), limit(30))),
           getDocs(query(collection(db, 'creator_stats'), limit(30))),
         ]),
         2200
       );
-
-      const tMap = new Map<string, Track>();
-      nextTracks.forEach((t) => {
-        if (isEligibleMusicTrack(t, false)) tMap.set(t.id, t);
-      });
-      tracksSnap.docs.forEach((d) => {
-        const t = d.data() as Track;
-        if (isEligibleMusicTrack(t, false)) {
-          tMap.set(t.id, t);
-        } else if (authUser && t.ownerUid === authUser.uid) {
-          deleteDoc(d.ref).catch(() => {});
-        }
-      });
-      nextTracks = Array.from(tMap.values());
 
       const pMap = new Map<string, Playlist>();
       nextPlaylists.forEach((p) => pMap.set(p.id, p));
@@ -628,11 +652,10 @@ function MonqWorkspace() {
       });
       nextStats = Array.from(sMap.values());
 
-      setPublicTracks(nextTracks);
       setPublicPlaylists(nextPlaylists);
       setCreatorStats(nextStats);
       writePublicCatalogLocal({
-        tracks: nextTracks,
+        tracks: [],
         playlists: nextPlaylists,
         creatorStats: nextStats,
         updatedAt: Date.now(),
@@ -840,17 +863,16 @@ function MonqWorkspace() {
 
   const allTracks = useMemo(() => {
     const map = new Map<string, Track>();
-    STARTER_TRACKS.forEach((t) => {
-      if (isEligibleMusicTrack(t, false)) map.set(t.id, t);
-    });
-    publicTracks.forEach((t) => {
-      if (isEligibleMusicTrack(t, false)) map.set(t.id, t);
-    });
+    for (const l of likes) {
+      if (l.trackSnapshot && isEligibleMusicTrack(l.trackSnapshot, false)) {
+        map.set(l.trackSnapshot.id, l.trackSnapshot);
+      }
+    }
     userTracks.forEach((t) => {
       if (isEligibleMusicTrack(t, false)) map.set(t.id, t);
     });
     return Array.from(map.values());
-  }, [publicTracks, userTracks]);
+  }, [likes, userTracks]);
 
   const allPlaylists = useMemo(() => {
     const map = new Map<string, Playlist>();
@@ -860,12 +882,12 @@ function MonqWorkspace() {
   }, [publicPlaylists, userPlaylists]);
 
   useEffect(() => {
-    if (allTracks.length > 0 && !currentTrack) {
+    if (allTracks.length > 0 && !currentTrack && !pendingSharedTrack) {
       setQueue(allTracks);
       setCurrentTrack(allTracks[0]);
       setDuration(allTracks[0].durationSec || 180);
     }
-  }, [allTracks, currentTrack]);
+  }, [allTracks, currentTrack, pendingSharedTrack]);
 
   const publicCommunityPlaylists = useMemo(
     () => allPlaylists.filter((p) => p.isPublic),
@@ -906,7 +928,6 @@ function MonqWorkspace() {
   const [onlineSearchTracks, setOnlineSearchTracks] = useState<Track[]>([]);
   const [onlineSearching, setOnlineSearching] = useState(false);
   const [onlineSearchError, setOnlineSearchError] = useState('');
-  const [savingOnlineId, setSavingOnlineId] = useState<string | null>(null);
   const onlineSearchCacheRef = useRef<Map<string, Track[]>>(new Map());
   const onlineSearchAbortRef = useRef<AbortController | null>(null);
 
@@ -1133,17 +1154,41 @@ function MonqWorkspace() {
     return unsub;
   }, [currentTrack?.id]);
 
-  // Deep-link ?track=<id> once catalog loads
+  // Deep-link ?track=<id> once catalog loads or via /api/share/track/<token>
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const sharedTrackId = params.get('track');
     if (sharedTrackId) {
       const found = allTracks.find((t) => t.id === sharedTrackId);
-      if (found && currentTrack?.id !== found.id) {
-        setCurrentTrack(found);
+      if (found) {
+        setPendingSharedTrack(found);
+      } else if (!pendingSharedTrack) {
+        fetch(`/api/share/track/${encodeURIComponent(sharedTrackId)}`)
+          .then((r) => (r.ok ? parseJsonSafe<{ ok?: boolean; track?: Track }>(r) : null))
+          .then((parsed) => {
+            const shared = parsed?.ok ? parsed.data?.track : null;
+            if (shared && shared.audioUrl) setPendingSharedTrack(shared);
+          })
+          .catch(() => {});
       }
     }
   }, [allTracks]);
+
+  // Immediately play a track opened from a shared Telegram link inside Mini App
+  useEffect(() => {
+    if (!pendingSharedTrack) return;
+    const target = pendingSharedTrack;
+    setPendingSharedTrack(null);
+    warmAudioUrl(target.audioUrl);
+    setSearchQuery('');
+    setSelectedPlaylist(null);
+    setActiveSection('preferences');
+    setWaveModeActive(false);
+    setQueue((prev) => [target, ...prev.filter((t) => t.id !== target.id)]);
+    setCurrentTrack(target);
+    setDuration(target.durationSec || 180);
+    setIsPlaying(true);
+  }, [pendingSharedTrack]);
 
   // Real-time "Волна на двоих" Room Listener (Fast API Polling + Optional Firestore)
   useEffect(() => {
@@ -1348,14 +1393,28 @@ function MonqWorkspace() {
     if (standbyAudio) standbyAudio.currentTime = 0;
     setDeckFadeGains(activeIdx === 0 ? 1 : 0, activeIdx === 1 ? 1 : 0);
 
+    const safePlayAudio = (audio: HTMLAudioElement, trackTitle?: string) => {
+      audio.play().catch((err: unknown) => {
+        const name = (err as { name?: string })?.name;
+        if (name === 'AbortError') return;
+        if (name === 'NotAllowedError') {
+          setIsPlaying(false);
+          if (trackTitle) {
+            showToast(`Нажмите Play, чтобы включить «${trackTitle}»`);
+          }
+        }
+      });
+    };
+
     if (activeAudio.src !== resolvedUrl) {
       activeAudio.src = resolvedUrl;
+      activeAudio.preload = 'auto';
       activeAudio.load();
       setCurrentTime(0);
       setDuration(currentTrack.durationSec || 28);
     }
 
-    activeAudio.play().catch(() => {});
+    safePlayAudio(activeAudio, currentTrack.title);
   }, [currentTrack, isPlaying, hasListeningAccess]);
 
   // Continuous dual-deck pre-loader: warms Track 1 when idle & buffers Track 2 into standby <audio> while Track 1 plays
@@ -1533,7 +1592,11 @@ function MonqWorkspace() {
       if (hasListeningAccess) {
         incoming.currentTime = 0;
         crossfadePreloadedRef.current = { deckIdx: newIdx, url: resolvedUrl };
-        incoming.play().catch(() => {});
+        incoming.play().catch((err: unknown) => {
+          if ((err as { name?: string })?.name === 'NotAllowedError') {
+            setIsPlaying(false);
+          }
+        });
       }
     } else {
       if (incoming) {
@@ -1550,7 +1613,11 @@ function MonqWorkspace() {
         }
         outgoing.currentTime = 0;
         crossfadePreloadedRef.current = { deckIdx: oldIdx, url: resolvedUrl };
-        outgoing.play().catch(() => {});
+        outgoing.play().catch((err: unknown) => {
+          if ((err as { name?: string })?.name === 'NotAllowedError') {
+            setIsPlaying(false);
+          }
+        });
       }
     }
 
@@ -1584,11 +1651,13 @@ function MonqWorkspace() {
     }
     if (!guardListeningAccess()) return;
     if (!currentTrack) return;
+    audioErrorStreakRef.current = 0;
     const activeAudio = getActiveAudio();
     if (activeAudio) {
       const resolvedUrl = new URL(currentTrack.audioUrl, window.location.origin).href;
       if (activeAudio.src !== resolvedUrl) {
         activeAudio.src = resolvedUrl;
+        activeAudio.preload = 'auto';
         activeAudio.currentTime = 0;
       }
       crossfadePreloadedRef.current = { deckIdx: activeDeckRef.current, url: resolvedUrl };
@@ -1600,6 +1669,7 @@ function MonqWorkspace() {
 
   const playTrack = (track: Track, customQueue?: Track[]) => {
     if (!guardListeningAccess()) return;
+    audioErrorStreakRef.current = 0;
     if (customQueue) {
       setWaveModeActive(false);
       setQueue(customQueue);
@@ -2045,6 +2115,26 @@ function MonqWorkspace() {
     handleNext(true);
   };
 
+  const handleDeckPlaying = (deckIdx: 0 | 1) => {
+    if (deckIdx === activeDeckRef.current) {
+      audioErrorStreakRef.current = 0;
+    }
+  };
+
+  const handleDeckError = (deckIdx: 0 | 1) => {
+    if (deckIdx !== activeDeckRef.current || !isPlaying || !currentTrack) return;
+    audioErrorStreakRef.current += 1;
+    const pool = queue.length > 0 ? queue : waveRecommendations;
+    if (audioErrorStreakRef.current <= 2 && pool.length > 1) {
+      showToast(`Источник недоступен — переключаю после «${currentTrack.title}»`);
+      handleNext(true);
+      return;
+    }
+    audioErrorStreakRef.current = 0;
+    setIsPlaying(false);
+    showToast('Не удалось воспроизвести трек — попробуйте другой');
+  };
+
   const mediaActionsRef = useRef<{
     play: () => void;
     pause: () => void;
@@ -2224,14 +2314,16 @@ function MonqWorkspace() {
     if (already) {
       nextLikes = likes.filter((l) => l.trackId !== track.id);
       setLikes(nextLikes);
-      showToast('Убрано из Любимого');
+      showToast('Убрано из Избранного');
     } else {
+      const snapshot = sanitizeForStorage({ ...track, isPublic: false });
       const newLike: TrackLike = {
         trackId: track.id,
         genre: track.genre,
         mood: track.mood,
         artist: track.artist,
         createdAt: Date.now(),
+        trackSnapshot: snapshot,
       };
       nextLikes = [...likes, newLike];
       setLikes(nextLikes);
@@ -2244,12 +2336,12 @@ function MonqWorkspace() {
       waveNeedsRefreshRef.current = true;
       if (nextLikes.length < WAVE_REQUIRED_LIKES) {
         showToast(
-          `❤️ ${nextLikes.length}/${WAVE_REQUIRED_LIKES} — ещё ${WAVE_REQUIRED_LIKES - nextLikes.length} для точной Волны`
+          `❤️ В «Избранное» · ${nextLikes.length}/${WAVE_REQUIRED_LIKES} — ещё ${WAVE_REQUIRED_LIKES - nextLikes.length} для Волны`
         );
       } else if (likes.length < WAVE_REQUIRED_LIKES) {
-        showToast('Волна настроена под ваш вкус! Нажмите Play');
+        showToast('Добавлено в «Избранное» · Волна настроена! Нажмите Play');
       } else {
-        showToast('Добавлено в Любимое — волна обновилась');
+        showToast('Добавлено в плейлист «Избранное»');
       }
     }
 
@@ -2278,181 +2370,6 @@ function MonqWorkspace() {
         }).catch(() => {});
       }
     }
-  };
-
-  const handleCreateTrack = async (
-    trackInput: Omit<Track, 'id' | 'ownerUid' | 'creatorTelegram' | 'playsCount' | 'createdAt' | 'updatedAt'>,
-    targetPlaylistId: string
-  ) => {
-    if (!activeUid || !profile) {
-      setTelegramModalOpen(true);
-      return;
-    }
-    const trackId = `trk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const newTrack: Track = {
-      ...trackInput,
-      id: trackId,
-      ownerUid: activeUid,
-      creatorTelegram: profile.telegramHandle,
-      playsCount: 0,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-
-    const nextUserTracks = [newTrack, ...userTracks];
-    setUserTracks(nextUserTracks);
-    if (newTrack.isPublic) {
-      const nextPub = [newTrack, ...publicTracks];
-      setPublicTracks(nextPub);
-      writePublicCatalogLocal({
-        tracks: nextPub,
-        playlists: publicPlaylists,
-        creatorStats,
-        updatedAt: Date.now(),
-      });
-    }
-
-    let nextUserPlaylists = userPlaylists;
-    if (targetPlaylistId) {
-      const targetPl = userPlaylists.find((p) => p.id === targetPlaylistId);
-      if (targetPl) {
-        const nextIds = Array.from(new Set([...targetPl.trackIds, trackId])).slice(0, 100);
-        nextUserPlaylists = userPlaylists.map((p) =>
-          p.id === targetPl.id ? { ...p, trackIds: nextIds, updatedAt: Date.now() } : p
-        );
-        setUserPlaylists(nextUserPlaylists);
-      }
-    }
-
-    pushWorkspaceSync(activeUid, {
-      profile,
-      userTracks: nextUserTracks,
-      userPlaylists: nextUserPlaylists,
-      likes,
-      donations,
-      updatedAt: Date.now(),
-    });
-
-    if (authUser) {
-      setDoc(doc(db, 'tracks', trackId), {
-        ...newTrack,
-        ownerUid: authUser.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      }).catch(() => {});
-    }
-
-    playTrack(newTrack);
-    showToast(`Трек «${newTrack.title}» добавлен в Monq`);
-  };
-
-  const handleBulkImportTracks = async (
-    tracksInput: TrackCreateInput[],
-    options: BulkImportOptions
-  ): Promise<{ importedCount: number; playlistTitle?: string }> => {
-    if (!activeUid || !profile) {
-      throw new Error('Подключите профиль Telegram');
-    }
-    const itemsToSave = tracksInput.slice(0, 50);
-    if (itemsToSave.length === 0) {
-      throw new Error('Нет треков с готовым аудиопотоком');
-    }
-
-    const createdTracks: Track[] = [];
-    const tsPrefix = Date.now();
-
-    itemsToSave.forEach((input, idx) => {
-      const trackId = `trk_${tsPrefix}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
-      createdTracks.push({
-        ...input,
-        id: trackId,
-        ownerUid: activeUid,
-        creatorTelegram: profile.telegramHandle,
-        playsCount: 0,
-        createdAt: tsPrefix,
-        updatedAt: tsPrefix,
-      });
-    });
-
-    const newIds = createdTracks.map((t) => t.id);
-    let finalPlaylistTitle = options.newPlaylistTitle;
-    let updatedPlaylist: Playlist | null = null;
-    let createdPlaylist: Playlist | null = null;
-
-    if (options.targetPlaylistId) {
-      const existingPl = userPlaylists.find((p) => p.id === options.targetPlaylistId);
-      if (existingPl) {
-        const mergedIds = Array.from(new Set([...existingPl.trackIds, ...newIds])).slice(0, 100);
-        updatedPlaylist = { ...existingPl, trackIds: mergedIds, updatedAt: tsPrefix };
-        finalPlaylistTitle = existingPl.title;
-      }
-    }
-
-    if (!updatedPlaylist) {
-      const plId = `pl_${tsPrefix}_${Math.random().toString(36).slice(2, 6)}`;
-      const genreCounts = new Map<string, number>();
-      createdTracks.forEach((t) => {
-        genreCounts.set(t.genre, (genreCounts.get(t.genre) || 0) + 1);
-      });
-      const topGenre =
-        Array.from(genreCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] || 'Electronic';
-      const titleClean = (options.newPlaylistTitle || 'Моя библиотека').trim().slice(0, 120);
-      finalPlaylistTitle = titleClean;
-
-      createdPlaylist = {
-        id: plId,
-        ownerUid: activeUid,
-        ownerName: profile.displayName,
-        ownerTelegram: profile.telegramHandle,
-        title: titleClean,
-        description: `Массовый импорт (${createdTracks.length} трек.)`,
-        coverUrl: options.coverUrl,
-        primaryGenre: topGenre,
-        isPublic: options.isPublic,
-        trackIds: newIds.slice(0, 100),
-        totalDonatedStars: 0,
-        createdAt: tsPrefix,
-        updatedAt: tsPrefix,
-      };
-    }
-
-    const nextUserTracks = [...createdTracks, ...userTracks];
-    setUserTracks(nextUserTracks);
-    if (options.isPublic) {
-      setPublicTracks((prev) => [...createdTracks, ...prev]);
-    }
-
-    let nextUserPlaylists = userPlaylists;
-    if (updatedPlaylist) {
-      nextUserPlaylists = userPlaylists.map((p) =>
-        p.id === updatedPlaylist!.id ? updatedPlaylist! : p
-      );
-      setUserPlaylists(nextUserPlaylists);
-      if (selectedPlaylist?.id === updatedPlaylist.id) {
-        setSelectedPlaylist(updatedPlaylist);
-      }
-    } else if (createdPlaylist) {
-      nextUserPlaylists = [createdPlaylist, ...userPlaylists];
-      setUserPlaylists(nextUserPlaylists);
-      if (createdPlaylist.isPublic) {
-        setPublicPlaylists((prev) => [createdPlaylist!, ...prev]);
-      }
-    }
-
-    pushWorkspaceSync(activeUid, {
-      profile,
-      userTracks: nextUserTracks,
-      userPlaylists: nextUserPlaylists,
-      likes,
-      donations,
-      updatedAt: Date.now(),
-    });
-
-    if (createdTracks[0]) {
-      playTrack(createdTracks[0], createdTracks);
-    }
-    showToast(`Импортировано ${createdTracks.length} трек(ов) в «${finalPlaylistTitle}»`);
-    return { importedCount: createdTracks.length, playlistTitle: finalPlaylistTitle };
   };
 
   const handleSavePlaylist = async (
@@ -2583,13 +2500,27 @@ function MonqWorkspace() {
     const nextIds = exists
       ? pl.trackIds.filter((id) => id !== trackId)
       : [...pl.trackIds, trackId].slice(0, 100);
+
+    let nextUserTracks = userTracks;
+    if (!exists && !userTracks.some((t) => t.id === trackId)) {
+      const candidate =
+        (addToPlaylistTrack && addToPlaylistTrack.id === trackId ? addToPlaylistTrack : null) ||
+        onlineSearchTracks.find((t) => t.id === trackId) ||
+        queue.find((t) => t.id === trackId) ||
+        (currentTrack && currentTrack.id === trackId ? currentTrack : null);
+      if (candidate) {
+        nextUserTracks = [sanitizeForStorage({ ...candidate, isPublic: false }), ...userTracks].slice(0, 200);
+        setUserTracks(nextUserTracks);
+      }
+    }
+
     const nextUserPlaylists = userPlaylists.map((p) =>
       p.id === pl.id ? { ...p, trackIds: nextIds, updatedAt: Date.now() } : p
     );
     setUserPlaylists(nextUserPlaylists);
     pushWorkspaceSync(activeUid, {
       profile,
-      userTracks,
+      userTracks: nextUserTracks,
       userPlaylists: nextUserPlaylists,
       likes,
       donations,
@@ -3054,38 +2985,63 @@ function MonqWorkspace() {
   };
 
   const likedTrackSet = useMemo(() => new Set(likes.map((l) => l.trackId)), [likes]);
-  const likedTracksList = useMemo(
-    () => allTracks.filter((t) => likedTrackSet.has(t.id)),
-    [allTracks, likedTrackSet]
+  const likedTracksList = useMemo(() => {
+    const byId = new Map<string, Track>();
+    allTracks.forEach((t) => byId.set(t.id, t));
+    const list: Track[] = [];
+    const seen = new Set<string>();
+    for (let i = likes.length - 1; i >= 0; i--) {
+      const like = likes[i];
+      if (!like?.trackId || seen.has(like.trackId)) continue;
+      const resolved = byId.get(like.trackId) || like.trackSnapshot;
+      if (resolved && isEligibleMusicTrack(resolved, false)) {
+        seen.add(like.trackId);
+        list.push(resolved);
+      }
+    }
+    return list;
+  }, [allTracks, likes]);
+
+  const favoritesPlaylist = useMemo<Playlist>(
+    () => ({
+      id: 'monq_favorites',
+      ownerUid: activeUid || 'me',
+      ownerName: profile?.displayName || 'Мои треки',
+      ownerTelegram: profile?.telegramHandle || '@monq',
+      title: 'Избранное',
+      description: 'Лайкнутые треки из поиска и Волны',
+      coverUrl:
+        likedTracksList[0]?.coverUrl || '/assets/aistudio/Monq_Blue_Avatar_920ef078.jpg',
+      primaryGenre: likedTracksList[0]?.genre || 'Mix',
+      isPublic: false,
+      trackIds: likedTracksList.map((t) => t.id),
+    }),
+    [activeUid, profile?.displayName, profile?.telegramHandle, likedTracksList]
   );
 
   const selectedPlaylistTracks = useMemo(() => {
     if (!selectedPlaylist) return [];
+    if (selectedPlaylist.id === 'monq_favorites') return likedTracksList;
     const byId = new Map(allTracks.map((t) => [t.id, t]));
     return selectedPlaylist.trackIds
       .map((id) => byId.get(id))
       .filter((t): t is Track => Boolean(t));
-  }, [selectedPlaylist, allTracks]);
+  }, [selectedPlaylist, allTracks, likedTracksList]);
 
   const navItems: Array<{
-    id: NavSection | 'upload';
+    id: NavSection;
     label: string;
     icon: typeof Radio;
   }> = [
     { id: 'preferences', label: 'Предпочтения', icon: Radio },
     { id: 'for_you', label: 'Для вас', icon: Compass },
-    { id: 'upload', label: 'Загрузить трек', icon: Upload },
     { id: 'playlists', label: 'Плейлисты', icon: ListMusic },
     { id: 'settings', label: 'Настройки', icon: Settings },
   ];
 
-  const handleNavClick = (id: NavSection | 'upload') => {
+  const handleNavClick = (id: NavSection) => {
     setMobileMenuOpen(false);
     setSearchQuery('');
-    if (id === 'upload') {
-      setCreateMusicOpen(true);
-      return;
-    }
     setSelectedPlaylist(null);
     setActiveSection(id);
   };
@@ -3141,6 +3097,8 @@ function MonqWorkspace() {
         preload="auto"
         onTimeUpdate={() => handleDeckTimeUpdate(0)}
         onLoadedMetadata={() => handleDeckLoadedMetadata(0)}
+        onPlaying={() => handleDeckPlaying(0)}
+        onError={() => handleDeckError(0)}
         onEnded={() => handleDeckEnded(0)}
       />
       <audio
@@ -3148,6 +3106,8 @@ function MonqWorkspace() {
         preload="auto"
         onTimeUpdate={() => handleDeckTimeUpdate(1)}
         onLoadedMetadata={() => handleDeckLoadedMetadata(1)}
+        onPlaying={() => handleDeckPlaying(1)}
+        onError={() => handleDeckError(1)}
         onEnded={() => handleDeckEnded(1)}
       />
 
@@ -3187,29 +3147,30 @@ function MonqWorkspace() {
             : 'relative z-30 shrink-0'
         }
       >
-        <div className="pointer-events-auto px-3 sm:px-8 pt-3 sm:pt-3.5 pb-2 flex items-center justify-between gap-1.5 sm:gap-4 max-w-full">
+        <div className="pointer-events-auto px-2.5 sm:px-8 pt-3 sm:pt-3.5 pb-2 flex items-center justify-between gap-1.5 sm:gap-4 max-w-full overflow-x-hidden">
           {/* Left: Hamburger + Monq Logo (no glow) + Compact Avatar (no glow) */}
           <div className="flex items-center gap-1.5 sm:gap-3 shrink-0 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Открыть меню"
-              className="lg:hidden w-7 h-7 flex items-center justify-center rounded-lg text-zinc-200 hover:bg-white/10 shrink-0"
+              className="lg:hidden w-9 h-9 flex items-center justify-center rounded-xl text-zinc-200 hover:bg-white/10 shrink-0"
             >
-              <Menu className="w-4 h-4 sm:w-5 sm:h-5" />
+              <Menu className="w-5 h-5" />
             </button>
 
             <button
               type="button"
               onClick={() => handleNavClick('preferences')}
-              className="flex items-center gap-1.5 sm:gap-2 text-white hover:opacity-90 transition-opacity shrink-0"
+              aria-label="Monq — Волна"
+              className="flex items-center gap-2 text-white hover:opacity-90 transition-opacity shrink-0"
             >
               <img
                 src="/assets/aistudio/Monq_Blue_Avatar_920ef078.jpg"
                 alt="Monq"
-                className="w-7 h-7 sm:w-8 sm:h-8 rounded-full object-cover shrink-0"
+                className="w-9 h-9 sm:w-8 sm:h-8 rounded-full object-cover shrink-0"
               />
-              <span className="font-display text-xs sm:text-lg tracking-normal">Monq</span>
+              <span className="hidden min-[430px]:inline font-display text-base sm:text-lg tracking-normal">Monq</span>
             </button>
 
             <button
@@ -3229,7 +3190,7 @@ function MonqWorkspace() {
                     ? `Telegram подключён: ${detectedTgUser.first_name}${detectedTgUser.username ? ` (@${detectedTgUser.username})` : ''}`
                     : 'Профиль и настройки Monq'
               }
-              className="w-7 h-7 sm:w-8 sm:h-8 rounded-full overflow-hidden border border-white/20 bg-black flex items-center justify-center hover:border-white/40 transition-colors shrink-0 sm:ml-1"
+              className="w-9 h-9 sm:w-8 sm:h-8 rounded-full overflow-hidden border border-white/20 bg-black flex items-center justify-center hover:border-white/40 transition-colors shrink-0 sm:ml-1"
             >
               {profile?.avatarUrl || detectedTgUser?.photo_url ? (
                 <img
@@ -3238,11 +3199,11 @@ function MonqWorkspace() {
                   className="w-full h-full object-cover"
                 />
               ) : profile || detectedTgUser ? (
-                <span className="text-[10px] sm:text-xs font-bold text-zinc-200">
+                <span className="text-xs font-bold text-zinc-200">
                   {(profile?.displayName || detectedTgUser?.first_name || 'M').slice(0, 1).toUpperCase()}
                 </span>
               ) : (
-                <UserCircle2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-zinc-300" />
+                <UserCircle2 className="w-4 h-4 text-zinc-300" />
               )}
             </button>
           </div>
@@ -3253,7 +3214,6 @@ function MonqWorkspace() {
               {navItems.map((item) => {
                 const Icon = item.icon;
                 const isActive =
-                  item.id !== 'upload' &&
                   activeSection === item.id &&
                   !searchResults &&
                   !selectedPlaylist;
@@ -3323,35 +3283,20 @@ function MonqWorkspace() {
           </div>
 
           {/* Right: Mobile Quick Icons + Search & Monq Plus (Zero Glows) */}
-          <div className="flex items-center gap-1 sm:gap-2.5 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0 min-w-0">
             {isWaveScreen && (
-              <div className="lg:hidden flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => setOpenDroplet((prev) => (prev === 'duo' ? null : 'duo'))}
-                  aria-label="Волна на двоих"
-                  className={`relative w-7 h-7 rounded-full flex items-center justify-center transition-colors ${
-                    openDroplet === 'duo'
-                      ? 'bg-sky-400 text-zinc-950'
-                      : 'bg-white/[0.08] text-zinc-200'
-                  }`}
-                >
-                  <Users className="w-3.5 h-3.5" />
-                  {activeRoom && (
-                    <span className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                  )}
-                </button>
+              <div className="lg:hidden flex items-center">
                 <button
                   type="button"
                   onClick={() => setOpenDroplet((prev) => (prev === 'chart' ? null : 'chart'))}
                   aria-label="Чарт авторов недели"
-                  className={`w-7 h-7 rounded-full flex items-center justify-center transition-colors ${
+                  className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors ${
                     openDroplet === 'chart'
                       ? 'bg-amber-400 text-zinc-950'
                       : 'bg-white/[0.08] text-zinc-200'
                   }`}
                 >
-                  <Trophy className="w-3.5 h-3.5" />
+                  <Trophy className="w-4 h-4" />
                 </button>
               </div>
             )}
@@ -3368,16 +3313,16 @@ function MonqWorkspace() {
                 }
               }}
               aria-label="Поиск музыки и плейлистов"
-              className={`sm:hidden w-7 h-7 rounded-full flex items-center justify-center transition-colors ${
+              className={`sm:hidden w-9 h-9 rounded-full flex items-center justify-center transition-colors shrink-0 ${
                 mobileSearchOpen || searchQuery.trim().length > 0
                   ? 'bg-white text-zinc-950'
                   : 'bg-white/[0.08] text-zinc-200 hover:bg-white/[0.16]'
               }`}
             >
               {mobileSearchOpen || searchQuery.trim().length > 0 ? (
-                <X className="w-3.5 h-3.5" />
+                <X className="w-4 h-4" />
               ) : (
-                <Search className="w-3.5 h-3.5" />
+                <Search className="w-4 h-4" />
               )}
             </button>
 
@@ -3411,9 +3356,16 @@ function MonqWorkspace() {
                 setDonateTargetPlaylist(null);
                 setGramModalMode('subscription');
               }}
-              className="px-2.5 sm:px-4 py-1 sm:py-1.5 rounded-full bg-white text-zinc-950 hover:bg-zinc-200 text-[9px] sm:text-xs tracking-normal transition-colors whitespace-nowrap"
+              className="h-9 sm:h-auto px-3 sm:px-4 sm:py-1.5 rounded-full bg-white text-zinc-950 hover:bg-zinc-200 text-[11px] sm:text-xs font-semibold tracking-normal transition-colors whitespace-nowrap shrink-0"
             >
-              {hasPlusAccess ? 'Plus · Активен' : 'Monq Plus'}
+              {hasPlusAccess ? (
+                <>
+                  <span className="sm:hidden">Plus ✓</span>
+                  <span className="hidden sm:inline">Plus · Активен</span>
+                </>
+              ) : (
+                'Monq Plus'
+              )}
             </button>
           </div>
         </div>
@@ -3524,7 +3476,6 @@ function MonqWorkspace() {
                   {navItems.map((item) => {
                     const Icon = item.icon;
                     const isActive =
-                      item.id !== 'upload' &&
                       activeSection === item.id &&
                       !searchResults &&
                       !selectedPlaylist;
@@ -3676,8 +3627,6 @@ function MonqWorkspace() {
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-1">
                       {onlineSearchTracks.map((track) => {
                         const active = currentTrack?.id === track.id;
-                        const alreadySaved = userTracks.some((u) => u.audioUrl === track.audioUrl);
-                        const isSavingThis = savingOnlineId === track.id;
                         const trackLiked = likedTrackSet.has(track.id);
                         return (
                           <div
@@ -3728,8 +3677,8 @@ function MonqWorkspace() {
                               <button
                                 type="button"
                                 onClick={() => void handleToggleLike(track)}
-                                aria-label={trackLiked ? 'Убрать из Любимого' : 'Нравится для Волны'}
-                                title={trackLiked ? 'Убрать из Любимого' : 'Лайкнуть для Волны'}
+                                aria-label={trackLiked ? 'Убрать из Избранного' : 'В Избранное и для Волны'}
+                                title={trackLiked ? 'Убрать из Избранного' : 'В Избранное'}
                                 className={`p-1.5 rounded-lg transition-colors ${
                                   trackLiked
                                     ? 'bg-rose-500/20 text-rose-400'
@@ -3740,45 +3689,12 @@ function MonqWorkspace() {
                               </button>
                               <button
                                 type="button"
-                                disabled={alreadySaved || isSavingThis}
-                                onClick={async () => {
-                                  setSavingOnlineId(track.id);
-                                  try {
-                                    await handleCreateTrack(
-                                      {
-                                        title: track.title,
-                                        artist: track.artist,
-                                        genre: track.genre,
-                                        mood: track.mood,
-                                        bpm: track.bpm,
-                                        durationSec: track.durationSec,
-                                        coverUrl: track.coverUrl,
-                                        audioUrl: track.audioUrl,
-                                        sourceType: track.sourceType,
-                                        isPublic: true,
-                                      },
-                                      ''
-                                    );
-                                    showToast(`Трек «${track.title}» добавлен в вашу библиотеку`);
-                                  } finally {
-                                    setSavingOnlineId(null);
-                                  }
-                                }}
-                                aria-label="Добавить в библиотеку"
-                                className={`px-2.5 py-1 rounded-lg text-[11px] transition-colors flex items-center gap-1 ${
-                                  alreadySaved
-                                    ? 'bg-emerald-500/15 text-emerald-300'
-                                    : 'bg-white/10 hover:bg-white/20 text-zinc-100'
-                                }`}
+                                onClick={() => setAddToPlaylistTrack(track)}
+                                aria-label="Добавить в плейлист"
+                                className="px-2.5 py-1 rounded-lg text-[11px] bg-white/10 hover:bg-white/20 text-zinc-100 transition-colors flex items-center gap-1"
                               >
-                                {isSavingThis ? (
-                                  <Loader2 className="w-3 h-3 animate-spin" />
-                                ) : alreadySaved ? (
-                                  <Check className="w-3 h-3" />
-                                ) : (
-                                  <Plus className="w-3 h-3" />
-                                )}
-                                <span>{alreadySaved ? 'Добавлен' : 'В треки'}</span>
+                                <Plus className="w-3 h-3" />
+                                <span>В плейлист</span>
                               </button>
                               <span className="font-mono-nums text-xs text-zinc-500">
                                 {formatTime(track.durationSec)}
@@ -3862,7 +3778,7 @@ function MonqWorkspace() {
                         </button>
                       )}
 
-                      {activeUid && selectedPlaylist.ownerUid === activeUid && (
+                      {selectedPlaylist.id !== 'monq_favorites' && activeUid && selectedPlaylist.ownerUid === activeUid && (
                         <>
                           <button
                             type="button"
@@ -3959,7 +3875,6 @@ function MonqWorkspace() {
                   }}
                   onOpenShare={(t) => setShareTrack(t)}
                   onOpenDuoWave={() => setDuoWaveOpen(true)}
-                  onOpenUpload={() => setCreateMusicOpen(true)}
                   onSendReaction={handleSendRoomReaction}
                   onAddComment={handleAddTrackComment}
                 />
@@ -3978,20 +3893,15 @@ function MonqWorkspace() {
                 <div className="space-y-4">
                   <div className="flex items-center justify-between gap-4">
                     <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">Для вас</h1>
-                    <button
-                      type="button"
-                      onClick={() => setCreateMusicOpen(true)}
-                      className={`px-4 py-2 rounded-full text-xs font-semibold flex items-center gap-1.5 ${accent.button}`}
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      Загрузить трек
-                    </button>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                     <button
                       type="button"
-                      onClick={() => setActiveSection('playlists')}
+                      onClick={() => {
+                        setSelectedPlaylist(favoritesPlaylist);
+                        setActiveSection('playlists');
+                      }}
                       className="flex items-center gap-3.5 p-3 rounded-2xl bg-white/[0.05] hover:bg-white/[0.08] transition-colors text-left"
                     >
                       <div className="w-12 h-12 rounded-xl bg-gradient-to-br from-rose-500 to-rose-600 flex items-center justify-center shrink-0">
@@ -3999,7 +3909,7 @@ function MonqWorkspace() {
                       </div>
                       <div className="min-w-0">
                         <p className="text-sm font-semibold text-white flex items-center gap-1">
-                          Мне нравится <ChevronRight className="w-3.5 h-3.5 text-zinc-400" />
+                          Избранное <ChevronRight className="w-3.5 h-3.5 text-zinc-400" />
                         </p>
                         <p className="text-xs text-zinc-400">{likedTracksList.length} треков</p>
                       </div>
@@ -4042,23 +3952,23 @@ function MonqWorkspace() {
                   </div>
                 </div>
 
-                {/* "Премьера" 2-Column Compact Track Grid */}
+                {/* "Ваши треки" 2-Column Compact Track Grid */}
                 <section className="space-y-3">
                   <div>
                     <h2 className="text-lg font-bold text-white flex items-center gap-1">
-                      Премьера <ChevronRight className="w-4 h-4 text-zinc-500" />
+                      Ваши треки <ChevronRight className="w-4 h-4 text-zinc-500" />
                     </h2>
-                    <p className="text-xs text-zinc-400">Лучшие треки для вас и свежие загрузки</p>
+                    <p className="text-xs text-zinc-400">Лайкнутые треки и треки из ваших плейлистов</p>
                   </div>
                   {allTracks.length === 0 ? (
                     <div className="p-5 rounded-2xl bg-white/[0.03] text-xs text-zinc-400 flex items-center justify-between gap-4">
-                      <span>Пока нет загруженных треков — станьте первым автором в Monq.</span>
+                      <span>Найдите любимые треки через поиск — они сразу появятся здесь и в Избранном.</span>
                       <button
                         type="button"
-                        onClick={() => setCreateMusicOpen(true)}
+                        onClick={focusSearchForLikes}
                         className="px-3.5 py-1.5 rounded-full bg-white text-zinc-950 font-semibold shrink-0"
                       >
-                        Загрузить
+                        Найти музыку
                       </button>
                     </div>
                   ) : (
@@ -4144,12 +4054,12 @@ function MonqWorkspace() {
                   </p>
                 </div>
 
-                {/* Мне нравится (2-Col Yandex Music Style) */}
+                {/* Мне нравится / Избранное (2-Col Yandex Music Style) */}
                 <section className="space-y-3">
                   <div className="flex items-center justify-between">
                     <h2 className="text-lg font-bold text-white flex items-center gap-1.5">
                       <Heart className="w-4 h-4 text-rose-500 fill-current" />
-                      Мне нравится
+                      Избранное
                       <span className="text-xs font-normal text-zinc-400 ml-1">
                         {likedTracksList.length}
                       </span>
@@ -4158,7 +4068,7 @@ function MonqWorkspace() {
 
                   {likedTracksList.length === 0 ? (
                     <div className="p-5 rounded-2xl bg-white/[0.03] text-xs text-zinc-400">
-                      Лайкайте треки сердечком — они появятся здесь и настроят волну «Это я буду слушать».
+                      Лайкайте треки сердечком — они сразу попадут в плейлист «Избранное» и настроят волну «Это я буду слушать».
                     </div>
                   ) : (
                     <TwoColTrackGrid
@@ -4176,7 +4086,7 @@ function MonqWorkspace() {
                   )}
                 </section>
 
-                {/* Мои плейлисты (Exact Yandex Music + Square + User Playlists) */}
+                {/* Мои плейлисты (Exact Yandex Music + Square + Избранное + User Playlists) */}
                 <section className="space-y-3">
                   <h2 className="text-lg font-bold text-white">Мои плейлисты</h2>
                   <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
@@ -4193,6 +4103,13 @@ function MonqWorkspace() {
                       </div>
                       <p className="text-xs font-semibold text-zinc-200 truncate">Новый плейлист</p>
                     </button>
+
+                    <div className="space-y-1.5">
+                      <SquarePlaylistCard
+                        playlist={favoritesPlaylist}
+                        onOpen={() => setSelectedPlaylist(favoritesPlaylist)}
+                      />
+                    </div>
 
                     {userPlaylists.map((pl) => (
                       <div key={pl.id} className="space-y-1.5">
@@ -4367,11 +4284,14 @@ function MonqWorkspace() {
                           <button
                             type="button"
                             onClick={() => {
-                              const shareUrl = `${window.location.origin}/?ref=${encodeURIComponent(activeUid)}`;
+                              const effectiveBot = (botUsername || 'MonqMusic_bot').replace(/^@/, '');
+                              const shareUrl = `https://t.me/${effectiveBot}?startapp=${encodeURIComponent(
+                                `ref_${activeUid}`
+                              )}`;
                               navigator.clipboard?.writeText(shareUrl).catch(() => {});
                               setReferralCopied(true);
                               setTimeout(() => setReferralCopied(false), 2000);
-                              showToast('Реферальная ссылка скопирована');
+                              showToast('Ссылка для Telegram скопирована');
                             }}
                             className="px-3.5 py-2 rounded-full bg-white/10 hover:bg-white/15 text-xs font-medium text-zinc-100 flex items-center gap-1.5 transition-colors"
                           >
@@ -4383,19 +4303,55 @@ function MonqWorkspace() {
                             {referralCopied ? 'Ссылка скопирована' : 'Скопировать ссылку'}
                           </button>
 
-                          <a
-                            href={`https://t.me/share/url?url=${encodeURIComponent(
-                              `${window.location.origin}/?ref=${activeUid}`
-                            )}&text=${encodeURIComponent(
-                              'Слушай музыку без цензуры в Monq Music — 7 дней бесплатно!'
-                            )}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const effectiveBot = (botUsername || 'MonqMusic_bot').replace(/^@/, '');
+                              const refParam = `ref_${activeUid}`;
+                              const tgLink = `https://t.me/${effectiveBot}?startapp=${encodeURIComponent(
+                                refParam
+                              )}`;
+                              const tgApp = window.Telegram?.WebApp;
+
+                              if (
+                                tgApp &&
+                                supportsInline &&
+                                typeof tgApp.switchInlineQuery === 'function'
+                              ) {
+                                tgApp.switchInlineQuery(refParam, ['users', 'groups', 'channels']);
+                                return;
+                              }
+
+                              if (profile?.telegramId || detectedTgUser?.id || activeUid.startsWith('tg_')) {
+                                fetch('/api/share/send-card', {
+                                  method: 'POST',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({
+                                    kind: 'service',
+                                    uid: activeUid,
+                                    telegramId:
+                                      profile?.telegramId ||
+                                      (detectedTgUser?.id ? String(detectedTgUser.id) : undefined),
+                                  }),
+                                }).catch(() => {});
+                              }
+
+                              const shareHref = `https://t.me/share/url?url=${encodeURIComponent(
+                                tgLink
+                              )}&text=${encodeURIComponent(
+                                '🎧 Слушай музыку без цензуры в Monq Music — 7 дней бесплатно!'
+                              )}`;
+                              if (tgApp && typeof tgApp.openTelegramLink === 'function') {
+                                tgApp.openTelegramLink(shareHref);
+                              } else {
+                                window.open(shareHref, '_blank', 'noopener,noreferrer');
+                              }
+                            }}
                             className={`px-3.5 py-2 rounded-full text-xs font-semibold flex items-center gap-1.5 ${accent.button}`}
                           >
                             <Send className="w-3.5 h-3.5" />
                             Отправить в Telegram
-                          </a>
+                          </button>
                         </div>
                       </div>
                     )}
@@ -4672,65 +4628,29 @@ function MonqWorkspace() {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-                  <div className="space-y-3">
-                    <div className="flex items-center justify-between">
-                      <h3 className="text-sm font-semibold text-white">
-                        Мои загруженные треки ({userTracks.length})
-                      </h3>
-                      <button
-                        type="button"
-                        onClick={() => setCreateMusicOpen(true)}
-                        className="text-xs font-medium text-sky-400 hover:text-sky-300 inline-flex items-center gap-1"
-                      >
-                        <Upload className="w-3.5 h-3.5" />
-                        Загрузить
-                      </button>
+                <div className="space-y-3">
+                  <h3 className="text-sm font-semibold text-white">
+                    История донатов в Звёздах ({donations.length})
+                  </h3>
+                  {donations.length === 0 ? (
+                    <div className="p-4 rounded-xl bg-white/[0.03] text-xs text-zinc-500 flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                      Все отправленные и полученные донаты авторам фиксируются здесь.
                     </div>
-                    {userTracks.length === 0 ? (
-                      <p className="text-xs text-zinc-500 p-4 rounded-xl bg-white/[0.03]">
-                        Загрузите свой аудиофайл или импортируйте трек по ссылке с YouTube.
-                      </p>
-                    ) : (
-                      <TwoColTrackGrid
-                        tracks={userTracks}
-                        currentTrackId={currentTrack?.id}
-                        isPlaying={isPlaying}
-                        likedSet={likedTrackSet}
-                        onPlay={(t) => playTrack(t, userTracks)}
-                        onWarm={(t) => warmAudioUrl(t.audioUrl)}
-                        onToggleLike={handleToggleLike}
-                        onDonate={(t) => {
-                          void openDonationModal({ track: t });
-                        }}
-                      />
-                    )}
-                  </div>
-
-                  <div className="space-y-3">
-                    <h3 className="text-sm font-semibold text-white">
-                      История донатов в Звёздах ({donations.length})
-                    </h3>
-                    {donations.length === 0 ? (
-                      <div className="p-4 rounded-xl bg-white/[0.03] text-xs text-zinc-500 flex items-center gap-2">
-                        <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
-                        Все отправленные и полученные донаты авторам фиксируются здесь.
-                      </div>
-                    ) : (
-                      <div className="divide-y divide-white/5 rounded-xl bg-white/[0.03]">
-                        {donations.map((d) => (
-                          <div key={d.id} className="px-4 py-2.5 flex items-center justify-between text-xs">
-                            <span className="text-zinc-200 truncate pr-3">
-                              {d.fromTelegram} → {d.toTelegram} · {d.trackTitle}
-                            </span>
-                            <span className="font-mono-nums font-semibold text-amber-300 shrink-0">
-                              {d.amountStars ?? d.amountGram ?? 0} зв.
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
+                  ) : (
+                    <div className="divide-y divide-white/5 rounded-xl bg-white/[0.03]">
+                      {donations.map((d) => (
+                        <div key={d.id} className="px-4 py-2.5 flex items-center justify-between text-xs">
+                          <span className="text-zinc-200 truncate pr-3">
+                            {d.fromTelegram} → {d.toTelegram} · {d.trackTitle}
+                          </span>
+                          <span className="font-mono-nums font-semibold text-amber-300 shrink-0">
+                            {d.amountStars ?? d.amountGram ?? 0} зв.
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </motion.div>
             )}
@@ -4767,19 +4687,6 @@ function MonqWorkspace() {
       </div>
 
       {/* Modals */}
-      <CreateMusicModal
-        isOpen={createMusicOpen}
-        onClose={() => setCreateMusicOpen(false)}
-        userPlaylists={userPlaylists}
-        accentPreset={activeAccent}
-        isAuthenticated={Boolean(activeUid)}
-        onRequireAuth={() => {
-          setCreateMusicOpen(false);
-          setTelegramModalOpen(true);
-        }}
-        onCreateTrack={handleCreateTrack}
-        onBulkImportTracks={handleBulkImportTracks}
-      />
 
       <PlaylistModal
         isOpen={playlistModalOpen}
@@ -4900,6 +4807,10 @@ function MonqWorkspace() {
         onClose={() => setDuoWaveOpen(false)}
         activeRoom={activeRoom}
         currentTrack={currentTrack}
+        botUsername={botUsername}
+        supportsInline={supportsInline}
+        userUid={activeUid}
+        telegramId={profile?.telegramId || (detectedTgUser?.id ? String(detectedTgUser.id) : undefined)}
         isAuthenticated={Boolean(activeUid)}
         subscriptionActive={hasPlusAccess}
         onRequireAuth={() => {
@@ -4921,7 +4832,15 @@ function MonqWorkspace() {
         onSendReaction={handleSendRoomReaction}
       />
 
-      <ShareCardModal track={shareTrack} onClose={() => setShareTrack(null)} />
+      <ShareCardModal
+        track={shareTrack}
+        botUsername={botUsername}
+        supportsInline={supportsInline}
+        userUid={activeUid}
+        telegramId={profile?.telegramId || (detectedTgUser?.id ? String(detectedTgUser.id) : undefined)}
+        onNotify={showToast}
+        onClose={() => setShareTrack(null)}
+      />
 
       <TrialDisclaimerModal
         isOpen={trialDisclaimerOpen}
