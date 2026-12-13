@@ -63,6 +63,7 @@ import { PlaylistModal } from './components/PlaylistModal';
 import { ShareCardModal } from './components/ShareCardModal';
 import { SplashLoader } from './components/SplashLoader';
 import { TelegramLinkModal } from './components/TelegramLinkModal';
+import { TrialCountdown } from './components/TrialCountdown';
 import { TrialDisclaimerModal } from './components/TrialDisclaimerModal';
 import { WaveStage } from './components/WaveStage';
 import { auth, db } from './firebase';
@@ -87,6 +88,7 @@ import {
 import {
   AccountWorkspace,
   getOrCreateAutoWebUid,
+  getOrCreateFirstSeenForUid,
   ManualTelegramSession,
   readAccountWorkspaceLocal,
   readPublicCatalogLocal,
@@ -94,6 +96,7 @@ import {
   readTrackCommentsLocal,
   runOneTimeCleanCatalogMigration,
   sanitizeForStorage,
+  syncEarlierFirstSeenForUid,
   withTimeout,
   writeAccountWorkspaceLocal,
   writePublicCatalogLocal,
@@ -151,9 +154,8 @@ declare global {
 }
 
 const TRIAL_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
-const FIRST_SEEN_STORAGE_KEY = 'monq_first_seen_at';
 const DISCLAIMER_SEEN_STORAGE_KEY = 'monq_trial_disclaimer_v1';
-const PROMO_RECEIPT_STORAGE_KEY = 'monq_promo_receipt_v1';
+const PROMO_RECEIPT_UID_PREFIX = 'monq_promo_receipt_v2:';
 const REFERRED_BY_STORAGE_KEY = 'monq_referred_by_uid';
 
 function parseCreatedAtMs(value: unknown): number | null {
@@ -317,17 +319,8 @@ function MonqWorkspace() {
   const [trialDisclaimerOpen, setTrialDisclaimerOpen] = useState(false);
   const [tgTrialStartedAt, setTgTrialStartedAt] = useState<number | null>(null);
   const [tgSubscriptionActive, setTgSubscriptionActive] = useState(false);
-  const [localFirstSeenAt] = useState<number>(() => {
-    try {
-      const saved = Number(localStorage.getItem(FIRST_SEEN_STORAGE_KEY) || 0);
-      if (Number.isFinite(saved) && saved > 0) return saved;
-      const now = Date.now();
-      localStorage.setItem(FIRST_SEEN_STORAGE_KEY, String(now));
-      return now;
-    } catch {
-      return Date.now();
-    }
-  });
+  const [tgLifetimePlus, setTgLifetimePlus] = useState(false);
+  const [paidPlusUntil, setPaidPlusUntil] = useState<number>(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [referredByUid, setReferredByUid] = useState<string>(() => {
     try {
@@ -403,6 +396,8 @@ function MonqWorkspace() {
             user?: TelegramWebAppUser;
             firstSeenAt?: number;
             subscriptionActive?: boolean;
+            lifetimePlus?: boolean;
+            paidPlusUntil?: number;
             starsPlusUntil?: number;
             availableDonationStars?: number;
             bonusPlusUntil?: number;
@@ -412,10 +407,16 @@ function MonqWorkspace() {
             const data = parsed?.ok ? parsed.data : null;
             if (data?.valid && data.user) {
               setDetectedTgUser(data.user);
-              if (typeof data.firstSeenAt === 'number') {
+              if (typeof data.firstSeenAt === 'number' && data.firstSeenAt > 0) {
                 setTgTrialStartedAt(data.firstSeenAt);
+                syncEarlierFirstSeenForUid(`tg_${data.user.id}`, data.firstSeenAt);
               }
-              if (data.subscriptionActive === true) {
+              if (data.lifetimePlus === true) {
+                setTgLifetimePlus(true);
+                setTgSubscriptionActive(true);
+              }
+              if (typeof data.paidPlusUntil === 'number' && data.paidPlusUntil > Date.now()) {
+                setPaidPlusUntil((prev) => Math.max(prev, data.paidPlusUntil || 0));
                 setTgSubscriptionActive(true);
               }
               if (typeof data.starsPlusUntil === 'number' && data.starsPlusUntil > 0) {
@@ -523,31 +524,6 @@ function MonqWorkspace() {
           })
           .catch(() => {});
       }
-    }
-
-    try {
-      const savedReceiptRaw = localStorage.getItem(PROMO_RECEIPT_STORAGE_KEY);
-      if (savedReceiptRaw) {
-        const parsed = JSON.parse(savedReceiptRaw) as { txHash?: string; signature?: string };
-        if (parsed?.txHash && parsed?.signature) {
-          fetch('/api/promo/verify-receipt', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ txHash: parsed.txHash, signature: parsed.signature }),
-          })
-            .then((r) => (r.ok ? parseJsonSafe<{ valid?: boolean }>(r) : null))
-            .then((resParsed) => {
-              const data = resParsed?.ok ? resParsed.data : null;
-              if (data?.valid) {
-                setTgSubscriptionActive(true);
-                setPromoLifetimeReceipt(parsed.txHash!);
-              }
-            })
-            .catch(() => {});
-        }
-      }
-    } catch {
-      // ignore storage errors
     }
   }, []);
 
@@ -677,6 +653,19 @@ function MonqWorkspace() {
     const uid = activeUid;
     let cancelled = false;
 
+    // Reset account-scoped subscription/trial state on account switch so one account never leaks into another
+    setTgSubscriptionActive(false);
+    setTgLifetimePlus(false);
+    setPaidPlusUntil(0);
+    setStarsPlusUntil(0);
+    setBonusPlusUntil(0);
+    setCreatorAvailableStars(0);
+    setReferralCreditsCount(0);
+    setPromoLifetimeReceipt(null);
+    setTgTrialStartedAt(null);
+
+    const uidFirstSeenAt = getOrCreateFirstSeenForUid(uid);
+
     const buildProfileFromIdentity = (): UserProfile => {
       const tgUser = detectedTgUser || manualTgSession?.user || null;
       const rawUsername = tgUser
@@ -700,7 +689,9 @@ function MonqWorkspace() {
         displayName,
         ...(avatarUrl ? { avatarUrl } : {}),
         starsBalance: 0,
-        subscriptionActive: Boolean(tgSubscriptionActive || promoLifetimeReceipt),
+        subscriptionActive: false,
+        lifetimePlus: false,
+        paidPlusUntil: 0,
         subscriptionPlanStars: 99,
         customWallpaperUrl: guestWallpaper || '',
         savedWallpapers: guestSavedWallpapers,
@@ -708,13 +699,17 @@ function MonqWorkspace() {
         wallpaperDim: guestDim,
         accentPreset: guestAccent,
         likedGenres: [],
-        createdAt: tgTrialStartedAt || localFirstSeenAt || Date.now(),
+        createdAt: uidFirstSeenAt,
         updatedAt: Date.now(),
       };
     };
 
     // 1. Instant 0ms load from local account store
     const localWs = readAccountWorkspaceLocal(uid);
+    const localPaidUntil = Number(localWs?.profile?.paidPlusUntil || 0);
+    const localHasValidSub = Boolean(
+      localWs?.profile?.lifetimePlus || localPaidUntil > Date.now()
+    );
     let workingProfile: UserProfile = localWs?.profile
       ? {
           ...localWs.profile,
@@ -728,9 +723,16 @@ function MonqWorkspace() {
           ...(detectedTgUser?.photo_url && !localWs.profile.avatarUrl
             ? { avatarUrl: detectedTgUser.photo_url }
             : {}),
-          ...(tgSubscriptionActive || promoLifetimeReceipt ? { subscriptionActive: true } : {}),
+          subscriptionActive: localHasValidSub,
+          lifetimePlus: Boolean(localWs.profile.lifetimePlus),
+          paidPlusUntil: localPaidUntil,
         }
       : buildProfileFromIdentity();
+
+    const localCreatedMs = parseCreatedAtMs(workingProfile.createdAt);
+    if (localCreatedMs) {
+      syncEarlierFirstSeenForUid(uid, localCreatedMs);
+    }
 
     const rawLocalTracks = localWs?.userTracks || [];
     const localTracks = rawLocalTracks.filter((t) => isEligibleMusicTrack(t, false));
@@ -743,6 +745,9 @@ function MonqWorkspace() {
     setUserPlaylists(localPlaylists);
     setLikes(localLikes);
     setDonations(localDonations);
+    if (workingProfile.lifetimePlus) setTgLifetimePlus(true);
+    if (localPaidUntil > Date.now()) setPaidPlusUntil(localPaidUntil);
+    if (localHasValidSub) setTgSubscriptionActive(true);
 
     if (!localWs) {
       writeAccountWorkspaceLocal(uid, {
@@ -755,10 +760,43 @@ function MonqWorkspace() {
       });
     }
 
+    // Verify promo receipt strictly scoped to this UID
+    try {
+      const savedReceiptRaw = localStorage.getItem(`${PROMO_RECEIPT_UID_PREFIX}${uid}`);
+      if (savedReceiptRaw) {
+        const parsedReceipt = JSON.parse(savedReceiptRaw) as { txHash?: string; signature?: string };
+        if (parsedReceipt?.txHash && parsedReceipt?.signature) {
+          fetch('/api/promo/verify-receipt', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              txHash: parsedReceipt.txHash,
+              signature: parsedReceipt.signature,
+              uid,
+            }),
+          })
+            .then((r) => (r.ok ? parseJsonSafe<{ valid?: boolean }>(r) : null))
+            .then((resParsed) => {
+              if (cancelled || activeUidRef.current !== uid) return;
+              if (resParsed?.ok && resParsed.data?.valid) {
+                setTgLifetimePlus(true);
+                setTgSubscriptionActive(true);
+                setPromoLifetimeReceipt(parsedReceipt.txHash!);
+              }
+            })
+            .catch(() => {});
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+
     // 2. Fast background sync from Monq account server (/api/account/workspace)
     fetch(`/api/account/workspace?uid=${encodeURIComponent(uid)}`)
       .then((r) => (r.ok ? parseJsonSafe<{
         subscriptionActive?: boolean;
+        lifetimePlus?: boolean;
+        paidPlusUntil?: number;
         firstSeenAt?: number;
         bonusPlusUntil?: number;
         starsPlusUntil?: number;
@@ -769,7 +807,16 @@ function MonqWorkspace() {
       .then((parsed) => {
         const data = parsed?.ok ? parsed.data : null;
         if (!data || cancelled || activeUidRef.current !== uid) return;
-        if (data?.subscriptionActive) {
+        const serverLifetime = Boolean(data?.lifetimePlus);
+        const serverPaidUntil = Number(data?.paidPlusUntil || 0);
+        const serverSubActive = Boolean(serverLifetime || serverPaidUntil > Date.now());
+        if (serverLifetime) {
+          setTgLifetimePlus(true);
+        }
+        if (serverPaidUntil > Date.now()) {
+          setPaidPlusUntil((prev) => Math.max(prev, serverPaidUntil));
+        }
+        if (serverSubActive) {
           setTgSubscriptionActive(true);
         }
         if (typeof data?.starsPlusUntil === 'number' && data.starsPlusUntil > 0) {
@@ -788,17 +835,11 @@ function MonqWorkspace() {
           setTgTrialStartedAt((prev) =>
             prev ? Math.min(prev, data.firstSeenAt!) : data.firstSeenAt!
           );
+          syncEarlierFirstSeenForUid(uid, data.firstSeenAt);
         }
 
         const remote = data?.workspace as AccountWorkspace | null;
         if (remote?.profile) {
-          const mergedSub = Boolean(
-            workingProfile.subscriptionActive ||
-              remote.profile.subscriptionActive ||
-              data?.subscriptionActive ||
-              promoLifetimeReceipt
-          );
-
           const mergeById = <T extends { id: string }>(a: T[], b: T[]): T[] => {
             const m = new Map<string, T>();
             b.forEach((x) => m.set(x.id, x));
@@ -819,10 +860,23 @@ function MonqWorkspace() {
           const mergedLikes = Array.from(likesMap.values());
 
           const preferRemote = remote.updatedAt > (localWs?.updatedAt || 0);
+          const earliestCreated = Math.min(
+            ...[
+              parseCreatedAtMs(remote.profile.createdAt),
+              parseCreatedAtMs(workingProfile.createdAt),
+              data?.firstSeenAt || null,
+              uidFirstSeenAt,
+            ].filter((v): v is number => typeof v === 'number' && v > 1_700_000_000_000)
+          );
+          syncEarlierFirstSeenForUid(uid, earliestCreated);
+
           const mergedProfile: UserProfile = {
             ...(preferRemote ? remote.profile : workingProfile),
             uid,
-            subscriptionActive: mergedSub,
+            subscriptionActive: serverSubActive,
+            lifetimePlus: serverLifetime,
+            paidPlusUntil: serverPaidUntil,
+            createdAt: Number.isFinite(earliestCreated) ? earliestCreated : uidFirstSeenAt,
             ...(detectedTgUser?.id ? { telegramId: String(detectedTgUser.id) } : {}),
             ...(detectedTgUser?.photo_url && !(preferRemote ? remote.profile.avatarUrl : workingProfile.avatarUrl)
               ? { avatarUrl: detectedTgUser.photo_url }
@@ -1308,27 +1362,31 @@ function MonqWorkspace() {
   const effectiveBonusUntil = Math.max(bonusPlusUntil, Number(profile?.bonusPlusUntil || 0));
   const bonusMsLeft = Math.max(0, effectiveBonusUntil - nowMs);
   const bonusDaysLeft = bonusMsLeft > 0 ? Math.ceil(bonusMsLeft / (24 * 60 * 60 * 1000)) : 0;
-  const isPaidSubscription = Boolean(profile?.subscriptionActive || tgSubscriptionActive);
-  const hasPlusAccess = Boolean(isPaidSubscription || bonusMsLeft > 0 || starsPlusMsLeft > 0);
+  const effectivePaidPlusUntil = Math.max(paidPlusUntil, Number(profile?.paidPlusUntil || 0));
+  const paidPlusMsLeft = Math.max(0, effectivePaidPlusUntil - nowMs);
+  const isLifetimeSubscription = Boolean(
+    tgLifetimePlus || profile?.lifetimePlus || promoLifetimeReceipt
+  );
+  const isPaidSubscription = Boolean(isLifetimeSubscription || paidPlusMsLeft > 0);
+  const hasPlusAccess = Boolean(
+    isPaidSubscription || bonusMsLeft > 0 || starsPlusMsLeft > 0 || tgSubscriptionActive
+  );
   const entryTimestampMs = useMemo(() => {
+    const uidLocalFirstSeen = getOrCreateFirstSeenForUid(activeUid || 'guest');
     const candidates = [
       parseCreatedAtMs(profile?.createdAt),
       tgTrialStartedAt,
-      localFirstSeenAt,
-    ].filter((v): v is number => typeof v === 'number' && v > 0);
-    if (candidates.length === 0) return localFirstSeenAt;
-    // Use authenticated Firestore createdAt or verified Telegram entry timestamp when available
-    const profileMs = parseCreatedAtMs(profile?.createdAt);
-    if (profileMs && tgTrialStartedAt) return Math.min(profileMs, tgTrialStartedAt);
-    if (profileMs) return profileMs;
-    if (tgTrialStartedAt) return tgTrialStartedAt;
-    return localFirstSeenAt;
-  }, [profile?.createdAt, tgTrialStartedAt, localFirstSeenAt]);
+      uidLocalFirstSeen,
+    ].filter((v): v is number => typeof v === 'number' && v > 1_700_000_000_000);
+    if (candidates.length === 0) return uidLocalFirstSeen;
+    return Math.min(...candidates);
+  }, [activeUid, profile?.createdAt, tgTrialStartedAt]);
 
-  const trialMsLeft = Math.max(0, entryTimestampMs + TRIAL_DURATION_MS - nowMs);
+  const trialEndsAtMs = entryTimestampMs + TRIAL_DURATION_MS;
+  const trialMsLeft = Math.max(0, trialEndsAtMs - nowMs);
   const isTrialActive = trialMsLeft > 0;
   const isTrialExpired = !hasPlusAccess && !isTrialActive;
-  const trialDaysLeft = Math.max(0, Math.ceil(trialMsLeft / (24 * 60 * 60 * 1000)));
+  const trialDaysLeft = Math.max(0, Math.floor(trialMsLeft / (24 * 60 * 60 * 1000)));
   const hasListeningAccess = hasPlusAccess || isTrialActive;
 
   useEffect(() => {
@@ -2534,13 +2592,26 @@ function MonqWorkspace() {
     if (cleanTx.length < 8) {
       throw new Error('Недействительное подтверждение транзакции');
     }
+    const isPromoTx = cleanTx.startsWith('promo_');
+    const now = Date.now();
+    const nextPaidUntil = isPromoTx
+      ? effectivePaidPlusUntil
+      : Math.max(now, effectivePaidPlusUntil, trialEndsAtMs) + 30 * 24 * 60 * 60 * 1000;
+
     setTgSubscriptionActive(true);
+    if (isPromoTx) {
+      setTgLifetimePlus(true);
+    } else {
+      setPaidPlusUntil(nextPaidUntil);
+    }
+
     if (activeUid && profile) {
       const nextProfile: UserProfile = {
         ...profile,
         subscriptionActive: true,
+        ...(isPromoTx ? { lifetimePlus: true } : { paidPlusUntil: nextPaidUntil }),
         subscriptionPlanStars: 99,
-        updatedAt: Date.now(),
+        updatedAt: now,
       };
       setProfile(nextProfile);
       pushWorkspaceSync(activeUid, {
@@ -2549,7 +2620,7 @@ function MonqWorkspace() {
         userPlaylists,
         likes,
         donations,
-        updatedAt: Date.now(),
+        updatedAt: now,
       });
     }
     if (authUser && profile) {
@@ -2568,14 +2639,10 @@ function MonqWorkspace() {
         updatedAt: serverTimestamp(),
       }).catch(() => {});
     }
-    showToast('Подписка Monq Plus (99 звёзд) активирована!');
-  };
-
-  useEffect(() => {
-    if (promoLifetimeReceipt && activeUid && profile && !profile.subscriptionActive) {
-      void handleActivateSubscription(promoLifetimeReceipt).catch(() => {});
+    if (!isPromoTx) {
+      showToast('Подписка Monq Plus (99 звёзд) активирована на 30 дней!');
     }
-  }, [promoLifetimeReceipt, activeUid, profile?.uid, profile?.subscriptionActive]);
+  };
 
   const handleCheckPromoCode = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -2643,16 +2710,20 @@ function MonqWorkspace() {
         return;
       }
 
-      try {
-        localStorage.setItem(
-          PROMO_RECEIPT_STORAGE_KEY,
-          JSON.stringify({ txHash: data.txHash, signature: data.signature })
-        );
-      } catch {
-        // ignore storage errors
+      const targetKeyUid = activeUid || '';
+      if (targetKeyUid) {
+        try {
+          localStorage.setItem(
+            `${PROMO_RECEIPT_UID_PREFIX}${targetKeyUid}`,
+            JSON.stringify({ txHash: data.txHash, signature: data.signature })
+          );
+        } catch {
+          // ignore storage errors
+        }
       }
 
       setPromoLifetimeReceipt(data.txHash);
+      setTgLifetimePlus(true);
       await handleActivateSubscription(data.txHash);
       setPromoCodeInput('');
       setPromoAnswerInput('');
@@ -3363,8 +3434,17 @@ function MonqWorkspace() {
                   <span className="sm:hidden">Plus ✓</span>
                   <span className="hidden sm:inline">Plus · Активен</span>
                 </>
+              ) : isTrialActive ? (
+                <>
+                  <span className="sm:hidden flex items-center gap-1">
+                    Plus · <TrialCountdown targetEndMs={trialEndsAtMs} variant="compact" />
+                  </span>
+                  <span className="hidden sm:inline-flex items-center gap-1.5">
+                    Monq Plus · <TrialCountdown targetEndMs={trialEndsAtMs} variant="compact" />
+                  </span>
+                </>
               ) : (
-                'Monq Plus'
+                'Monq Plus · 99★'
               )}
             </button>
           </div>
@@ -4360,15 +4440,24 @@ function MonqWorkspace() {
                       <div>
                         <p className="text-sm font-semibold text-white">Monq Plus · 99 звёзд</p>
                         <p className="text-xs text-zinc-400 mt-0.5">
-                          {isPaidSubscription
-                            ? 'Подписка активна · без автосписаний с карты'
-                            : starsPlusDaysLeft > 0
-                              ? `Оплачено с донатных звёзд: осталось ${starsPlusDaysLeft} дн. (баланс: ${creatorAvailableStars} зв.)`
-                              : bonusDaysLeft > 0
-                                ? `Бонус по приглашениям активен: осталось ${bonusDaysLeft} дн.`
-                                : isTrialActive
-                                  ? `7 дней бесплатно: осталось ${trialDaysLeft} дн. · автооплата при 99 донатных зв.`
-                                  : 'Бесплатные 7 дней истекли · оформите за 99 звёзд или накопите с донатов'}
+                          {isLifetimeSubscription ? (
+                            'Пожизненный доступ Monq Plus активен (промокод)'
+                          ) : isPaidSubscription && effectivePaidPlusUntil > Date.now() ? (
+                            `Подписка активна до ${new Date(effectivePaidPlusUntil).toLocaleDateString('ru-RU')} · без автосписаний с карты`
+                          ) : starsPlusDaysLeft > 0 ? (
+                            `Оплачено с донатных звёзд: осталось ${starsPlusDaysLeft} дн. (баланс: ${creatorAvailableStars} зв.)`
+                          ) : bonusDaysLeft > 0 ? (
+                            `Бонус по приглашениям активен: осталось ${bonusDaysLeft} дн.`
+                          ) : isTrialActive ? (
+                            <span className="inline-flex flex-wrap items-center gap-1">
+                              <span>7 дней бесплатно · осталось</span>
+                              <span className="text-sky-300 font-semibold">
+                                <TrialCountdown targetEndMs={trialEndsAtMs} variant="full" />
+                              </span>
+                            </span>
+                          ) : (
+                            'Бесплатные 7 дней истекли · оформите за 99 звёзд или накопите с донатов'
+                          )}
                         </p>
                       </div>
                       <button
@@ -4707,9 +4796,12 @@ function MonqWorkspace() {
         targetTrack={donateTargetTrack}
         targetPlaylist={donateTargetPlaylist}
         subscriptionActive={hasPlusAccess}
+        lifetimePlus={isLifetimeSubscription}
+        paidPlusUntil={effectivePaidPlusUntil}
         starsPlusUntil={effectiveStarsPlusUntil}
         availableDonationStars={creatorAvailableStars}
         trialDaysLeft={trialDaysLeft}
+        trialEndsAtMs={trialEndsAtMs}
         isTrialExpired={isTrialExpired}
         accentPreset={activeAccent}
         isAuthenticated={Boolean(activeUid || detectedTgUser)}

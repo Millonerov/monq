@@ -36,13 +36,15 @@ const PUBLIC_CATALOG_KEY = 'monq_public_catalog_v2';
 const COMMENTS_KEY_PREFIX = 'monq_comments_v2:';
 const TG_SESSION_KEY = 'monq_tg_session_v1';
 const AUTO_WEB_UID_KEY = 'monq_auto_web_uid_v1';
-const DB_RESET_EPOCH_KEY = 'monq_clean_db_epoch_v2';
+const FIRST_SEEN_UID_PREFIX = 'monq_first_seen_v2:';
+const DB_RESET_EPOCH_KEY = 'monq_clean_db_epoch_v3';
 
-/** One-time cleanup of pre-deploy test tracks from browser cache while preserving user likes & playlists */
+/** One-time cleanup of pre-deploy test tracks and leaked promo/subscription flags while preserving user likes & playlists */
 export function runOneTimeCleanCatalogMigration(): void {
   try {
-    if (localStorage.getItem(DB_RESET_EPOCH_KEY) === '2') return;
+    if (localStorage.getItem(DB_RESET_EPOCH_KEY) === '3') return;
     localStorage.removeItem(PUBLIC_CATALOG_KEY);
+    localStorage.removeItem('monq_promo_receipt_v1');
     const keysToUpdate: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
@@ -60,6 +62,12 @@ export function runOneTimeCleanCatalogMigration(): void {
             k,
             JSON.stringify({
               ...parsed,
+              profile: {
+                ...parsed.profile,
+                subscriptionActive: false,
+                lifetimePlus: false,
+                paidPlusUntil: 0,
+              },
               userTracks: [],
               updatedAt: Date.now(),
             })
@@ -69,7 +77,36 @@ export function runOneTimeCleanCatalogMigration(): void {
         localStorage.removeItem(k);
       }
     }
-    localStorage.setItem(DB_RESET_EPOCH_KEY, '2');
+    localStorage.setItem(DB_RESET_EPOCH_KEY, '3');
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getOrCreateFirstSeenForUid(uid: string): number {
+  if (!uid) return Date.now();
+  try {
+    const key = `${FIRST_SEEN_UID_PREFIX}${uid}`;
+    const saved = Number(localStorage.getItem(key) || 0);
+    if (Number.isFinite(saved) && saved > 1_700_000_000_000) {
+      return saved;
+    }
+    const now = Date.now();
+    localStorage.setItem(key, String(now));
+    return now;
+  } catch {
+    return Date.now();
+  }
+}
+
+export function syncEarlierFirstSeenForUid(uid: string, candidateMs: number | null | undefined): void {
+  if (!uid || !candidateMs || !Number.isFinite(candidateMs) || candidateMs < 1_700_000_000_000) return;
+  try {
+    const key = `${FIRST_SEEN_UID_PREFIX}${uid}`;
+    const current = Number(localStorage.getItem(key) || 0);
+    if (!current || candidateMs < current) {
+      localStorage.setItem(key, String(candidateMs));
+    }
   } catch {
     // ignore storage errors
   }

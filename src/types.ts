@@ -12,6 +12,8 @@ export interface UserProfile {
   starsBalance?: number;
   gramBalance?: number;
   subscriptionActive: boolean;
+  lifetimePlus?: boolean;
+  paidPlusUntil?: number;
   subscriptionPlanStars?: 99;
   subscriptionPlanGram?: 1;
   customWallpaperUrl: string;

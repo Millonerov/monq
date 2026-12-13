@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Check, ExternalLink, Loader2, ShieldCheck, Sparkles, Star, X } from 'lucide-react';
 import { ACCENT_THEMES, AccentPreset, Playlist, Track } from '../types';
 import { parseJsonSafe } from '../utils/api';
+import { TrialCountdown } from './TrialCountdown';
 
 interface StarsInvoiceClient {
   invoiceId: string;
@@ -22,9 +23,12 @@ interface GramModalProps {
   targetTrack: Track | null;
   targetPlaylist?: Playlist | null;
   subscriptionActive: boolean;
+  lifetimePlus?: boolean;
+  paidPlusUntil?: number;
   starsPlusUntil?: number;
   availableDonationStars?: number;
   trialDaysLeft?: number;
+  trialEndsAtMs?: number;
   isTrialExpired?: boolean;
   accentPreset: AccentPreset;
   isAuthenticated: boolean;
@@ -52,9 +56,12 @@ export function GramModal({
   targetTrack,
   targetPlaylist,
   subscriptionActive,
+  lifetimePlus = false,
+  paidPlusUntil = 0,
   starsPlusUntil = 0,
   availableDonationStars = 0,
   trialDaysLeft = 7,
+  trialEndsAtMs = 0,
   isTrialExpired = false,
   accentPreset,
   isAuthenticated,
@@ -327,13 +334,13 @@ export function GramModal({
           <div className="p-6 space-y-6 bg-black">
             <div className="space-y-2.5">
               <div className="flex items-baseline justify-between">
-                <span className="text-sm text-zinc-400">Фиксированная цена всегда</span>
+                <span className="text-sm text-zinc-400">Подписка на 30 дней</span>
                 <span className="font-mono-nums text-3xl font-bold text-amber-400 flex items-center gap-1.5">
                   {MONQ_PLUS_STARS} <Star className="w-6 h-6 fill-amber-400 text-amber-400" />
                 </span>
               </div>
               <p className="text-xs text-zinc-400 leading-relaxed">
-                Оплата через встроенные Звёзды Telegram. Подписка активируется автоматически сразу после подтверждения платежа.
+                Оплата через встроенные Звёзды Telegram. Никаких автосписаний с карты — только по вашему желанию или с донатных звёзд.
               </p>
             </div>
 
@@ -362,22 +369,36 @@ export function GramModal({
                       isTrialExpired ? 'text-amber-400' : 'text-sky-300'
                     }`}
                   >
-                    {isTrialExpired
-                      ? `Пробный период (7 дней) завершён. Оформите Monq Plus за ${MONQ_PLUS_STARS} звёзд.`
-                      : `Бесплатный период активен: осталось ${trialDaysLeft} дн. от даты первого входа.`}
+                    {isTrialExpired ? (
+                      `Пробный период (7 дней) завершён. Оформите Monq Plus за ${MONQ_PLUS_STARS} звёзд.`
+                    ) : trialEndsAtMs > Date.now() ? (
+                      <>
+                        Бесплатный период активен: осталось{' '}
+                        <TrialCountdown targetEndMs={trialEndsAtMs} variant="full" />
+                      </>
+                    ) : (
+                      `Бесплатный период активен: осталось ${trialDaysLeft} дн.`
+                    )}
                   </p>
                 )
               )}
             </div>
 
             {subscriptionActive || paymentConfirmed ? (
-              <div className="py-3 text-center space-y-2">
+              <div className="py-3 text-center space-y-1.5">
                 <p className="text-sm font-semibold text-emerald-400 flex items-center justify-center gap-2">
                   <Check className="w-4 h-4" />
-                  {starsPlusUntil > Date.now()
-                    ? 'Monq Plus оплачен с баланса донатов'
-                    : 'Подписка Monq Plus активна'}
+                  {lifetimePlus
+                    ? 'Monq Plus активен навсегда (промокод)'
+                    : starsPlusUntil > Date.now()
+                      ? 'Monq Plus оплачен с баланса донатов'
+                      : 'Подписка Monq Plus активна'}
                 </p>
+                {!lifetimePlus && paidPlusUntil > Date.now() && (
+                  <p className="text-xs text-zinc-400">
+                    Действует до {new Date(paidPlusUntil).toLocaleDateString('ru-RU')}
+                  </p>
+                )}
               </div>
             ) : !isAuthenticated ? (
               <button

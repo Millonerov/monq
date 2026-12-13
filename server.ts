@@ -4035,10 +4035,58 @@ interface StoredTelegramAccount {
   linkedUid?: string;
   firstSeenAt: number;
   subscriptionActive: boolean;
+  paidPlusUntil?: number;
+  lifetimePlus?: boolean;
+}
+
+interface PromoOwnerRecord {
+  subject: string;
+  txHash: string;
+  redeemedAt: number;
 }
 
 const tgAccountsStorePath = path.resolve(uploadsDir, 'monq_tg_accounts.json');
 const tgAccountsMap = new Map<string, StoredTelegramAccount>();
+const promoOwnersStorePath = path.resolve(uploadsDir, 'monq_promo_owners.json');
+const promoOwnersMap = new Map<string, PromoOwnerRecord>();
+
+function loadPromoOwnersStore() {
+  try {
+    if (
+      promoOwnersStorePath.startsWith(uploadsDir + path.sep) &&
+      fs.existsSync(promoOwnersStorePath)
+    ) {
+      const raw = JSON.parse(fs.readFileSync(promoOwnersStorePath, 'utf-8')) as Record<
+        string,
+        PromoOwnerRecord
+      >;
+      if (raw && typeof raw === 'object') {
+        for (const [k, v] of Object.entries(raw)) {
+          if (v && typeof v.txHash === 'string') {
+            promoOwnersMap.set(k, v);
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+function savePromoOwnersStore() {
+  try {
+    if (!promoOwnersStorePath.startsWith(uploadsDir + path.sep)) return;
+    const obj: Record<string, PromoOwnerRecord> = {};
+    promoOwnersMap.forEach((v, k) => {
+      obj[k] = v;
+    });
+    fs.writeFileSync(promoOwnersStorePath, JSON.stringify(obj), 'utf-8');
+  } catch {
+    // Non-fatal
+  }
+}
+
+loadPromoOwnersStore();
 
 function loadTelegramAccountsStore() {
   try {
@@ -4050,12 +4098,36 @@ function loadTelegramAccountsStore() {
         string,
         StoredTelegramAccount
       >;
+      let dirty = false;
+      const now = Date.now();
       if (raw && typeof raw === 'object') {
         for (const [key, val] of Object.entries(raw)) {
           if (val && typeof val.firstSeenAt === 'number') {
+            const tgUid = `tg_${val.telegramId}`;
+            const hasPromo = Boolean(
+              val.lifetimePlus ||
+                promoOwnersMap.has(tgUid) ||
+                promoOwnersMap.has(String(val.telegramId)) ||
+                (val.linkedUid && promoOwnersMap.has(val.linkedUid))
+            );
+            const paidUntil = Number(val.paidPlusUntil || 0);
+            const isPaidValid = paidUntil > now;
+            const computedActive = hasPromo || isPaidValid;
+            // Clear legacy leaked subscriptionActive: true when neither lifetimePlus nor paidPlusUntil exists
+            if (Boolean(val.subscriptionActive) !== computedActive) {
+              val.subscriptionActive = computedActive;
+              dirty = true;
+            }
+            if (hasPromo && !val.lifetimePlus) {
+              val.lifetimePlus = true;
+              dirty = true;
+            }
             tgAccountsMap.set(key, val);
           }
         }
+      }
+      if (dirty) {
+        saveTelegramAccountsStore();
       }
     }
   } catch {
@@ -4084,6 +4156,8 @@ function upsertTelegramAccount(input: {
   photoUrl?: string;
   linkedUid?: string;
   subscriptionActive?: boolean;
+  paidPlusUntil?: number;
+  lifetimePlus?: boolean;
 }): StoredTelegramAccount {
   const idStr = String(input.telegramId).trim().slice(0, 64);
   const existing = tgAccountsMap.get(idStr);
@@ -4093,6 +4167,16 @@ function upsertTelegramAccount(input: {
       : undefined;
   // Once linkedUid is set, keep it permanently immutable
   const permanentUid = existing?.linkedUid || cleanIncomingUid;
+  const now = Date.now();
+  const nextPaidUntil = Math.max(Number(existing?.paidPlusUntil || 0), Number(input.paidPlusUntil || 0));
+  const nextLifetime = Boolean(
+    existing?.lifetimePlus ||
+      input.lifetimePlus ||
+      promoOwnersMap.has(`tg_${idStr}`) ||
+      promoOwnersMap.has(idStr) ||
+      (permanentUid && promoOwnersMap.has(permanentUid))
+  );
+  const nextActive = Boolean(nextLifetime || nextPaidUntil > now);
   const next: StoredTelegramAccount = {
     telegramId: idStr,
     username: input.username ?? existing?.username,
@@ -4100,8 +4184,10 @@ function upsertTelegramAccount(input: {
     lastName: input.lastName ?? existing?.lastName,
     photoUrl: input.photoUrl ?? existing?.photoUrl,
     ...(permanentUid ? { linkedUid: permanentUid } : {}),
-    firstSeenAt: existing?.firstSeenAt ?? Date.now(),
-    subscriptionActive: Boolean(existing?.subscriptionActive || input.subscriptionActive),
+    firstSeenAt: existing?.firstSeenAt ?? now,
+    subscriptionActive: nextActive,
+    ...(nextPaidUntil > 0 ? { paidPlusUntil: nextPaidUntil } : {}),
+    ...(nextLifetime ? { lifetimePlus: true } : {}),
   };
   tgAccountsMap.set(idStr, next);
   saveTelegramAccountsStore();
@@ -4135,6 +4221,9 @@ interface WorkspaceRecord {
   userPlaylists: Array<Record<string, unknown>>;
   likes: Array<Record<string, unknown>>;
   donations: Array<Record<string, unknown>>;
+  firstSeenAt?: number;
+  paidPlusUntil?: number;
+  lifetimePlus?: boolean;
   updatedAt: number;
 }
 
@@ -4171,12 +4260,36 @@ function loadWorkspacesStore() {
       comments?: Record<string, Array<Record<string, unknown>>>;
     };
     let purgedDirty = false;
+    const now = Date.now();
     if (parsed.workspaces && typeof parsed.workspaces === 'object') {
       for (const [uid, ws] of Object.entries(parsed.workspaces)) {
         if (!ws || typeof ws !== 'object') continue;
         if (Array.isArray(ws.userTracks) && ws.userTracks.length > 0) {
           ws.userTracks = [];
           purgedDirty = true;
+        }
+        const tgAcc = uid.startsWith('tg_') ? tgAccountsMap.get(uid.slice(3)) : undefined;
+        const hasPromo = Boolean(
+          ws.lifetimePlus ||
+            tgAcc?.lifetimePlus ||
+            promoOwnersMap.has(uid) ||
+            (uid.startsWith('tg_') && promoOwnersMap.has(uid.slice(3)))
+        );
+        const paidUntil = Math.max(Number(ws.paidPlusUntil || 0), Number(tgAcc?.paidPlusUntil || 0));
+        const authActive = hasPromo || paidUntil > now;
+        if (ws.profile && typeof ws.profile === 'object') {
+          if (Boolean((ws.profile as { subscriptionActive?: unknown }).subscriptionActive) !== authActive) {
+            (ws.profile as Record<string, unknown>).subscriptionActive = authActive;
+            purgedDirty = true;
+          }
+          if (hasPromo && !(ws.profile as { lifetimePlus?: unknown }).lifetimePlus) {
+            (ws.profile as Record<string, unknown>).lifetimePlus = true;
+            purgedDirty = true;
+          }
+          if (paidUntil > 0 && Number((ws.profile as { paidPlusUntil?: unknown }).paidPlusUntil || 0) !== paidUntil) {
+            (ws.profile as Record<string, unknown>).paidPlusUntil = paidUntil;
+            purgedDirty = true;
+          }
         }
         workspacesMap.set(uid, ws);
         if (Array.isArray(ws.userPlaylists)) {
@@ -4397,9 +4510,16 @@ function tryAutoPaySubscriptionFromDonations(params: {
   const wsUid = params.uid || acc?.linkedUid || entry.uid;
   const ws = wsUid ? workspacesMap.get(wsUid) : undefined;
   const hasLifetimeSub = Boolean(
-    acc?.subscriptionActive ||
-      (ws?.profile as { subscriptionActive?: boolean } | undefined)?.subscriptionActive
+    acc?.lifetimePlus ||
+      ws?.lifetimePlus ||
+      (wsUid && promoOwnersMap.has(wsUid)) ||
+      (tgId && (promoOwnersMap.has(`tg_${tgId}`) || promoOwnersMap.has(tgId)))
   );
+  const existingPaidUntil = Math.max(Number(acc?.paidPlusUntil || 0), Number(ws?.paidPlusUntil || 0));
+  const hasActivePaidSub = existingPaidUntil > Date.now();
+  if (hasLifetimeSub || hasActivePaidSub) {
+    // Already covered by lifetime promo or active 30-day Stars purchase
+  }
 
   const now = Date.now();
   const totalStarsReceived = Number(entry.totalStarsReceived || 0);
@@ -4409,7 +4529,7 @@ function tryAutoPaySubscriptionFromDonations(params: {
   let autoRenewedMonths = Number(entry.autoRenewedMonths || 0);
   let applied = false;
 
-  if (!hasLifetimeSub && starsPlusUntil <= now && availableStars >= MONQ_PLUS_STARS) {
+  if (!hasLifetimeSub && !hasActivePaidSub && starsPlusUntil <= now && availableStars >= MONQ_PLUS_STARS) {
     const firstSeenAt =
       acc?.firstSeenAt ||
       Number((ws?.profile as { createdAt?: number } | undefined)?.createdAt || 0) ||
@@ -4647,11 +4767,35 @@ async function markStarsInvoicePaid(invoice: StarsInvoice, txHash: string) {
       notify: true,
     });
   } else {
+    const now = Date.now();
+    const existingAcc = invoice.telegramId ? tgAccountsMap.get(String(invoice.telegramId)) : undefined;
+    const ws = invoice.uid ? workspacesMap.get(invoice.uid) : undefined;
+    const firstSeenAt =
+      existingAcc?.firstSeenAt ||
+      ws?.firstSeenAt ||
+      now;
+    const trialEndsAt = firstSeenAt + 7 * 24 * 60 * 60 * 1000;
+    const existingPaidUntil = Math.max(
+      Number(existingAcc?.paidPlusUntil || 0),
+      Number(ws?.paidPlusUntil || 0)
+    );
+    const nextPaidUntil = Math.max(now, existingPaidUntil, trialEndsAt) + 30 * 24 * 60 * 60 * 1000;
+
     if (invoice.telegramId) {
       upsertTelegramAccount({
         telegramId: invoice.telegramId,
-        subscriptionActive: true,
+        paidPlusUntil: nextPaidUntil,
       });
+    }
+    if (ws) {
+      ws.paidPlusUntil = nextPaidUntil;
+      ws.profile = {
+        ...ws.profile,
+        subscriptionActive: true,
+        paidPlusUntil: nextPaidUntil,
+      };
+      ws.updatedAt = now;
+      scheduleSaveWorkspacesStore();
     }
     if (invoice.referredByUid) {
       await grantReferralBonusDays(invoice.referredByUid, invoice.uid, 3);
@@ -4817,16 +4961,20 @@ async function handleBotUpdate(update: {
 
     if (sp.invoice_payload.startsWith('botplus_') && sp.total_amount >= MONQ_PLUS_STARS) {
       if (msg.from?.id) {
+        const now = Date.now();
+        const existingAcc = tgAccountsMap.get(String(msg.from.id));
+        const trialEndsAt = (existingAcc?.firstSeenAt || now) + 7 * 24 * 60 * 60 * 1000;
+        const baseStart = Math.max(now, Number(existingAcc?.paidPlusUntil || 0), trialEndsAt);
         upsertTelegramAccount({
           telegramId: msg.from.id,
           username: msg.from.username,
           firstName: msg.from.first_name,
-          subscriptionActive: true,
+          paidPlusUntil: baseStart + 30 * 24 * 60 * 60 * 1000,
         });
       }
       await tgApiRequest('sendMessage', {
         chat_id: msg.chat.id,
-        text: `Оплата ${MONQ_PLUS_STARS} звёзд подтверждена! Подписка Monq Plus активирована.`,
+        text: `Оплата ${MONQ_PLUS_STARS} звёзд подтверждена! Подписка Monq Plus активирована на 30 дней.`,
         ...(PUBLIC_APP_URL.startsWith('https://')
           ? {
               reply_markup: {
@@ -5313,6 +5461,26 @@ app.post('/api/telegram/verify-init-data', (req, res) => {
     : null;
   const trialMs = 7 * 24 * 60 * 60 * 1000;
   const tgUid = result.user?.id ? `tg_${result.user.id}` : '';
+  const ws =
+    (accountRecord?.linkedUid ? workspacesMap.get(accountRecord.linkedUid) : undefined) ||
+    (tgUid ? workspacesMap.get(tgUid) : undefined);
+  const effectiveFirstSeenAt = accountRecord
+    ? ws?.firstSeenAt
+      ? Math.min(accountRecord.firstSeenAt, ws.firstSeenAt)
+      : accountRecord.firstSeenAt
+    : null;
+  const now = Date.now();
+  const lifetimePlus = Boolean(
+    accountRecord?.lifetimePlus ||
+      ws?.lifetimePlus ||
+      (tgUid && promoOwnersMap.has(tgUid)) ||
+      (accountRecord?.linkedUid && promoOwnersMap.has(accountRecord.linkedUid))
+  );
+  const paidPlusUntil = Math.max(
+    Number(accountRecord?.paidPlusUntil || 0),
+    Number(ws?.paidPlusUntil || 0)
+  );
+  const subActive = Boolean(lifetimePlus || paidPlusUntil > now);
   const refRec =
     (accountRecord?.linkedUid ? referralsMap.get(accountRecord.linkedUid) : undefined) ||
     (tgUid ? referralsMap.get(tgUid) : undefined);
@@ -5326,9 +5494,11 @@ app.post('/api/telegram/verify-init-data', (req, res) => {
     valid: true,
     user: result.user || null,
     linkedUid: accountRecord?.linkedUid ?? null,
-    firstSeenAt: accountRecord?.firstSeenAt ?? null,
-    trialEndsAt: accountRecord ? accountRecord.firstSeenAt + trialMs : null,
-    subscriptionActive: accountRecord?.subscriptionActive ?? false,
+    firstSeenAt: effectiveFirstSeenAt,
+    trialEndsAt: effectiveFirstSeenAt ? effectiveFirstSeenAt + trialMs : null,
+    subscriptionActive: subActive,
+    lifetimePlus,
+    paidPlusUntil,
     starsPlusUntil: autoSub.starsPlusUntil,
     availableDonationStars: autoSub.availableStars,
     bonusPlusUntil: refRec?.bonusPlusUntil || 0,
@@ -5427,22 +5597,50 @@ app.post('/api/promo/redeem', (req, res) => {
         lastName: tgCheck.user.last_name,
         photoUrl: tgCheck.user.photo_url,
         ...(uid ? { linkedUid: uid } : {}),
-        subscriptionActive: true,
+        lifetimePlus: true,
       });
     }
   }
 
-  const subject = uid || verifiedTgId || 'monq_member';
+  const subject = uid || (verifiedTgId ? `tg_${verifiedTgId}` : '');
+  if (!subject) {
+    res.status(400).json({ ok: false, error: 'Не определён профиль для активации промокода' });
+    return;
+  }
+
   const txHash = `promo_${crypto
     .createHmac('sha256', RECEIPT_SECRET)
     .update(`lifetime:${subject}`)
     .digest('hex')
     .slice(0, 22)}`;
-  const signature = crypto.createHmac('sha256', RECEIPT_SECRET).update(txHash).digest('hex');
+  const signature = crypto
+    .createHmac('sha256', RECEIPT_SECRET)
+    .update(`${txHash}:${subject}`)
+    .digest('hex');
+
+  const now = Date.now();
+  promoOwnersMap.set(subject, { subject, txHash, redeemedAt: now });
+  if (verifiedTgId) {
+    promoOwnersMap.set(`tg_${verifiedTgId}`, { subject: `tg_${verifiedTgId}`, txHash, redeemedAt: now });
+  }
+  savePromoOwnersStore();
+
+  const targetWs = workspacesMap.get(subject) || (verifiedTgId ? workspacesMap.get(`tg_${verifiedTgId}`) : undefined);
+  if (targetWs) {
+    targetWs.lifetimePlus = true;
+    targetWs.profile = {
+      ...targetWs.profile,
+      subscriptionActive: true,
+      lifetimePlus: true,
+    };
+    targetWs.updatedAt = now;
+    scheduleSaveWorkspacesStore();
+  }
 
   res.json({
     ok: true,
     lifetime: true,
+    subject,
     txHash,
     signature,
   });
@@ -5451,11 +5649,19 @@ app.post('/api/promo/redeem', (req, res) => {
 app.post('/api/promo/verify-receipt', (req, res) => {
   const txHash = typeof req.body?.txHash === 'string' ? req.body.txHash.trim() : '';
   const signature = typeof req.body?.signature === 'string' ? req.body.signature.trim() : '';
-  if (!/^promo_[a-f0-9]{22}$/.test(txHash) || !/^[a-f0-9]{64}$/.test(signature)) {
+  const uid =
+    typeof req.body?.uid === 'string' && /^[a-zA-Z0-9_-]{3,128}$/.test(req.body.uid.trim())
+      ? req.body.uid.trim()
+      : '';
+  if (!uid || !/^promo_[a-f0-9]{22}$/.test(txHash) || !/^[a-f0-9]{64}$/.test(signature)) {
     res.status(400).json({ valid: false });
     return;
   }
-  const expected = crypto.createHmac('sha256', RECEIPT_SECRET).update(txHash).digest('hex');
+  // Receipt must match the exact profile UID so promo never leaks across accounts on one device
+  const expected = crypto
+    .createHmac('sha256', RECEIPT_SECRET)
+    .update(`${txHash}:${uid}`)
+    .digest('hex');
   const a = Buffer.from(expected, 'hex');
   const b = Buffer.from(signature, 'hex');
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
@@ -5650,7 +5856,7 @@ app.post('/api/payment/create-invoice', async (req, res) => {
   const invoiceUrl = await createTelegramStarsInvoiceLink({
     invoiceId,
     title: 'Monq Plus',
-    description: `Безлимитный доступ к музыке без цензуры и «Волна на двоих» навсегда · фиксированно ${MONQ_PLUS_STARS} звёзд.`,
+    description: `Безлимитный доступ к музыке без цензуры и «Волна на двоих» на 30 дней · ${MONQ_PLUS_STARS} звёзд.`,
     label: 'Monq Plus',
     amountStars: MONQ_PLUS_STARS,
   });
@@ -5807,12 +6013,19 @@ app.get('/api/telegram/login-status/:token', (req, res) => {
   }
   if (sess.status === 'confirmed' && sess.user) {
     const acc = tgAccountsMap.get(String(sess.user.id));
+    const tgUid = `tg_${sess.user.id}`;
+    const ws = workspacesMap.get(tgUid) || (acc?.linkedUid ? workspacesMap.get(acc.linkedUid) : undefined);
+    const lifetimePlus = Boolean(acc?.lifetimePlus || ws?.lifetimePlus || promoOwnersMap.has(tgUid));
+    const paidPlusUntil = Math.max(Number(acc?.paidPlusUntil || 0), Number(ws?.paidPlusUntil || 0));
+    const subActive = Boolean(lifetimePlus || paidPlusUntil > Date.now());
     res.json({
       status: 'confirmed',
       confirmed: true,
       user: sess.user,
-      firstSeenAt: acc?.firstSeenAt ?? Date.now(),
-      subscriptionActive: Boolean(acc?.subscriptionActive),
+      firstSeenAt: acc?.firstSeenAt ?? ws?.firstSeenAt ?? Date.now(),
+      subscriptionActive: subActive,
+      lifetimePlus,
+      paidPlusUntil,
     });
     return;
   }
@@ -5830,17 +6043,28 @@ app.get('/api/account/workspace', (req, res) => {
     res.status(400).json({ error: 'Invalid uid' });
     return;
   }
+  const now = Date.now();
   const ws = workspacesMap.get(uid) || null;
-  let subscriptionActive = Boolean(ws?.profile && (ws.profile as { subscriptionActive?: boolean }).subscriptionActive);
-  let firstSeenAt: number | null = null;
-  if (uid.startsWith('tg_')) {
-    const tgId = uid.slice(3);
-    const acc = tgAccountsMap.get(tgId);
-    if (acc) {
-      subscriptionActive = subscriptionActive || Boolean(acc.subscriptionActive);
-      firstSeenAt = acc.firstSeenAt;
-    }
-  }
+  const acc = uid.startsWith('tg_') ? tgAccountsMap.get(uid.slice(3)) : undefined;
+  const lifetimePlus = Boolean(
+    acc?.lifetimePlus ||
+      ws?.lifetimePlus ||
+      promoOwnersMap.has(uid) ||
+      (uid.startsWith('tg_') && promoOwnersMap.has(uid.slice(3)))
+  );
+  const paidPlusUntil = Math.max(Number(acc?.paidPlusUntil || 0), Number(ws?.paidPlusUntil || 0));
+  const subscriptionActive = Boolean(lifetimePlus || paidPlusUntil > now);
+
+  const rawProfileCreatedAt = Number((ws?.profile as { createdAt?: unknown } | undefined)?.createdAt || 0);
+  const validProfileCreatedAt =
+    Number.isFinite(rawProfileCreatedAt) && rawProfileCreatedAt > 1_700_000_000_000 && rawProfileCreatedAt <= now
+      ? rawProfileCreatedAt
+      : 0;
+  const firstSeenCandidates = [acc?.firstSeenAt, ws?.firstSeenAt, validProfileCreatedAt].filter(
+    (v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 1_700_000_000_000
+  );
+  const firstSeenAt = firstSeenCandidates.length > 0 ? Math.min(...firstSeenCandidates) : null;
+
   const refRec = referralsMap.get(uid);
   const profileBonusUntil = Number((ws?.profile as { bonusPlusUntil?: number } | undefined)?.bonusPlusUntil || 0);
   const bonusPlusUntil = Math.max(refRec?.bonusPlusUntil || 0, profileBonusUntil);
@@ -5858,10 +6082,27 @@ app.get('/api/account/workspace', (req, res) => {
     autoSub.starsPlusUntil,
     Number((ws?.profile as { starsPlusUntil?: number } | undefined)?.starsPlusUntil || 0)
   );
+
+  const sanitizedWorkspace = ws
+    ? {
+        ...ws,
+        profile: {
+          ...ws.profile,
+          subscriptionActive,
+          lifetimePlus,
+          paidPlusUntil,
+          starsPlusUntil,
+          bonusPlusUntil,
+        },
+      }
+    : null;
+
   res.json({
     found: Boolean(ws),
-    workspace: ws,
+    workspace: sanitizedWorkspace,
     subscriptionActive,
+    lifetimePlus,
+    paidPlusUntil,
     firstSeenAt,
     bonusPlusUntil,
     starsPlusUntil,
@@ -5880,17 +6121,38 @@ app.put('/api/account/workspace', (req, res) => {
   }
 
   const prev = workspacesMap.get(uid);
-  const incomingProfile =
-    req.body?.profile && typeof req.body.profile === 'object' ? req.body.profile : prev?.profile || { uid };
-  const rawUserTracks = Array.isArray(req.body?.userTracks)
-    ? (req.body.userTracks as Array<Record<string, unknown>>).slice(0, 200)
-    : prev?.userTracks || [];
-  const userTracks = rawUserTracks.filter((t) =>
-    isCleanTrackRecord(
-      t as { title?: unknown; artist?: unknown; durationSec?: unknown },
-      false
-    )
+  const acc = uid.startsWith('tg_') ? tgAccountsMap.get(uid.slice(3)) : undefined;
+  const now = Date.now();
+  const rawIncoming: Record<string, unknown> =
+    req.body?.profile && typeof req.body.profile === 'object'
+      ? (req.body.profile as Record<string, unknown>)
+      : prev?.profile || { uid };
+
+  const serverLifetime = Boolean(prev?.lifetimePlus || acc?.lifetimePlus || promoOwnersMap.has(uid));
+  const serverPaidUntil = Math.max(Number(prev?.paidPlusUntil || 0), Number(acc?.paidPlusUntil || 0));
+  const serverSubActive = Boolean(serverLifetime || serverPaidUntil > now);
+
+  // Preserve earliest valid firstSeenAt (never allow resetting the 7-day trial forward)
+  const incomingCreated = Number(rawIncoming.createdAt || 0);
+  const validIncomingCreated =
+    Number.isFinite(incomingCreated) && incomingCreated > 1_700_000_000_000 && incomingCreated <= now
+      ? incomingCreated
+      : now;
+  const firstSeenCandidates = [prev?.firstSeenAt, acc?.firstSeenAt, validIncomingCreated].filter(
+    (v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 1_700_000_000_000
   );
+  const effectiveFirstSeenAt = firstSeenCandidates.length > 0 ? Math.min(...firstSeenCandidates) : now;
+
+  // Never trust client-supplied subscriptionActive/lifetimePlus/paidPlusUntil
+  const incomingProfile: Record<string, unknown> = {
+    ...rawIncoming,
+    uid,
+    subscriptionActive: serverSubActive,
+    lifetimePlus: serverLifetime,
+    paidPlusUntil: serverPaidUntil,
+    createdAt: effectiveFirstSeenAt,
+  };
+
   const userPlaylists = Array.isArray(req.body?.userPlaylists)
     ? req.body.userPlaylists.slice(0, 60)
     : prev?.userPlaylists || [];
@@ -5924,7 +6186,10 @@ app.put('/api/account/workspace', (req, res) => {
     userPlaylists,
     likes,
     donations,
-    updatedAt: Date.now(),
+    firstSeenAt: effectiveFirstSeenAt,
+    ...(serverPaidUntil > 0 ? { paidPlusUntil: serverPaidUntil } : {}),
+    ...(serverLifetime ? { lifetimePlus: true } : {}),
+    updatedAt: now,
   };
   workspacesMap.set(uid, next);
   scheduleSaveWorkspacesStore();
