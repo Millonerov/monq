@@ -9,13 +9,10 @@ export interface UserProfile {
   telegramHandle: string;
   displayName: string;
   avatarUrl?: string;
-  starsBalance?: number;
-  gramBalance?: number;
   subscriptionActive: boolean;
   lifetimePlus?: boolean;
   paidPlusUntil?: number;
-  subscriptionPlanStars?: 99;
-  subscriptionPlanGram?: 1;
+  subscriptionPlanRub?: 199;
   customWallpaperUrl: string;
   wallpaperBlur: number;
   wallpaperDim: number;
@@ -23,10 +20,7 @@ export interface UserProfile {
   likedGenres: string[];
   savedWallpapers?: string[];
   isSupporter?: boolean;
-  totalDonatedStars?: number;
-  totalDonatedGram?: number;
   bonusPlusUntil?: number;
-  starsPlusUntil?: number;
   referralCreditsCount?: number;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -63,8 +57,6 @@ export interface Playlist {
   primaryGenre: string;
   isPublic: boolean;
   trackIds: string[];
-  totalDonatedStars?: number;
-  totalDonatedGram?: number;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -78,27 +70,11 @@ export interface TrackLike {
   trackSnapshot?: Track;
 }
 
-export interface Donation {
-  id: string;
-  fromUid: string;
-  fromTelegram: string;
-  toUid: string;
-  toTelegram: string;
-  trackId: string;
-  trackTitle: string;
-  targetType?: 'track' | 'playlist';
-  amountStars?: number;
-  amountGram?: number;
-  message?: string;
-  txHash: string;
-  createdAt?: unknown;
-}
-
 export interface SubscriptionRecord {
   userId: string;
   telegramHandle: string;
-  amountStars: 99;
-  currency: 'XTR';
+  amountRub: 199;
+  currency: 'RUB';
   txHash: string;
   status: 'active';
   purchasedAt?: unknown;
@@ -130,17 +106,6 @@ export interface ListeningRoom {
   lastReaction?: string;
   lastReactionBy?: string;
   createdAt?: unknown;
-  updatedAt?: unknown;
-}
-
-export interface CreatorStat {
-  key: string;
-  creatorTelegram: string;
-  artist: string;
-  coverUrl: string;
-  totalStars?: number;
-  totalGram?: number;
-  tipsCount: number;
   updatedAt?: unknown;
 }
 

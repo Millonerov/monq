@@ -19,14 +19,13 @@ import {
   SkipBack,
   SkipForward,
   SlidersHorizontal,
-  Sparkles,
   Users,
   Volume1,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { CreatorStat, GENRES, ListeningRoom, MOODS, Track, TrackComment, WaveSettings } from '../types';
+import { GENRES, ListeningRoom, MOODS, Track, TrackComment, WaveSettings } from '../types';
 import { CrossfadeSec } from '../utils/audioFx';
 import { checkCommentAntiSpam } from '../utils/antiSpam';
 import { formatTime } from '../utils/waveEngine';
@@ -42,10 +41,9 @@ interface WaveStageProps {
   waveSettings: WaveSettings;
   trackComments: TrackComment[];
   activeRoom: ListeningRoom | null;
-  creatorChart: Array<CreatorStat & { sampleTrack?: Track }>;
   beforeTracks: Track[];
   afterTracks: Track[];
-  openDroplet: 'duo' | 'chart' | null;
+  openDroplet: 'duo' | null;
   volume: number;
   onVolumeChange: (volume: number) => void;
   crossfadeSec: CrossfadeSec;
@@ -63,7 +61,6 @@ interface WaveStageProps {
   onPrev: () => void;
   onSeek: (time: number) => void;
   onToggleLike: () => void;
-  onOpenDonate: (track: Track) => void;
   onOpenShare: (track: Track) => void;
   onOpenDuoWave: () => void;
   onSendReaction: (emoji: string) => void;
@@ -191,7 +188,6 @@ export function WaveStage({
   waveSettings,
   trackComments,
   activeRoom,
-  creatorChart,
   beforeTracks,
   afterTracks,
   openDroplet,
@@ -212,7 +208,6 @@ export function WaveStage({
   onPrev,
   onSeek,
   onToggleLike,
-  onOpenDonate,
   onOpenShare,
   onOpenDuoWave,
   onSendReaction,
@@ -440,77 +435,6 @@ export function WaveStage({
                     Создайте живую комнату и отправьте ссылку другу в ТГ — треки переключаются синхронно у обоих.
                   </p>
                 )}
-              </motion.div>
-            ) : openDroplet === 'chart' ? (
-              <motion.div
-                key="droplet-chart"
-                initial={{ opacity: 0, y: -12, scale: 0.96 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: -10, scale: 0.96 }}
-                transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
-                className="relative bg-transparent pl-1 pr-2 py-2 space-y-3 max-w-md"
-              >
-                <div className="flex items-baseline justify-between gap-3">
-                  <h2 className="text-base sm:text-lg text-white">
-                    Чарт авторов недели
-                  </h2>
-                  <span className="text-[11px] text-zinc-400">Топ сборов · Звёзды</span>
-                </div>
-
-                <div className="space-y-2">
-                  {creatorChart.slice(0, 4).map((creator, idx) => (
-                    <div
-                      key={creator.key}
-                      className="flex items-center justify-between gap-3 py-1 rounded-xl hover:bg-white/[0.04] px-1.5 -mx-1.5 transition-colors"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <span
-                          className={`font-mono-nums text-xs w-4 text-center shrink-0 ${
-                            idx === 0
-                              ? 'text-amber-400'
-                              : idx === 1
-                                ? 'text-zinc-200'
-                                : idx === 2
-                                  ? 'text-orange-400'
-                                  : 'text-zinc-500'
-                          }`}
-                        >
-                          {idx + 1}
-                        </span>
-                        <img
-                          src={creator.coverUrl}
-                          alt={creator.artist}
-                          referrerPolicy="no-referrer"
-                          className="w-9 h-9 rounded-full object-cover shrink-0"
-                        />
-                        <div className="min-w-0">
-                          <p className="text-xs sm:text-sm text-white truncate">
-                            {creator.artist}
-                          </p>
-                          <p className="text-[11px] text-zinc-400 truncate">
-                            {creator.creatorTelegram}
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span className="font-mono-nums text-xs text-amber-300">
-                          {creator.totalStars ?? creator.totalGram ?? 0} зв.
-                        </span>
-                        {creator.sampleTrack && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenDonate(creator.sampleTrack!)}
-                            title="Поддержать Звёздами Telegram"
-                            className="p-1.5 rounded-full text-amber-300 hover:bg-white/10 transition-colors"
-                          >
-                            <Sparkles className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                </div>
               </motion.div>
             ) : (
               <motion.div
@@ -1004,7 +928,7 @@ export function WaveStage({
                   </button>
                 </div>
 
-                {/* Subtle secondary row for Share, Donate, Wave Tune, Audio FX */}
+                {/* Subtle secondary row for Share, Wave Tune, Audio FX */}
                 <div className="flex items-center justify-center flex-wrap gap-4 text-[10px] text-zinc-400">
                   <button
                     type="button"
@@ -1013,14 +937,6 @@ export function WaveStage({
                   >
                     <Share2 className="w-3.5 h-3.5" />
                     <span>Поделиться</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onOpenDonate(currentTrack)}
-                    className="inline-flex items-center gap-1.5 py-1 text-sky-300/90 hover:text-sky-200 transition-colors"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>Донат</span>
                   </button>
                   {onUpdateWaveSettings && (
                     <button
@@ -1161,12 +1077,6 @@ export function WaveStage({
                   {formatTime(activeTimedComment.timestampSec)}
                 </span>
                 <span className="truncate">{activeTimedComment.authorTelegram}</span>
-                {activeTimedComment.isSupporter && (
-                  <span className="inline-flex items-center gap-0.5 text-sky-300 text-[10px] shrink-0">
-                    <Sparkles className="w-2.5 h-2.5" />
-                    Саппортер
-                  </span>
-                )}
                 <span className="text-zinc-200 truncate">
                   {activeTimedComment.reaction ? `${activeTimedComment.reaction} ` : ''}
                   {activeTimedComment.text}
@@ -1430,16 +1340,6 @@ export function WaveStage({
                   className="w-10 h-10 rounded-full bg-white/[0.08] hover:bg-white/[0.16] border border-white/15 text-white flex items-center justify-center transition-all active:scale-95"
                 >
                   <Share2 className="w-4 h-4" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => onOpenDonate(currentTrack)}
-                  aria-label="Донат автору"
-                  title="Донат Звёздами Telegram"
-                  className="w-10 h-10 rounded-full bg-white/[0.08] hover:bg-white/[0.16] border border-white/15 text-amber-300 flex items-center justify-center transition-all active:scale-95"
-                >
-                  <Sparkles className="w-4 h-4" />
                 </button>
               </>
             )}

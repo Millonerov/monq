@@ -45,21 +45,19 @@ service cloud.firestore {
       return arr is list && arr.size() <= maxLen && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 200));
     }
 
-    // --- Validation Blueprints (Telegram Stars XTR + Backward-Compatible Legacy Keys) ---
+    // --- Validation Blueprints (Monq Plus 199 RUB) ---
     function isValidUserProfile(data) {
       return data.keys().hasAll([
         'uid', 'telegramHandle', 'displayName', 'subscriptionActive',
         'customWallpaperUrl', 'wallpaperBlur', 'wallpaperDim', 'accentPreset',
         'likedGenres', 'createdAt', 'updatedAt'
       ])
-      && ('starsBalance' in data || 'gramBalance' in data)
-      && ('subscriptionPlanStars' in data || 'subscriptionPlanGram' in data)
       && data.keys().hasOnly([
         'uid', 'email', 'telegramId', 'telegramHandle', 'displayName',
-        'avatarUrl', 'starsBalance', 'gramBalance', 'subscriptionActive',
-        'subscriptionPlanStars', 'subscriptionPlanGram', 'customWallpaperUrl',
-        'wallpaperBlur', 'wallpaperDim', 'accentPreset', 'likedGenres', 'savedWallpapers',
-        'creatorTonWallet', 'isSupporter', 'totalDonatedStars', 'totalDonatedGram',
+        'avatarUrl', 'subscriptionActive', 'subscriptionPlanRub', 'paidPlusUntil',
+        'lifetimePlus', 'customWallpaperUrl', 'wallpaperBlur', 'wallpaperDim',
+        'accentPreset', 'likedGenres', 'savedWallpapers',
+        'starsBalance', 'gramBalance', 'subscriptionPlanStars', 'subscriptionPlanGram',
         'createdAt', 'updatedAt'
       ])
       && isValidId(data.uid)
@@ -69,9 +67,12 @@ service cloud.firestore {
       && isValidHandle(data.telegramHandle)
       && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
       && (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 100000))
+      && data.subscriptionActive is bool
+      && (!('subscriptionPlanRub' in data) || (data.subscriptionPlanRub is number && data.subscriptionPlanRub == 199))
+      && (!('paidPlusUntil' in data) || (data.paidPlusUntil is number && data.paidPlusUntil >= 0 && data.paidPlusUntil <= 9999999999999))
+      && (!('lifetimePlus' in data) || data.lifetimePlus is bool)
       && (!('starsBalance' in data) || (data.starsBalance is number && data.starsBalance >= 0 && data.starsBalance <= 1000000))
       && (!('gramBalance' in data) || (data.gramBalance is number && data.gramBalance >= 0 && data.gramBalance <= 1000000))
-      && data.subscriptionActive is bool
       && (!('subscriptionPlanStars' in data) || (data.subscriptionPlanStars is number && data.subscriptionPlanStars == 99))
       && (!('subscriptionPlanGram' in data) || (data.subscriptionPlanGram is number && data.subscriptionPlanGram == 1))
       && data.customWallpaperUrl is string && data.customWallpaperUrl.size() <= 100000
@@ -80,10 +81,6 @@ service cloud.firestore {
       && data.accentPreset in ['cyan', 'amber', 'slate', 'emerald', 'crimson']
       && isValidStringList(data.likedGenres, 20)
       && (!('savedWallpapers' in data) || isValidStringList(data.savedWallpapers, 12))
-      && (!('creatorTonWallet' in data) || (data.creatorTonWallet is string && data.creatorTonWallet.size() <= 80))
-      && (!('isSupporter' in data) || data.isSupporter is bool)
-      && (!('totalDonatedStars' in data) || (data.totalDonatedStars is number && data.totalDonatedStars >= 0 && data.totalDonatedStars <= 10000000))
-      && (!('totalDonatedGram' in data) || (data.totalDonatedGram is number && data.totalDonatedGram >= 0 && data.totalDonatedGram <= 10000000))
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -92,8 +89,7 @@ service cloud.firestore {
       return data.keys().hasAll(['uid', 'telegramHandle', 'displayName', 'createdAt', 'updatedAt'])
       && data.keys().hasOnly([
         'uid', 'telegramHandle', 'displayName', 'avatarUrl', 'bio',
-        'starsBalance', 'creatorTonWallet', 'isSupporter', 'totalDonatedStars',
-        'totalDonatedGram', 'createdAt', 'updatedAt'
+        'createdAt', 'updatedAt'
       ])
       && isValidId(data.uid)
       && data.uid == request.auth.uid
@@ -101,11 +97,6 @@ service cloud.firestore {
       && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
       && (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 100000))
       && (!('bio' in data) || (data.bio is string && data.bio.size() <= 240))
-      && (!('starsBalance' in data) || (data.starsBalance is number && data.starsBalance >= 0 && data.starsBalance <= 10000000))
-      && (!('creatorTonWallet' in data) || (data.creatorTonWallet is string && data.creatorTonWallet.size() <= 80))
-      && (!('isSupporter' in data) || data.isSupporter is bool)
-      && (!('totalDonatedStars' in data) || (data.totalDonatedStars is number && data.totalDonatedStars >= 0 && data.totalDonatedStars <= 10000000))
-      && (!('totalDonatedGram' in data) || (data.totalDonatedGram is number && data.totalDonatedGram >= 0 && data.totalDonatedGram <= 10000000))
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -158,8 +149,7 @@ service cloud.firestore {
       ])
       && data.keys().hasOnly([
         'id', 'ownerUid', 'ownerName', 'ownerTelegram', 'title', 'description',
-        'coverUrl', 'primaryGenre', 'isPublic', 'trackIds', 'creatorWallet',
-        'totalDonatedStars', 'totalDonatedGram', 'createdAt', 'updatedAt'
+        'coverUrl', 'primaryGenre', 'isPublic', 'trackIds', 'createdAt', 'updatedAt'
       ])
       && isValidId(data.id)
       && isValidId(data.ownerUid)
@@ -171,9 +161,6 @@ service cloud.firestore {
       && data.primaryGenre is string && data.primaryGenre.size() >= 1 && data.primaryGenre.size() <= 50
       && data.isPublic is bool
       && isValidStringList(data.trackIds, 100)
-      && (!('creatorWallet' in data) || (data.creatorWallet is string && data.creatorWallet.size() <= 80))
-      && (!('totalDonatedStars' in data) || (data.totalDonatedStars is number && data.totalDonatedStars >= 0 && data.totalDonatedStars <= 10000000))
-      && (!('totalDonatedGram' in data) || (data.totalDonatedGram is number && data.totalDonatedGram >= 0 && data.totalDonatedGram <= 10000000))
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -188,44 +175,20 @@ service cloud.firestore {
       && data.createdAt is timestamp;
     }
 
-    function isValidDonation(data) {
-      return data.keys().hasAll([
-        'id', 'fromUid', 'fromTelegram', 'toUid', 'toTelegram',
-        'trackId', 'trackTitle', 'amountStars', 'txHash', 'createdAt'
-      ])
-      && data.keys().hasOnly([
-        'id', 'fromUid', 'fromTelegram', 'toUid', 'toTelegram',
-        'trackId', 'trackTitle', 'targetType', 'amountStars', 'message', 'txHash', 'createdAt'
-      ])
-      && isValidId(data.id)
-      && isValidId(data.fromUid)
-      && data.fromUid == request.auth.uid
-      && data.fromTelegram is string && data.fromTelegram.size() >= 1 && data.fromTelegram.size() <= 64
-      && isValidId(data.toUid)
-      && data.toTelegram is string && data.toTelegram.size() >= 1 && data.toTelegram.size() <= 64
-      && isValidId(data.trackId)
-      && data.trackTitle is string && data.trackTitle.size() >= 1 && data.trackTitle.size() <= 140
-      && (!('targetType' in data) || data.targetType in ['track', 'playlist'])
-      && data.amountStars is number && data.amountStars >= 1 && data.amountStars <= 2500
-      && (!('message' in data) || (data.message is string && data.message.size() <= 200))
-      && data.txHash is string && data.txHash.size() >= 8 && data.txHash.size() <= 128
-      && data.createdAt is timestamp;
-    }
-
     function isValidSubscription(data) {
       return data.keys().hasAll([
-        'userId', 'telegramHandle', 'amountStars', 'currency',
+        'userId', 'telegramHandle', 'amountRub', 'currency',
         'txHash', 'status', 'purchasedAt'
       ])
       && data.keys().hasOnly([
-        'userId', 'telegramHandle', 'amountStars', 'currency',
+        'userId', 'telegramHandle', 'amountRub', 'currency',
         'txHash', 'status', 'purchasedAt'
       ])
       && isValidId(data.userId)
       && data.userId == request.auth.uid
       && isValidHandle(data.telegramHandle)
-      && data.amountStars is number && data.amountStars == 99
-      && data.currency == 'XTR'
+      && data.amountRub is number && data.amountRub == 199
+      && data.currency == 'RUB'
       && data.txHash is string && data.txHash.size() >= 8 && data.txHash.size() <= 128
       && data.status == 'active'
       && data.purchasedAt is timestamp;
@@ -286,22 +249,6 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
-    function isValidCreatorStat(data) {
-      return data.keys().hasAll([
-        'key', 'creatorTelegram', 'artist', 'coverUrl', 'totalStars', 'tipsCount', 'updatedAt'
-      ])
-      && data.keys().hasOnly([
-        'key', 'creatorTelegram', 'artist', 'coverUrl', 'totalStars', 'totalGram', 'tipsCount', 'updatedAt'
-      ])
-      && isValidId(data.key)
-      && data.creatorTelegram is string && data.creatorTelegram.size() >= 1 && data.creatorTelegram.size() <= 64
-      && data.artist is string && data.artist.size() >= 1 && data.artist.size() <= 140
-      && data.coverUrl is string && data.coverUrl.size() <= 100000
-      && data.totalStars is number && data.totalStars > 0 && data.totalStars <= 10000000
-      && data.tipsCount is number && data.tipsCount >= 1 && data.tipsCount <= 1000000
-      && data.updatedAt is timestamp;
-    }
-
     // --- Collection Rules ---
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
@@ -337,7 +284,7 @@ service cloud.firestore {
             'customWallpaperUrl', 'savedWallpapers', 'wallpaperBlur', 'wallpaperDim', 'accentPreset', 'updatedAt'
           ])
           || incoming().diff(existing()).affectedKeys().hasOnly([
-            'starsBalance', 'subscriptionActive', 'subscriptionPlanStars', 'isSupporter', 'totalDonatedStars', 'updatedAt'
+            'subscriptionActive', 'subscriptionPlanRub', 'paidPlusUntil', 'lifetimePlus', 'updatedAt'
           ])
           || incoming().diff(existing()).affectedKeys().hasOnly([
             'likedGenres', 'updatedAt'
@@ -378,7 +325,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (incoming().telegramHandle == existing().telegramHandle || existing().telegramHandle.matches('^@monq_.*'))
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'telegramHandle', 'displayName', 'avatarUrl', 'bio', 'starsBalance', 'isSupporter', 'totalDonatedStars', 'updatedAt'
+          'telegramHandle', 'displayName', 'avatarUrl', 'bio', 'updatedAt'
         ]);
       allow delete: if false;
     }
@@ -438,7 +385,6 @@ service cloud.firestore {
         && isValidPlaylist(incoming())
         && incoming().id == playlistId
         && incoming().ownerUid == request.auth.uid
-        && (!('totalDonatedStars' in incoming()) || incoming().totalDonatedStars == 0)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(playlistId)
@@ -448,35 +394,11 @@ service cloud.firestore {
         && incoming().ownerUid == existing().ownerUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (
-          (existing().ownerUid == request.auth.uid
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'title', 'description', 'coverUrl', 'primaryGenre', 'isPublic', 'trackIds', 'ownerName', 'ownerTelegram', 'updatedAt'
-            ]))
-          || (existing().isPublic == true
-            && existing().ownerUid != request.auth.uid
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'totalDonatedStars', 'updatedAt'
-            ])
-            && incoming().totalDonatedStars is number
-            && (
-              (!('totalDonatedStars' in existing()) && incoming().totalDonatedStars > 0 && incoming().totalDonatedStars <= 2500)
-              || (('totalDonatedStars' in existing()) && incoming().totalDonatedStars > existing().totalDonatedStars && incoming().totalDonatedStars - existing().totalDonatedStars <= 2500)
-            ))
-        );
+        && existing().ownerUid == request.auth.uid
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'description', 'coverUrl', 'primaryGenre', 'isPublic', 'trackIds', 'ownerName', 'ownerTelegram', 'updatedAt'
+        ]);
       allow delete: if isValidId(playlistId) && isVerifiedUser() && existing().ownerUid == request.auth.uid;
-    }
-
-    match /donations/{donationId} {
-      allow get: if isValidId(donationId) && isSignedIn() && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
-      allow list: if isSignedIn() && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
-      allow create: if isValidId(donationId)
-        && isVerifiedUser()
-        && isValidDonation(incoming())
-        && incoming().id == donationId
-        && incoming().createdAt == request.time;
-      allow update: if false;
-      allow delete: if false;
     }
 
     match /subscriptions/{userId} {
@@ -494,7 +416,7 @@ service cloud.firestore {
         && incoming().userId == existing().userId
         && incoming().purchasedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'telegramHandle', 'amountStars', 'currency', 'txHash', 'purchasedAt'
+          'telegramHandle', 'amountRub', 'currency', 'txHash', 'purchasedAt'
         ]);
       allow delete: if false;
     }
@@ -541,28 +463,13 @@ service cloud.firestore {
       allow delete: if isValidId(roomId) && isVerifiedUser() && existing().hostUid == request.auth.uid;
     }
 
+    // Decommissioned collections (donations & stars creator stats removed)
+    match /donations/{donationId} {
+      allow read, write: if false;
+    }
+
     match /creator_stats/{creatorKey} {
-      allow get: if isValidId(creatorKey) && (resource.data.totalStars is number || resource.data.totalGram is number);
-      allow list: if resource.data.totalStars is number || resource.data.totalGram is number;
-      allow create: if isValidId(creatorKey)
-        && isVerifiedUser()
-        && isValidCreatorStat(incoming())
-        && incoming().key == creatorKey
-        && incoming().tipsCount == 1
-        && incoming().updatedAt == request.time;
-      allow update: if isValidId(creatorKey)
-        && isVerifiedUser()
-        && isValidCreatorStat(incoming())
-        && incoming().key == existing().key
-        && incoming().creatorTelegram == existing().creatorTelegram
-        && incoming().totalStars > (('totalStars' in existing()) ? existing().totalStars : existing().totalGram)
-        && incoming().totalStars - (('totalStars' in existing()) ? existing().totalStars : existing().totalGram) <= 2500
-        && incoming().tipsCount == existing().tipsCount + 1
-        && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'totalStars', 'tipsCount', 'artist', 'coverUrl', 'updatedAt'
-        ]);
-      allow delete: if false;
+      allow read, write: if false;
     }
   }
 }

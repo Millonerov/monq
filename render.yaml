@@ -17,3 +17,9 @@ services:
         sync: false
       - key: BOT_SITE_URL
         sync: false
+      - key: APP_URL
+        sync: false
+      - key: PLATEGA_MERCHANT_ID
+        sync: false
+      - key: PLATEGA_SECRET
+        sync: false

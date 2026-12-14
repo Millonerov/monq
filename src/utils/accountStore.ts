@@ -1,6 +1,4 @@
 import {
-  CreatorStat,
-  Donation,
   Playlist,
   Track,
   TrackComment,
@@ -14,14 +12,12 @@ export interface AccountWorkspace {
   userTracks: Track[];
   userPlaylists: Playlist[];
   likes: TrackLike[];
-  donations: Donation[];
   updatedAt: number;
 }
 
 export interface PublicCatalogCache {
   tracks: Track[];
   playlists: Playlist[];
-  creatorStats: CreatorStat[];
   updatedAt: number;
 }
 
@@ -162,7 +158,6 @@ export function readAccountWorkspaceLocal(uid: string): AccountWorkspace | null 
       userTracks: Array.isArray(parsed.userTracks) ? parsed.userTracks : [],
       userPlaylists: Array.isArray(parsed.userPlaylists) ? parsed.userPlaylists : [],
       likes: Array.isArray(parsed.likes) ? parsed.likes : [],
-      donations: Array.isArray(parsed.donations) ? parsed.donations : [],
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
     };
   } catch {
@@ -183,16 +178,15 @@ export function writeAccountWorkspaceLocal(uid: string, ws: AccountWorkspace): v
 export function readPublicCatalogLocal(): PublicCatalogCache {
   try {
     const raw = localStorage.getItem(PUBLIC_CATALOG_KEY);
-    if (!raw) return { tracks: [], playlists: [], creatorStats: [], updatedAt: 0 };
+    if (!raw) return { tracks: [], playlists: [], updatedAt: 0 };
     const parsed = JSON.parse(raw) as Partial<PublicCatalogCache>;
     return {
       tracks: Array.isArray(parsed.tracks) ? parsed.tracks : [],
       playlists: Array.isArray(parsed.playlists) ? parsed.playlists : [],
-      creatorStats: Array.isArray(parsed.creatorStats) ? parsed.creatorStats : [],
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
     };
   } catch {
-    return { tracks: [], playlists: [], creatorStats: [], updatedAt: 0 };
+    return { tracks: [], playlists: [], updatedAt: 0 };
   }
 }
 
@@ -201,7 +195,6 @@ export function writePublicCatalogLocal(catalog: PublicCatalogCache): void {
     const clean = sanitizeForStorage({
       tracks: catalog.tracks.slice(0, 150),
       playlists: catalog.playlists.slice(0, 60),
-      creatorStats: catalog.creatorStats.slice(0, 50),
       updatedAt: catalog.updatedAt || Date.now(),
     });
     localStorage.setItem(PUBLIC_CATALOG_KEY, JSON.stringify(clean));

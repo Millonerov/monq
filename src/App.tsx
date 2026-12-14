@@ -41,10 +41,8 @@ import {
   Send,
   Settings,
   Share2,
-  ShieldCheck,
   Sparkles,
   Trash2,
-  Trophy,
   UserCircle2,
   Users,
   X,
@@ -52,13 +50,19 @@ import {
 import { AddToPlaylistModal } from './components/AddToPlaylistModal';
 import { CrossfadePanel } from './components/AudioFxPopover';
 import { BottomPlayerBar } from './components/BottomPlayerBar';
-import { CreatorModal } from './components/CreatorModal';
 import { CustomizationModal } from './components/CustomizationModal';
 import { DuoWaveModal } from './components/DuoWaveModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FluidWaveAura } from './components/FluidWaveAura';
 import { GramModal } from './components/GramModal';
 import { HomeShortcutButton } from './components/HomeShortcutButton';
+import {
+  LegalDocTab,
+  LegalSupportModal,
+  MONQ_PLUS_PRICE_RUB,
+  MONQ_SUPPORT_CONTACT,
+  PLATEGA_TEST_CODE,
+} from './components/LegalSupportModal';
 import { PlaylistModal } from './components/PlaylistModal';
 import { ShareCardModal } from './components/ShareCardModal';
 import { SplashLoader } from './components/SplashLoader';
@@ -71,8 +75,6 @@ import {
   ACCENT_THEMES,
   AccentPreset,
   COVER_PRESETS,
-  CreatorStat,
-  Donation,
   ListeningRoom,
   Playlist,
   TelegramWebAppUser,
@@ -143,6 +145,7 @@ declare global {
           url: string,
           callback?: (status: 'paid' | 'cancelled' | 'failed' | 'pending') => void
         ) => void;
+        openLink?: (url: string, options?: { try_instant_view?: boolean }) => void;
         openTelegramLink?: (url: string) => void;
         switchInlineQuery?: (
           query: string,
@@ -173,9 +176,27 @@ function parseCreatedAtMs(value: unknown): number | null {
   return null;
 }
 
+function detectInitialLegalDoc(): LegalDocTab | null {
+  if (typeof window === 'undefined') return null;
+  const cleanPath = window.location.pathname.replace(/\/+$/, '').toLowerCase();
+  if (cleanPath === '/privacy') return 'privacy';
+  if (cleanPath === '/terms') return 'terms';
+  if (cleanPath === '/tariffs') return 'tariffs';
+  if (cleanPath === '/support') return 'support';
+
+  const params = new URLSearchParams(window.location.search);
+  const raw = (params.get('doc') || params.get('startapp') || params.get('tgWebAppStartParam') || '')
+    .trim()
+    .toLowerCase();
+  if (raw === 'privacy' || raw === 'terms' || raw === 'tariffs' || raw === 'support') {
+    return raw;
+  }
+  return null;
+}
+
 function MonqWorkspace() {
   const [activeSection, setActiveSection] = useState<NavSection>('preferences');
-  const [openDroplet, setOpenDroplet] = useState<'duo' | 'chart' | null>(null);
+  const [openDroplet, setOpenDroplet] = useState<'duo' | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -202,9 +223,7 @@ function MonqWorkspace() {
   const [publicPlaylists, setPublicPlaylists] = useState<Playlist[]>([]);
   const [userPlaylists, setUserPlaylists] = useState<Playlist[]>([]);
   const [likes, setLikes] = useState<TrackLike[]>([]);
-  const [donations, setDonations] = useState<Donation[]>([]);
   const [trackComments, setTrackComments] = useState<TrackComment[]>([]);
-  const [creatorStats, setCreatorStats] = useState<CreatorStat[]>([]);
 
   // Live Duo Wave Room
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
@@ -304,19 +323,30 @@ function MonqWorkspace() {
   // Modals
   const [playlistModalOpen, setPlaylistModalOpen] = useState(false);
   const [editingPlaylist, setEditingPlaylist] = useState<Playlist | null>(null);
-  const [gramModalMode, setGramModalMode] = useState<'subscription' | 'donate' | null>(null);
-  const [donateTargetTrack, setDonateTargetTrack] = useState<Track | null>(null);
-  const [donateTargetPlaylist, setDonateTargetPlaylist] = useState<Playlist | null>(null);
-  const [creatorModalOpen, setCreatorModalOpen] = useState(false);
+  const [plusModalOpen, setPlusModalOpen] = useState(false);
   const [customizationOpen, setCustomizationOpen] = useState(false);
   const [telegramModalOpen, setTelegramModalOpen] = useState(false);
   const [addToPlaylistTrack, setAddToPlaylistTrack] = useState<Track | null>(null);
   const [duoWaveOpen, setDuoWaveOpen] = useState(false);
   const [shareTrack, setShareTrack] = useState<Track | null>(null);
+  const [legalDocTab, setLegalDocTab] = useState<LegalDocTab | null>(() => detectInitialLegalDoc());
   const [toast, setToast] = useState<string | null>(null);
   const [wavePointerPos, setWavePointerPos] = useState({ x: 0.72, y: 0.48, active: false });
-  const [showSplash, setShowSplash] = useState(true);
+  const [showSplash, setShowSplash] = useState(() => detectInitialLegalDoc() === null);
   const [trialDisclaimerOpen, setTrialDisclaimerOpen] = useState(false);
+
+  const openLegalDoc = (tab: LegalDocTab | null) => {
+    setLegalDocTab(tab);
+    setMobileMenuOpen(false);
+    try {
+      const targetPath = tab ? `/${tab}` : '/';
+      if (window.location.pathname !== targetPath) {
+        window.history.replaceState(null, '', targetPath);
+      }
+    } catch {
+      // ignore history errors in sandboxed iframes
+    }
+  };
   const [tgTrialStartedAt, setTgTrialStartedAt] = useState<number | null>(null);
   const [tgSubscriptionActive, setTgSubscriptionActive] = useState(false);
   const [tgLifetimePlus, setTgLifetimePlus] = useState(false);
@@ -331,8 +361,6 @@ function MonqWorkspace() {
     }
   });
   const [bonusPlusUntil, setBonusPlusUntil] = useState<number>(0);
-  const [starsPlusUntil, setStarsPlusUntil] = useState<number>(0);
-  const [creatorAvailableStars, setCreatorAvailableStars] = useState<number>(0);
   const [referralCreditsCount, setReferralCreditsCount] = useState<number>(0);
   const [shareServiceOpen, setShareServiceOpen] = useState(false);
   const [referralCopied, setReferralCopied] = useState(false);
@@ -398,8 +426,6 @@ function MonqWorkspace() {
             subscriptionActive?: boolean;
             lifetimePlus?: boolean;
             paidPlusUntil?: number;
-            starsPlusUntil?: number;
-            availableDonationStars?: number;
             bonusPlusUntil?: number;
             referralCreditsCount?: number;
           }>(r) : null))
@@ -418,12 +444,6 @@ function MonqWorkspace() {
               if (typeof data.paidPlusUntil === 'number' && data.paidPlusUntil > Date.now()) {
                 setPaidPlusUntil((prev) => Math.max(prev, data.paidPlusUntil || 0));
                 setTgSubscriptionActive(true);
-              }
-              if (typeof data.starsPlusUntil === 'number' && data.starsPlusUntil > 0) {
-                setStarsPlusUntil((prev) => Math.max(prev, data.starsPlusUntil || 0));
-              }
-              if (typeof data.availableDonationStars === 'number') {
-                setCreatorAvailableStars(data.availableDonationStars);
               }
               if (typeof data.bonusPlusUntil === 'number' && data.bonusPlusUntil > 0) {
                 setBonusPlusUntil((prev) => Math.max(prev, data.bonusPlusUntil || 0));
@@ -444,7 +464,7 @@ function MonqWorkspace() {
       ).trim();
 
       if (startParam === 'plus') {
-        setGramModalMode('subscription');
+        setPlusModalOpen(true);
       } else if (startParam.startsWith('ref_')) {
         const refFromTg = startParam.slice(4).trim();
         if (/^[a-zA-Z0-9_-]{3,128}$/.test(refFromTg)) {
@@ -509,7 +529,7 @@ function MonqWorkspace() {
       setDuoWaveOpen(true);
     }
     if (params.get('plus') === '1' || urlStartParam === 'plus') {
-      setGramModalMode('subscription');
+      setPlusModalOpen(true);
     }
     if (!window.Telegram?.WebApp && urlStartParam.startsWith('trk_')) {
       const token = urlStartParam.slice(4).trim();
@@ -546,8 +566,7 @@ function MonqWorkspace() {
 
   const pushWorkspaceSync = (
     uid: string,
-    ws: AccountWorkspace,
-    creatorStat?: CreatorStat
+    ws: AccountWorkspace
   ) => {
     if (!uid) return;
     writeAccountWorkspaceLocal(uid, ws);
@@ -557,8 +576,6 @@ function MonqWorkspace() {
       userTracks: ws.userTracks,
       userPlaylists: ws.userPlaylists,
       likes: ws.likes,
-      donations: ws.donations,
-      ...(creatorStat ? { creatorStat } : {}),
     });
     fetch('/api/account/workspace', {
       method: 'PUT',
@@ -570,31 +587,23 @@ function MonqWorkspace() {
   const loadPublicData = async () => {
     const localCat = readPublicCatalogLocal();
     if (localCat.playlists.length > 0) setPublicPlaylists(localCat.playlists);
-    if (localCat.creatorStats.length > 0) setCreatorStats(localCat.creatorStats);
 
     let nextPlaylists = localCat.playlists;
-    let nextStats = localCat.creatorStats;
 
     try {
       const res = await fetch('/api/catalog/public');
       if (res.ok) {
         const parsed = await parseJsonSafe<{
           playlists?: Playlist[];
-          creatorStats?: CreatorStat[];
         }>(res);
         const data = parsed.ok && parsed.data ? parsed.data : {};
         if (Array.isArray(data.playlists)) {
           nextPlaylists = data.playlists;
           setPublicPlaylists(nextPlaylists);
         }
-        if (Array.isArray(data.creatorStats)) {
-          nextStats = data.creatorStats;
-          setCreatorStats(nextStats);
-        }
         writePublicCatalogLocal({
           tracks: [],
           playlists: nextPlaylists,
-          creatorStats: nextStats,
           updatedAt: Date.now(),
         });
       }
@@ -604,11 +613,8 @@ function MonqWorkspace() {
 
     // Non-blocking optional Firestore merge with strict 2s timeout
     try {
-      const [plSnap, statsSnap] = await withTimeout(
-        Promise.all([
-          getDocs(query(collection(db, 'playlists'), where('isPublic', '==', true), limit(30))),
-          getDocs(query(collection(db, 'creator_stats'), limit(30))),
-        ]),
+      const plSnap = await withTimeout(
+        getDocs(query(collection(db, 'playlists'), where('isPublic', '==', true), limit(30))),
         2200
       );
 
@@ -620,20 +626,10 @@ function MonqWorkspace() {
       });
       nextPlaylists = Array.from(pMap.values());
 
-      const sMap = new Map<string, CreatorStat>();
-      nextStats.forEach((s) => sMap.set(s.key, s));
-      statsSnap.docs.forEach((d) => {
-        const s = d.data() as CreatorStat;
-        sMap.set(s.key, s);
-      });
-      nextStats = Array.from(sMap.values());
-
       setPublicPlaylists(nextPlaylists);
-      setCreatorStats(nextStats);
       writePublicCatalogLocal({
         tracks: [],
         playlists: nextPlaylists,
-        creatorStats: nextStats,
         updatedAt: Date.now(),
       });
     } catch {
@@ -657,9 +653,7 @@ function MonqWorkspace() {
     setTgSubscriptionActive(false);
     setTgLifetimePlus(false);
     setPaidPlusUntil(0);
-    setStarsPlusUntil(0);
     setBonusPlusUntil(0);
-    setCreatorAvailableStars(0);
     setReferralCreditsCount(0);
     setPromoLifetimeReceipt(null);
     setTgTrialStartedAt(null);
@@ -688,11 +682,10 @@ function MonqWorkspace() {
         telegramHandle: tgHandle,
         displayName,
         ...(avatarUrl ? { avatarUrl } : {}),
-        starsBalance: 0,
         subscriptionActive: false,
         lifetimePlus: false,
         paidPlusUntil: 0,
-        subscriptionPlanStars: 99,
+        subscriptionPlanRub: 199,
         customWallpaperUrl: guestWallpaper || '',
         savedWallpapers: guestSavedWallpapers,
         wallpaperBlur: guestBlur,
@@ -738,13 +731,11 @@ function MonqWorkspace() {
     const localTracks = rawLocalTracks.filter((t) => isEligibleMusicTrack(t, false));
     const localPlaylists = localWs?.userPlaylists || [];
     const localLikes = localWs?.likes || [];
-    const localDonations = localWs?.donations || [];
 
     setProfile(workingProfile);
     setUserTracks(localTracks);
     setUserPlaylists(localPlaylists);
     setLikes(localLikes);
-    setDonations(localDonations);
     if (workingProfile.lifetimePlus) setTgLifetimePlus(true);
     if (localPaidUntil > Date.now()) setPaidPlusUntil(localPaidUntil);
     if (localHasValidSub) setTgSubscriptionActive(true);
@@ -755,7 +746,6 @@ function MonqWorkspace() {
         userTracks: [],
         userPlaylists: [],
         likes: [],
-        donations: [],
         updatedAt: Date.now(),
       });
     }
@@ -799,8 +789,6 @@ function MonqWorkspace() {
         paidPlusUntil?: number;
         firstSeenAt?: number;
         bonusPlusUntil?: number;
-        starsPlusUntil?: number;
-        availableDonationStars?: number;
         referralCreditsCount?: number;
         workspace?: AccountWorkspace | null;
       }>(r) : null))
@@ -818,12 +806,6 @@ function MonqWorkspace() {
         }
         if (serverSubActive) {
           setTgSubscriptionActive(true);
-        }
-        if (typeof data?.starsPlusUntil === 'number' && data.starsPlusUntil > 0) {
-          setStarsPlusUntil((prev) => Math.max(prev, data.starsPlusUntil || 0));
-        }
-        if (typeof data?.availableDonationStars === 'number') {
-          setCreatorAvailableStars(data.availableDonationStars);
         }
         if (typeof data?.bonusPlusUntil === 'number' && data.bonusPlusUntil > 0) {
           setBonusPlusUntil((prev) => Math.max(prev, data.bonusPlusUntil || 0));
@@ -852,7 +834,6 @@ function MonqWorkspace() {
           );
           const mergedTracks = mergeById(localTracks, cleanRemoteTracks);
           const mergedPlaylists = mergeById(localPlaylists, remote.userPlaylists || []);
-          const mergedDonations = mergeById(localDonations, remote.donations || []);
 
           const likesMap = new Map<string, TrackLike>();
           (remote.likes || []).forEach((l) => likesMap.set(l.trackId, l));
@@ -887,13 +868,11 @@ function MonqWorkspace() {
           setUserTracks(mergedTracks);
           setUserPlaylists(mergedPlaylists);
           setLikes(mergedLikes);
-          setDonations(mergedDonations);
           writeAccountWorkspaceLocal(uid, {
             profile: mergedProfile,
             userTracks: mergedTracks,
             userPlaylists: mergedPlaylists,
             likes: mergedLikes,
-            donations: mergedDonations,
             updatedAt: Math.max(remote.updatedAt || 0, localWs?.updatedAt || 0, Date.now()),
           });
         } else {
@@ -903,7 +882,6 @@ function MonqWorkspace() {
             userTracks: localTracks,
             userPlaylists: localPlaylists,
             likes: localLikes,
-            donations: localDonations,
             updatedAt: Date.now(),
           });
         }
@@ -1099,34 +1077,6 @@ function MonqWorkspace() {
       window.clearTimeout(timer);
     };
   }, [searchQuery]);
-
-  const creatorChart = useMemo(() => {
-    const statsByHandle = new Map<string, CreatorStat>();
-    creatorStats.forEach((s) => statsByHandle.set(s.creatorTelegram, s));
-
-    const merged = new Map<string, CreatorStat & { sampleTrack?: Track }>();
-    for (const track of allTracks) {
-      const existingStat = statsByHandle.get(track.creatorTelegram);
-      if (!merged.has(track.creatorTelegram)) {
-        const key = track.creatorTelegram.replace(/[^a-zA-Z0-9_]/g, '_') || 'creator';
-        merged.set(track.creatorTelegram, {
-          key: existingStat?.key || key,
-          creatorTelegram: track.creatorTelegram,
-          artist: existingStat?.artist || track.artist,
-          coverUrl: existingStat?.coverUrl || track.coverUrl,
-          totalStars:
-            existingStat?.totalStars ??
-            existingStat?.totalGram ??
-            Math.max(1, Math.round((track.playsCount || 100) / 100)),
-          tipsCount: existingStat?.tipsCount ?? 1,
-          sampleTrack: track,
-        });
-      }
-    }
-    return Array.from(merged.values()).sort(
-      (a, b) => (b.totalStars ?? b.totalGram ?? 0) - (a.totalStars ?? a.totalGram ?? 0)
-    );
-  }, [allTracks, creatorStats]);
 
   const { beforeTracks, afterTracks } = useMemo(() => {
     const pool = queue.length > 0 ? queue : waveRecommendations;
@@ -1356,9 +1306,6 @@ function MonqWorkspace() {
   const activeAccent: AccentPreset = profile?.accentPreset ?? guestAccent;
   const accent = ACCENT_THEMES[activeAccent];
 
-  const effectiveStarsPlusUntil = Math.max(starsPlusUntil, Number(profile?.starsPlusUntil || 0));
-  const starsPlusMsLeft = Math.max(0, effectiveStarsPlusUntil - nowMs);
-  const starsPlusDaysLeft = starsPlusMsLeft > 0 ? Math.ceil(starsPlusMsLeft / (24 * 60 * 60 * 1000)) : 0;
   const effectiveBonusUntil = Math.max(bonusPlusUntil, Number(profile?.bonusPlusUntil || 0));
   const bonusMsLeft = Math.max(0, effectiveBonusUntil - nowMs);
   const bonusDaysLeft = bonusMsLeft > 0 ? Math.ceil(bonusMsLeft / (24 * 60 * 60 * 1000)) : 0;
@@ -1369,7 +1316,7 @@ function MonqWorkspace() {
   );
   const isPaidSubscription = Boolean(isLifetimeSubscription || paidPlusMsLeft > 0);
   const hasPlusAccess = Boolean(
-    isPaidSubscription || bonusMsLeft > 0 || starsPlusMsLeft > 0 || tgSubscriptionActive
+    isPaidSubscription || bonusMsLeft > 0 || tgSubscriptionActive
   );
   const entryTimestampMs = useMemo(() => {
     const uidLocalFirstSeen = getOrCreateFirstSeenForUid(activeUid || 'guest');
@@ -1688,10 +1635,8 @@ function MonqWorkspace() {
   const guardListeningAccess = (): boolean => {
     if (hasListeningAccess) return true;
     setIsPlaying(false);
-    setDonateTargetTrack(null);
-    setDonateTargetPlaylist(null);
-    setGramModalMode('subscription');
-    showToast('7 дней бесплатного доступа завершились — подключите Monq Plus (99 звёзд)');
+    setPlusModalOpen(true);
+    showToast('7 дней бесплатного доступа завершились — подключите Monq Plus (199 ₽)');
     return false;
   };
 
@@ -2409,7 +2354,6 @@ function MonqWorkspace() {
         userTracks,
         userPlaylists,
         likes: nextLikes,
-        donations,
         updatedAt: Date.now(),
       });
     }
@@ -2483,7 +2427,6 @@ function MonqWorkspace() {
         ownerName: profile.displayName,
         ownerTelegram: profile.telegramHandle,
         ...data,
-        totalDonatedStars: 0,
         createdAt: Date.now(),
         updatedAt: Date.now(),
       };
@@ -2500,7 +2443,6 @@ function MonqWorkspace() {
       userTracks,
       userPlaylists: nextUserPlaylists,
       likes,
-      donations,
       updatedAt: Date.now(),
     });
   };
@@ -2526,7 +2468,6 @@ function MonqWorkspace() {
       userTracks,
       userPlaylists: nextUserPlaylists,
       likes,
-      donations,
       updatedAt: Date.now(),
     });
     showToast(nextPublic ? 'Плейлист открыт в общий доступ' : 'Плейлист скрыт');
@@ -2543,7 +2484,6 @@ function MonqWorkspace() {
       userTracks,
       userPlaylists: nextUserPlaylists,
       likes,
-      donations,
       updatedAt: Date.now(),
     });
     if (authUser) {
@@ -2581,7 +2521,6 @@ function MonqWorkspace() {
       userTracks: nextUserTracks,
       userPlaylists: nextUserPlaylists,
       likes,
-      donations,
       updatedAt: Date.now(),
     });
     showToast(exists ? 'Убрано из плейлиста' : 'Добавлено в плейлист');
@@ -2610,7 +2549,7 @@ function MonqWorkspace() {
         ...profile,
         subscriptionActive: true,
         ...(isPromoTx ? { lifetimePlus: true } : { paidPlusUntil: nextPaidUntil }),
-        subscriptionPlanStars: 99,
+        subscriptionPlanRub: 199,
         updatedAt: now,
       };
       setProfile(nextProfile);
@@ -2619,7 +2558,6 @@ function MonqWorkspace() {
         userTracks,
         userPlaylists,
         likes,
-        donations,
         updatedAt: now,
       });
     }
@@ -2627,20 +2565,20 @@ function MonqWorkspace() {
       setDoc(doc(db, 'subscriptions', authUser.uid), {
         userId: authUser.uid,
         telegramHandle: profile.telegramHandle,
-        amountStars: 99,
-        currency: 'XTR',
+        amountRub: 199,
+        currency: 'RUB',
         txHash: cleanTx,
         status: 'active',
         purchasedAt: serverTimestamp(),
       }).catch(() => {});
       updateDoc(doc(db, 'users', authUser.uid), {
         subscriptionActive: true,
-        subscriptionPlanStars: 99,
+        subscriptionPlanRub: 199,
         updatedAt: serverTimestamp(),
       }).catch(() => {});
     }
     if (!isPromoTx) {
-      showToast('Подписка Monq Plus (99 звёзд) активирована на 30 дней!');
+      showToast('Подписка Monq Plus (199 ₽) активирована на 30 дней!');
     }
   };
 
@@ -2736,122 +2674,6 @@ function MonqWorkspace() {
     }
   };
 
-  const openDonationModal = async (target: { track?: Track; playlist?: Playlist }) => {
-    const playlist = target.playlist || null;
-    const track = target.track || null;
-    if (!playlist && !track) return;
-
-    setDonateTargetTrack(track);
-    setDonateTargetPlaylist(playlist);
-    setGramModalMode('donate');
-  };
-
-  const handleSendDonation = async (
-    target: { track?: Track; playlist?: Playlist },
-    amountStars: number,
-    message: string,
-    verifiedTxHash: string
-  ) => {
-    const track = target.track;
-    const playlist = target.playlist;
-    if (!track && !playlist) return;
-
-    if (!activeUid || !profile) {
-      showToast(`Донат ${amountStars} зв. зачислен на аккаунт автора!`);
-      return;
-    }
-
-    if (playlist) {
-      if (!playlist.isPublic) {
-        throw new Error('Донаты доступны только для публичных плейлистов');
-      }
-      if (playlist.ownerUid === activeUid) {
-        throw new Error('Вы автор плейлиста — донаты на него принимаются от других слушателей');
-      }
-    }
-
-    const targetId = playlist ? playlist.id : track!.id;
-    const targetTitle = playlist ? playlist.title : track!.title;
-    const toUid = playlist ? playlist.ownerUid : track!.ownerUid;
-    const toTelegram = playlist ? playlist.ownerTelegram : track!.creatorTelegram;
-    const statArtist = playlist ? playlist.ownerName || playlist.ownerTelegram : track!.artist;
-    const statCover = playlist ? playlist.coverUrl : track!.coverUrl;
-
-    const donationId = `don_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const txHash = verifiedTxHash.trim().slice(0, 128);
-
-    const donation: Donation = {
-      id: donationId,
-      fromUid: activeUid,
-      fromTelegram: profile.telegramHandle,
-      toUid,
-      toTelegram,
-      trackId: targetId,
-      trackTitle: targetTitle,
-      targetType: playlist ? 'playlist' : 'track',
-      amountStars,
-      ...(message ? { message } : {}),
-      txHash,
-      createdAt: Date.now(),
-    };
-
-    const prevDonated = profile.totalDonatedStars ?? profile.totalDonatedGram ?? 0;
-    const nextDonatedTotal = Math.round(prevDonated + amountStars);
-    const nextProfile: UserProfile = {
-      ...profile,
-      isSupporter: true,
-      totalDonatedStars: nextDonatedTotal,
-      updatedAt: Date.now(),
-    };
-    const nextDonations = [donation, ...donations];
-    setProfile(nextProfile);
-    setDonations(nextDonations);
-
-    if (playlist) {
-      const prevPlStars = playlist.totalDonatedStars ?? playlist.totalDonatedGram ?? 0;
-      const nextPlaylistStars = Math.round(prevPlStars + amountStars);
-      setPublicPlaylists((prev) =>
-        prev.map((p) => (p.id === playlist.id ? { ...p, totalDonatedStars: nextPlaylistStars } : p))
-      );
-      if (selectedPlaylist?.id === playlist.id) {
-        setSelectedPlaylist((prev) =>
-          prev ? { ...prev, totalDonatedStars: nextPlaylistStars } : prev
-        );
-      }
-    }
-
-    const creatorKey = toTelegram.replace(/[^a-zA-Z0-9_]/g, '_') || 'creator';
-    const existingStat = creatorStats.find((s) => s.key === creatorKey);
-    const nextStat: CreatorStat = {
-      key: creatorKey,
-      creatorTelegram: toTelegram,
-      artist: statArtist,
-      coverUrl: statCover,
-      totalStars: Math.round((existingStat?.totalStars ?? existingStat?.totalGram ?? 0) + amountStars),
-      tipsCount: (existingStat?.tipsCount ?? 0) + 1,
-    };
-    setCreatorStats((prev) => [nextStat, ...prev.filter((s) => s.key !== creatorKey)]);
-
-    pushWorkspaceSync(
-      activeUid,
-      {
-        profile: nextProfile,
-        userTracks,
-        userPlaylists,
-        likes,
-        donations: nextDonations,
-        updatedAt: Date.now(),
-      },
-      nextStat
-    );
-
-    showToast(
-      playlist
-        ? `Донат ${amountStars} зв. за плейлист «${playlist.title}» зачислен автору ${toTelegram}`
-        : `Донат ${amountStars} зв. автоматически зачислен на аккаунт ${toTelegram}`
-    );
-  };
-
   const handleAddTrackComment = async (text: string, reaction?: string) => {
     if (!currentTrack) return;
     if (!activeUid || !profile) {
@@ -2913,9 +2735,7 @@ function MonqWorkspace() {
   const handleCreateDuoRoom = async () => {
     if (!hasPlusAccess) {
       setDuoWaveOpen(false);
-      setDonateTargetTrack(null);
-      setDonateTargetPlaylist(null);
-      setGramModalMode('subscription');
+      setPlusModalOpen(true);
       showToast('Приглашать в «Слушать вдвоём» могут только подписчики Monq Plus');
       return;
     }
@@ -3049,7 +2869,6 @@ function MonqWorkspace() {
       userTracks,
       userPlaylists,
       likes,
-      donations,
       updatedAt: Date.now(),
     });
     showToast('Оформление сохранено в вашем профиле');
@@ -3336,41 +3155,12 @@ function MonqWorkspace() {
                     <span className="absolute top-0.5 right-0.5 w-2 h-2 rounded-full bg-emerald-400" />
                   )}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setOpenDroplet((prev) => (prev === 'chart' ? null : 'chart'))}
-                  aria-label="Чарт авторов недели"
-                  title="Чарт авторов недели"
-                  className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors ${
-                    openDroplet === 'chart'
-                      ? 'bg-amber-400 text-zinc-950'
-                      : 'bg-white/[0.08] text-zinc-200 hover:bg-white/[0.16]'
-                  }`}
-                >
-                  <Trophy className="w-4 h-4" />
-                </button>
               </div>
             )}
           </div>
 
-          {/* Right: Mobile Quick Icons + Search & Monq Plus (Zero Glows) */}
+          {/* Right: Search & Monq Plus (Zero Glows) */}
           <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0 min-w-0">
-            {isWaveScreen && (
-              <div className="lg:hidden flex items-center">
-                <button
-                  type="button"
-                  onClick={() => setOpenDroplet((prev) => (prev === 'chart' ? null : 'chart'))}
-                  aria-label="Чарт авторов недели"
-                  className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors ${
-                    openDroplet === 'chart'
-                      ? 'bg-amber-400 text-zinc-950'
-                      : 'bg-white/[0.08] text-zinc-200'
-                  }`}
-                >
-                  <Trophy className="w-4 h-4" />
-                </button>
-              </div>
-            )}
 
             <button
               type="button"
@@ -3422,11 +3212,7 @@ function MonqWorkspace() {
 
             <button
               type="button"
-              onClick={() => {
-                setDonateTargetTrack(null);
-                setDonateTargetPlaylist(null);
-                setGramModalMode('subscription');
-              }}
+              onClick={() => setPlusModalOpen(true)}
               className="h-9 sm:h-auto px-3 sm:px-4 sm:py-1.5 rounded-full bg-white text-zinc-950 hover:bg-zinc-200 text-[11px] sm:text-xs font-semibold tracking-normal transition-colors whitespace-nowrap shrink-0"
             >
               {hasPlusAccess ? (
@@ -3444,7 +3230,7 @@ function MonqWorkspace() {
                   </span>
                 </>
               ) : (
-                'Monq Plus · 99★'
+                `Monq Plus · ${MONQ_PLUS_PRICE_RUB} ₽`
               )}
             </button>
           </div>
@@ -3576,7 +3362,37 @@ function MonqWorkspace() {
                 </nav>
               </div>
 
-              <div className="space-y-2">
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => openLegalDoc('tariffs')}
+                    className="py-2 px-2.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-zinc-300 hover:text-white text-left"
+                  >
+                    Тарифы
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openLegalDoc('support')}
+                    className="py-2 px-2.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-zinc-300 hover:text-white text-left"
+                  >
+                    Поддержка
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openLegalDoc('terms')}
+                    className="py-2 px-2.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-zinc-300 hover:text-white text-left"
+                  >
+                    Соглашение
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openLegalDoc('privacy')}
+                    className="py-2 px-2.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-zinc-300 hover:text-white text-left"
+                  >
+                    Конфиденц.
+                  </button>
+                </div>
                 <HomeShortcutButton variant="drawer" onActionToast={showToast} />
                 <button
                   type="button"
@@ -3675,9 +3491,6 @@ function MonqWorkspace() {
                       onPlay={(t) => playTrack(t, searchResults.tracks)}
                       onWarm={(t) => warmAudioUrl(t.audioUrl)}
                       onToggleLike={handleToggleLike}
-                      onDonate={(t) => {
-                        void openDonationModal({ track: t });
-                      }}
                     />
                   </div>
                 )}
@@ -3814,9 +3627,7 @@ function MonqWorkspace() {
                   <div className="flex-1 min-w-0 space-y-2">
                     <p className="text-xs text-zinc-400">
                       {selectedPlaylist.primaryGenre} · {selectedPlaylist.ownerTelegram} ·{' '}
-                      {selectedPlaylist.isPublic
-                        ? `Публичный · собрано ${selectedPlaylist.totalDonatedStars ?? selectedPlaylist.totalDonatedGram ?? 0} зв.`
-                        : 'Закрытый (только для вас)'}
+                      {selectedPlaylist.isPublic ? 'Публичный' : 'Закрытый (только для вас)'}
                     </p>
                     <h2 className="text-2xl sm:text-3xl font-bold text-white truncate">
                       {selectedPlaylist.title}
@@ -3840,23 +3651,6 @@ function MonqWorkspace() {
                         <Play className="w-3.5 h-3.5 fill-current" />
                         Слушать
                       </button>
-
-                      {selectedPlaylist.isPublic && (!activeUid || selectedPlaylist.ownerUid !== activeUid) && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (!activeUid) {
-                              setTelegramModalOpen(true);
-                              return;
-                            }
-                            void openDonationModal({ playlist: selectedPlaylist });
-                          }}
-                          className="px-4 py-2 rounded-full bg-sky-400/15 hover:bg-sky-400/25 border border-sky-400/40 text-xs font-semibold text-sky-300 flex items-center gap-1.5 transition-colors"
-                        >
-                          <Sparkles className="w-3.5 h-3.5" />
-                          Поддержать плейлист
-                        </button>
-                      )}
 
                       {selectedPlaylist.id !== 'monq_favorites' && activeUid && selectedPlaylist.ownerUid === activeUid && (
                         <>
@@ -3905,9 +3699,6 @@ function MonqWorkspace() {
                     onPlay={(t) => playTrack(t, selectedPlaylistTracks)}
                     onWarm={(t) => warmAudioUrl(t.audioUrl)}
                     onToggleLike={handleToggleLike}
-                    onDonate={(t) => {
-                      void openDonationModal({ track: t });
-                    }}
                   />
                 )}
               </motion.div>
@@ -3929,7 +3720,6 @@ function MonqWorkspace() {
                   waveSettings={waveSettings}
                   trackComments={trackComments}
                   activeRoom={activeRoom}
-                  creatorChart={creatorChart}
                   beforeTracks={beforeTracks}
                   afterTracks={afterTracks}
                   openDroplet={openDroplet}
@@ -3950,9 +3740,6 @@ function MonqWorkspace() {
                   onPrev={handlePrev}
                   onSeek={handleSeek}
                   onToggleLike={() => currentTrack && handleToggleLike(currentTrack)}
-                  onOpenDonate={(t) => {
-                    void openDonationModal({ track: t });
-                  }}
                   onOpenShare={(t) => setShareTrack(t)}
                   onOpenDuoWave={() => setDuoWaveOpen(true)}
                   onSendReaction={handleSendRoomReaction}
@@ -4013,19 +3800,16 @@ function MonqWorkspace() {
 
                     <button
                       type="button"
-                      onClick={() => {
-                        setDonateTargetTrack(null);
-                        setGramModalMode('subscription');
-                      }}
+                      onClick={() => setPlusModalOpen(true)}
                       className="flex items-center gap-3.5 p-3 rounded-2xl bg-white/[0.05] hover:bg-white/[0.08] transition-colors text-left"
                     >
                       <div className="w-12 h-12 rounded-xl bg-white/10 flex items-center justify-center shrink-0">
                         <Sparkles className={`w-5 h-5 ${accent.text}`} />
                       </div>
                       <div className="min-w-0">
-                        <p className="text-sm font-semibold text-white">Monq Plus · 99 звёзд</p>
+                        <p className="text-sm font-semibold text-white">Monq Plus · {MONQ_PLUS_PRICE_RUB} ₽</p>
                         <p className="text-xs text-zinc-400">
-                          Фиксированная цена в Звёздах Telegram
+                          30 дней · СБП НСПК и криптоплатежи
                         </p>
                       </div>
                     </button>
@@ -4060,60 +3844,7 @@ function MonqWorkspace() {
                       onPlay={(t) => playTrack(t, allTracks)}
                       onWarm={(t) => warmAudioUrl(t.audioUrl)}
                       onToggleLike={handleToggleLike}
-                      onDonate={(t) => {
-                        void openDonationModal({ track: t });
-                      }}
                     />
-                  )}
-                </section>
-
-                {/* "Чарт авторов недели · Поддержите донатом" */}
-                <section className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-lg font-bold text-white">Чарт авторов недели · Звёзды</h2>
-                    <span className="text-xs text-zinc-400">По сборам и донатам</span>
-                  </div>
-                  {creatorChart.length === 0 ? (
-                    <p className="text-xs text-zinc-500 p-4 rounded-2xl bg-white/[0.03]">
-                      Чарт авторов наполняется по мере публикаций и донатов от слушателей.
-                    </p>
-                  ) : (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-                      {creatorChart.slice(0, 4).map((creator, idx) => (
-                        <div
-                          key={creator.key}
-                          className="p-3.5 rounded-2xl bg-white/[0.04] hover:bg-white/[0.06] transition-colors flex items-center gap-3 relative"
-                        >
-                          <span className="absolute top-2.5 right-3 font-mono-nums text-[11px] font-bold text-amber-400">
-                            #{idx + 1}
-                          </span>
-                          <img
-                            src={creator.coverUrl}
-                            alt={creator.artist}
-                            className="w-14 h-14 rounded-full object-cover shrink-0"
-                          />
-                          <div className="min-w-0 flex-1 space-y-1">
-                            <p className="text-sm font-semibold text-white truncate pr-5">
-                              {creator.artist}
-                            </p>
-                            <p className="text-xs text-amber-300 font-mono-nums truncate">
-                              {creator.totalStars ?? creator.totalGram ?? 0} зв. · {creator.creatorTelegram}
-                            </p>
-                            {creator.sampleTrack && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  void openDonationModal({ track: creator.sampleTrack! });
-                                }}
-                                className="mt-1 px-3 py-1 rounded-full bg-white/10 hover:bg-white/20 text-[11px] font-medium text-white transition-colors"
-                              >
-                                Поддержать
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
                   )}
                 </section>
               </motion.div>
@@ -4159,9 +3890,6 @@ function MonqWorkspace() {
                       onPlay={(t) => playTrack(t, likedTracksList)}
                       onWarm={(t) => warmAudioUrl(t.audioUrl)}
                       onToggleLike={handleToggleLike}
-                      onDonate={(t) => {
-                        void openDonationModal({ track: t });
-                      }}
                     />
                   )}
                 </section>
@@ -4237,7 +3965,7 @@ function MonqWorkspace() {
                 </section>
               </motion.div>
             ) : (
-              /* SETTINGS & CUSTOMIZATION + TELEGRAM + ЗВЁЗДЫ TELEGRAM */
+              /* SETTINGS & CUSTOMIZATION + TELEGRAM + ОПЛАТА В РУБЛЯХ */
               <motion.div
                 key="settings-view"
                 initial={{ opacity: 0, y: 10 }}
@@ -4271,12 +3999,6 @@ function MonqWorkspace() {
                                       .join(' ')
                                   : 'Слушатель Monq')}
                             </h2>
-                            {profile?.isSupporter && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-400/15 text-amber-300 text-[10px] font-semibold">
-                                <Sparkles className="w-3 h-3" />
-                                Саппортер · Звёзды
-                              </span>
-                            )}
                           </div>
                           <p className="text-xs text-zinc-400 flex items-center gap-1.5 flex-wrap">
                             <span>
@@ -4314,20 +4036,6 @@ function MonqWorkspace() {
                         {isTelegramPermanentlyLinked
                           ? 'Telegram закреплён'
                           : 'Синхронизация с ботом'}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (!activeUid && !detectedTgUser) {
-                            setTelegramModalOpen(true);
-                            return;
-                          }
-                          setCreatorModalOpen(true);
-                        }}
-                        className="px-4 py-2 rounded-full bg-white/10 text-xs font-medium text-zinc-100 hover:bg-white/15 flex items-center gap-1.5 transition-colors"
-                      >
-                        Баланс автора
                       </button>
 
                       <button
@@ -4438,14 +4146,12 @@ function MonqWorkspace() {
 
                     <div className="p-4 rounded-xl bg-black/30 flex items-center justify-between gap-4">
                       <div>
-                        <p className="text-sm font-semibold text-white">Monq Plus · 99 звёзд</p>
+                        <p className="text-sm font-semibold text-white">Monq Plus · {MONQ_PLUS_PRICE_RUB} ₽</p>
                         <p className="text-xs text-zinc-400 mt-0.5">
                           {isLifetimeSubscription ? (
                             'Пожизненный доступ Monq Plus активен (промокод)'
                           ) : isPaidSubscription && effectivePaidPlusUntil > Date.now() ? (
                             `Подписка активна до ${new Date(effectivePaidPlusUntil).toLocaleDateString('ru-RU')} · без автосписаний с карты`
-                          ) : starsPlusDaysLeft > 0 ? (
-                            `Оплачено с донатных звёзд: осталось ${starsPlusDaysLeft} дн. (баланс: ${creatorAvailableStars} зв.)`
                           ) : bonusDaysLeft > 0 ? (
                             `Бонус по приглашениям активен: осталось ${bonusDaysLeft} дн.`
                           ) : isTrialActive ? (
@@ -4456,21 +4162,56 @@ function MonqWorkspace() {
                               </span>
                             </span>
                           ) : (
-                            'Бесплатные 7 дней истекли · оформите за 99 звёзд или накопите с донатов'
+                            `Бесплатные 7 дней истекли · оформите за ${MONQ_PLUS_PRICE_RUB} ₽ в месяц`
                           )}
                         </p>
                       </div>
                       <button
                         type="button"
-                        onClick={() => {
-                          setDonateTargetTrack(null);
-                          setDonateTargetPlaylist(null);
-                          setGramModalMode('subscription');
-                        }}
+                        onClick={() => setPlusModalOpen(true)}
                         className={`px-3.5 py-2 rounded-full text-xs font-semibold shrink-0 ${accent.button}`}
                       >
-                        {hasPlusAccess ? 'Активна' : '99 звёзд'}
+                        {hasPlusAccess ? 'Активна' : `${MONQ_PLUS_PRICE_RUB} ₽`}
                       </button>
+                    </div>
+
+                    <div className="pt-3 border-t border-white/10 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs font-semibold text-white">Документы, тарифы и поддержка</p>
+                        <span className="text-[11px] text-zinc-400">
+                          {MONQ_SUPPORT_CONTACT} · {PLATEGA_TEST_CODE}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => openLegalDoc('tariffs')}
+                          className="px-3.5 py-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-zinc-100 transition-colors"
+                        >
+                          Тарифы и цены
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openLegalDoc('terms')}
+                          className="px-3.5 py-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-zinc-100 transition-colors"
+                        >
+                          Пользовательское соглашение
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openLegalDoc('privacy')}
+                          className="px-3.5 py-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-zinc-100 transition-colors"
+                        >
+                          Политика конфиденциальности
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openLegalDoc('support')}
+                          className="px-3.5 py-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-zinc-100 transition-colors"
+                        >
+                          Поддержка ({MONQ_SUPPORT_CONTACT})
+                        </button>
+                      </div>
                     </div>
                   </div>
 
@@ -4716,31 +4457,6 @@ function MonqWorkspace() {
                     </div>
                   </div>
                 </div>
-
-                <div className="space-y-3">
-                  <h3 className="text-sm font-semibold text-white">
-                    История донатов в Звёздах ({donations.length})
-                  </h3>
-                  {donations.length === 0 ? (
-                    <div className="p-4 rounded-xl bg-white/[0.03] text-xs text-zinc-500 flex items-center gap-2">
-                      <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
-                      Все отправленные и полученные донаты авторам фиксируются здесь.
-                    </div>
-                  ) : (
-                    <div className="divide-y divide-white/5 rounded-xl bg-white/[0.03]">
-                      {donations.map((d) => (
-                        <div key={d.id} className="px-4 py-2.5 flex items-center justify-between text-xs">
-                          <span className="text-zinc-200 truncate pr-3">
-                            {d.fromTelegram} → {d.toTelegram} · {d.trackTitle}
-                          </span>
-                          <span className="font-mono-nums font-semibold text-amber-300 shrink-0">
-                            {d.amountStars ?? d.amountGram ?? 0} зв.
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
               </motion.div>
             )}
           </AnimatePresence>
@@ -4765,9 +4481,6 @@ function MonqWorkspace() {
               onVolumeChange={setVolume}
               onChangeCrossfade={handleChangeCrossfade}
               onToggleLike={() => currentTrack && handleToggleLike(currentTrack)}
-              onOpenDonate={(track) => {
-                void openDonationModal({ track });
-              }}
               onOpenAddToPlaylist={(track) => setAddToPlaylistTrack(track)}
             />
           </div>
@@ -4792,14 +4505,10 @@ function MonqWorkspace() {
       />
 
       <GramModal
-        mode={gramModalMode}
-        targetTrack={donateTargetTrack}
-        targetPlaylist={donateTargetPlaylist}
+        isOpen={plusModalOpen}
         subscriptionActive={hasPlusAccess}
         lifetimePlus={isLifetimeSubscription}
         paidPlusUntil={effectivePaidPlusUntil}
-        starsPlusUntil={effectiveStarsPlusUntil}
-        availableDonationStars={creatorAvailableStars}
         trialDaysLeft={trialDaysLeft}
         trialEndsAtMs={trialEndsAtMs}
         isTrialExpired={isTrialExpired}
@@ -4817,43 +4526,14 @@ function MonqWorkspace() {
         telegramId={profile?.telegramId || (detectedTgUser?.id ? String(detectedTgUser.id) : undefined)}
         referredByUid={referredByUid || undefined}
         onRequireAuth={() => {
-          setGramModalMode(null);
+          setPlusModalOpen(false);
           setTelegramModalOpen(true);
         }}
-        onClose={() => {
-          setGramModalMode(null);
-          setDonateTargetTrack(null);
-          setDonateTargetPlaylist(null);
-        }}
+        onClose={() => setPlusModalOpen(false)}
         onActivateSubscription={handleActivateSubscription}
-        onSyncStarsPlus={(until, available) => {
-          setStarsPlusUntil((prev) => Math.max(prev, until));
-          setCreatorAvailableStars(available);
-        }}
-        onSendDonation={handleSendDonation}
-      />
-
-      <CreatorModal
-        isOpen={creatorModalOpen}
-        onClose={() => setCreatorModalOpen(false)}
-        accentPreset={activeAccent}
-        isAuthenticated={Boolean(activeUid || detectedTgUser)}
-        userUid={activeUid || (detectedTgUser ? `tg_${detectedTgUser.id}` : undefined)}
-        telegramHandle={
-          profile?.telegramHandle ||
-          (detectedTgUser?.username
-            ? `@${detectedTgUser.username}`
-            : detectedTgUser
-              ? `@tg_${detectedTgUser.id}`
-              : undefined)
-        }
-        onRequireAuth={() => {
-          setCreatorModalOpen(false);
-          setTelegramModalOpen(true);
-        }}
-        onDonationAutoSubSynced={(until, available) => {
-          if (until > 0) setStarsPlusUntil((prev) => Math.max(prev, until));
-          setCreatorAvailableStars(available);
+        onOpenLegalDoc={(tab) => {
+          setPlusModalOpen(false);
+          openLegalDoc(tab);
         }}
       />
 
@@ -4910,9 +4590,7 @@ function MonqWorkspace() {
           setTelegramModalOpen(true);
         }}
         onOpenPlus={() => {
-          setDonateTargetTrack(null);
-          setDonateTargetPlaylist(null);
-          setGramModalMode('subscription');
+          setPlusModalOpen(true);
         }}
         onCreateRoom={handleCreateDuoRoom}
         onJoinRoom={handleJoinDuoRoom}
@@ -4939,10 +4617,23 @@ function MonqWorkspace() {
         onConfirm={dismissTrialDisclaimer}
         onOpenPlus={() => {
           dismissTrialDisclaimer();
-          setDonateTargetTrack(null);
-          setDonateTargetPlaylist(null);
-          setGramModalMode('subscription');
+          setPlusModalOpen(true);
         }}
+      />
+
+      <LegalSupportModal
+        activeTab={legalDocTab}
+        onChangeTab={(tab) => openLegalDoc(tab)}
+        onClose={() => openLegalDoc(null)}
+        onOpenSubscription={() => {
+          setPlusModalOpen(true);
+        }}
+        accentPreset={activeAccent}
+        userUid={activeUid}
+        telegramHandle={
+          profile?.telegramHandle ||
+          (detectedTgUser?.username ? `@${detectedTgUser.username}` : undefined)
+        }
       />
 
       <AnimatePresence>
@@ -4982,11 +4673,6 @@ function SquarePlaylistCard({ playlist, onOpen }: { playlist: Playlist; onOpen: 
             <Lock className="w-3.5 h-3.5 text-zinc-400" />
           )}
         </span>
-        {playlist.isPublic && (playlist.totalDonatedStars ?? playlist.totalDonatedGram ?? 0) > 0 && (
-          <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded-full bg-black/75 backdrop-blur-sm font-mono-nums text-[10px] font-semibold text-amber-300">
-            {playlist.totalDonatedStars ?? playlist.totalDonatedGram ?? 0} зв.
-          </span>
-        )}
       </div>
       <div className="min-w-0">
         <p className="text-xs font-semibold text-white truncate">{playlist.title}</p>
@@ -5029,7 +4715,6 @@ function TwoColTrackGrid({
   onPlay,
   onWarm,
   onToggleLike,
-  onDonate,
 }: {
   tracks: Track[];
   currentTrackId?: string;
@@ -5038,7 +4723,6 @@ function TwoColTrackGrid({
   onPlay: (track: Track) => void;
   onWarm?: (track: Track) => void;
   onToggleLike: (track: Track) => void;
-  onDonate: (track: Track) => void;
 }) {
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-1">
@@ -5102,14 +4786,6 @@ function TwoColTrackGrid({
                 }`}
               >
                 <Heart className={`w-3.5 h-3.5 ${liked ? 'fill-current' : ''}`} />
-              </button>
-              <button
-                type="button"
-                onClick={() => onDonate(track)}
-                aria-label="Донат Звёздами Telegram"
-                className="p-1.5 rounded-lg text-zinc-400 opacity-0 group-hover:opacity-100 hover:text-amber-400 transition-opacity"
-              >
-                <Sparkles className="w-3.5 h-3.5" />
               </button>
               <span className="font-mono-nums text-xs text-zinc-500 ml-1">
                 {formatTime(track.durationSec)}

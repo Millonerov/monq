@@ -11,17 +11,16 @@
         "telegramHandle": { "type": "string", "maxLength": 64, "pattern": "^@[a-zA-Z0-9_]{3,32}$" },
         "displayName": { "type": "string", "maxLength": 80 },
         "avatarUrl": { "type": "string", "maxLength": 100000 },
-        "starsBalance": { "type": "number" },
         "subscriptionActive": { "type": "boolean" },
-        "subscriptionPlanStars": { "type": "number" },
+        "subscriptionPlanRub": { "type": "number" },
+        "paidPlusUntil": { "type": "number" },
+        "lifetimePlus": { "type": "boolean" },
         "customWallpaperUrl": { "type": "string", "maxLength": 100000 },
         "wallpaperBlur": { "type": "number" },
         "wallpaperDim": { "type": "number" },
         "accentPreset": { "type": "string", "enum": ["cyan", "amber", "slate", "emerald", "crimson"] },
         "likedGenres": { "type": "array" },
         "savedWallpapers": { "type": "array" },
-        "isSupporter": { "type": "boolean" },
-        "totalDonatedStars": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -29,9 +28,8 @@
         "uid",
         "telegramHandle",
         "displayName",
-        "starsBalance",
         "subscriptionActive",
-        "subscriptionPlanStars",
+        "subscriptionPlanRub",
         "customWallpaperUrl",
         "wallpaperBlur",
         "wallpaperDim",
@@ -51,9 +49,6 @@
         "displayName": { "type": "string", "maxLength": 80 },
         "avatarUrl": { "type": "string", "maxLength": 100000 },
         "bio": { "type": "string", "maxLength": 240 },
-        "starsBalance": { "type": "number" },
-        "isSupporter": { "type": "boolean" },
-        "totalDonatedStars": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -116,7 +111,7 @@
     },
     "Playlist": {
       "title": "Playlist",
-      "description": "User playlist that can be customized and published to public community access with Telegram Stars tips.",
+      "description": "User playlist that can be customized and published to public community access.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -129,7 +124,6 @@
         "primaryGenre": { "type": "string", "maxLength": 50 },
         "isPublic": { "type": "boolean" },
         "trackIds": { "type": "array" },
-        "totalDonatedStars": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -161,46 +155,15 @@
       },
       "required": ["trackId", "genre", "mood", "artist", "createdAt"]
     },
-    "Donation": {
-      "title": "Donation",
-      "description": "Custom Telegram Stars (XTR) tip automatically credited to a track or playlist creator.",
-      "type": "object",
-      "properties": {
-        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "fromUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "fromTelegram": { "type": "string", "maxLength": 64 },
-        "toUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "toTelegram": { "type": "string", "maxLength": 64 },
-        "trackId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "trackTitle": { "type": "string", "maxLength": 140 },
-        "targetType": { "type": "string", "enum": ["track", "playlist"] },
-        "amountStars": { "type": "number" },
-        "message": { "type": "string", "maxLength": 200 },
-        "txHash": { "type": "string", "maxLength": 128 },
-        "createdAt": { "type": "string", "format": "date-time" }
-      },
-      "required": [
-        "id",
-        "fromUid",
-        "fromTelegram",
-        "toUid",
-        "toTelegram",
-        "trackId",
-        "trackTitle",
-        "amountStars",
-        "txHash",
-        "createdAt"
-      ]
-    },
     "Subscription": {
       "title": "Subscription",
-      "description": "Fixed 99 Telegram Stars subscription record.",
+      "description": "Fixed 199 RUB (30 days) Monq Plus subscription record paid via Platega (SBP/Crypto).",
       "type": "object",
       "properties": {
         "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "telegramHandle": { "type": "string", "maxLength": 64, "pattern": "^@[a-zA-Z0-9_]{3,32}$" },
-        "amountStars": { "type": "number" },
-        "currency": { "type": "string", "enum": ["XTR"] },
+        "amountRub": { "type": "number" },
+        "currency": { "type": "string", "enum": ["RUB"] },
         "txHash": { "type": "string", "maxLength": 128 },
         "status": { "type": "string", "enum": ["active"] },
         "purchasedAt": { "type": "string", "format": "date-time" }
@@ -208,7 +171,7 @@
       "required": [
         "userId",
         "telegramHandle",
-        "amountStars",
+        "amountRub",
         "currency",
         "txHash",
         "status",
@@ -277,29 +240,6 @@
         "createdAt",
         "updatedAt"
       ]
-    },
-    "CreatorStat": {
-      "title": "CreatorStat",
-      "description": "Public weekly creator ranking aggregated by Telegram Stars tips.",
-      "type": "object",
-      "properties": {
-        "key": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "creatorTelegram": { "type": "string", "maxLength": 64 },
-        "artist": { "type": "string", "maxLength": 140 },
-        "coverUrl": { "type": "string", "maxLength": 100000 },
-        "totalStars": { "type": "number" },
-        "tipsCount": { "type": "number" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": [
-        "key",
-        "creatorTelegram",
-        "artist",
-        "coverUrl",
-        "totalStars",
-        "tipsCount",
-        "updatedAt"
-      ]
     }
   },
   "firestore": {
@@ -327,13 +267,9 @@
       "schema": { "$ref": "#/entities/Playlist" },
       "description": "User playlists publishable to public access."
     },
-    "/donations/{donationId}": {
-      "schema": { "$ref": "#/entities/Donation" },
-      "description": "Creator donations in Telegram Stars."
-    },
     "/subscriptions/{userId}": {
       "schema": { "$ref": "#/entities/Subscription" },
-      "description": "Fixed 99 Telegram Stars subscription ledger."
+      "description": "Fixed 199 RUB subscription ledger."
     },
     "/track_comments/{commentId}": {
       "schema": { "$ref": "#/entities/TrackComment" },
@@ -342,10 +278,6 @@
     "/listening_rooms/{roomId}": {
       "schema": { "$ref": "#/entities/ListeningRoom" },
       "description": "Synchronized Telegram Duo Wave rooms."
-    },
-    "/creator_stats/{creatorKey}": {
-      "schema": { "$ref": "#/entities/CreatorStat" },
-      "description": "Weekly creator chart totals in Telegram Stars."
     }
   }
 }

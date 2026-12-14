@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import crypto from 'crypto';
 import fs from 'fs';
@@ -40,7 +41,16 @@ function getEnvCaseInsensitive(...candidates: string[]): string {
 
 const BOT_TOKEN = getEnvCaseInsensitive('bottoken', 'bot_token', 'BotToken', 'BOTTOKEN');
 const PROMO_SECRET = getEnvCaseInsensitive('promo', 'PROMO', 'promo_code', 'PROMO_CODE');
-const MONQ_PLUS_STARS = 99;
+const MONQ_PLUS_PRICE_RUB = 199;
+const MONQ_MAX_TX_RUB = 10000;
+const MONQ_SUPPORT_CONTACT = '@MonqHelper';
+const PLATEGA_TEST_CODE = 'Platega test';
+const PLATEGA_MERCHANT_ID = getEnvCaseInsensitive('PLATEGA_MERCHANT_ID', 'PLATEGA_MERCHANT');
+const PLATEGA_SECRET = getEnvCaseInsensitive('PLATEGA_SECRET', 'PLATEGA_API_KEY');
+const PLATEGA_API_BASE =
+  getEnvCaseInsensitive('PLATEGA_API_URL') || 'https://app.platega.io';
+const PLATEGA_CRYPTO_METHOD_ID =
+  Number(getEnvCaseInsensitive('PLATEGA_CRYPTO_METHOD_ID')) || 13;
 
 function resolvePublicAppUrl(): string {
   const explicit = getEnvCaseInsensitive('BOT_SITE_URL', 'PUBLIC_SITE_URL', 'RENDER_EXTERNAL_URL');
@@ -53,7 +63,7 @@ function resolvePublicAppUrl(): string {
   if (koyebDomain) {
     return `https://${koyebDomain.replace(/^https?:\/\//i, '').replace(/\/+$/, '')}`;
   }
-  return 'https://monq.onrender.com';
+  return 'https://monqservice.duckdns.org';
 }
 
 const PUBLIC_APP_URL = resolvePublicAppUrl();
@@ -98,6 +108,7 @@ app.use('/api', (req, res, next) => {
       origin === 'https://monq-s6wa-git-main-anona.vercel.app' ||
       /^https:\/\/monq-[a-z0-9-]+\.vercel\.app$/i.test(origin) ||
       /^https:\/\/[a-z0-9-]+\.onrender\.com$/i.test(origin) ||
+      /^https:\/\/[a-z0-9-]+\.duckdns\.org$/i.test(origin) ||
       /^https:\/\/[a-z0-9.-]+\.koyeb\.app$/i.test(origin) ||
       /^https:\/\/[a-z0-9-]+\.up\.railway\.app$/i.test(origin) ||
       origin.startsWith('http://localhost:') ||
@@ -3738,78 +3749,59 @@ app.get('/api/stream-youtube/:videoId', async (req, res) => {
   }
 });
 
-// --- Telegram Stars (XTR) Invoices & Creator Auto-Credit Ledger ---
-interface StarsInvoice {
+// --- Platega RUB (СБП НСПК / Криптоплатежи) Invoices & Subscription Ledger ---
+type RubPaymentMethod = 'sbp' | 'crypto';
+
+interface RubInvoice {
   invoiceId: string;
-  kind: 'subscription' | 'donation';
   uid: string;
   telegramHandle: string;
   telegramId?: string;
   referredByUid?: string;
-  toUid?: string;
-  toTelegram?: string;
-  targetId?: string;
-  targetTitle?: string;
-  targetType?: 'track' | 'playlist';
-  amountStars: number;
-  currency: 'XTR';
-  invoiceUrl?: string;
+  method: RubPaymentMethod;
+  amountRub: number;
+  currency: 'RUB';
+  paymentUrl?: string;
+  providerTxId?: string;
   status: 'pending' | 'paid' | 'expired';
   txHash?: string;
-  creditedToAuthor?: boolean;
   createdAt: number;
   expiresAt: number;
 }
 
-interface CreatorStarTip {
-  id: string;
-  fromUid: string;
-  fromTelegram: string;
-  toUid?: string;
-  toTelegram: string;
-  amountStars: number;
-  targetId?: string;
-  targetTitle?: string;
-  targetType?: 'track' | 'playlist';
-  txHash: string;
-  createdAt: number;
-}
-
-interface CreatorStarsLedgerEntry {
-  key: string;
-  uid?: string;
-  telegramHandle: string;
-  totalStarsReceived: number;
-  spentStars?: number;
-  starsPlusUntil?: number;
-  autoRenewedMonths?: number;
-  lastAutoSubAt?: number;
-  tipsCount: number;
-  tips: CreatorStarTip[];
-  updatedAt: number;
-}
-
-const invoices = new Map<string, StarsInvoice>();
+const rubInvoicesStorePath = path.resolve(uploadsDir, 'monq_rub_invoices.json');
+const rubInvoices = new Map<string, RubInvoice>();
 const claimedTxHashes = new Set<string>();
 const tgUserChatIds = new Map<string, number>();
 
-const creatorStarsStorePath = path.resolve(uploadsDir, 'monq_creator_stars.json');
-const creatorStarsLedger = new Map<string, CreatorStarsLedgerEntry>();
-
-function loadCreatorStarsLedger() {
+function loadRubInvoicesStore() {
   try {
     if (
-      creatorStarsStorePath.startsWith(uploadsDir + path.sep) &&
-      fs.existsSync(creatorStarsStorePath)
+      rubInvoicesStorePath.startsWith(uploadsDir + path.sep) &&
+      fs.existsSync(rubInvoicesStorePath)
     ) {
-      const raw = JSON.parse(fs.readFileSync(creatorStarsStorePath, 'utf-8')) as Record<
-        string,
-        CreatorStarsLedgerEntry
-      >;
-      if (raw && typeof raw === 'object') {
-        for (const [k, v] of Object.entries(raw)) {
-          if (v && typeof v.totalStarsReceived === 'number') {
-            creatorStarsLedger.set(k, v);
+      const parsed = JSON.parse(fs.readFileSync(rubInvoicesStorePath, 'utf-8')) as {
+        invoices?: RubInvoice[];
+        claimedTxHashes?: string[];
+      };
+      const cutoff = Date.now() - 72 * 60 * 60 * 1000;
+      if (Array.isArray(parsed?.invoices)) {
+        for (const inv of parsed.invoices) {
+          if (
+            inv &&
+            typeof inv.invoiceId === 'string' &&
+            typeof inv.uid === 'string' &&
+            (inv.status === 'paid' || Number(inv.createdAt || 0) >= cutoff)
+          ) {
+            rubInvoices.set(inv.invoiceId, inv);
+            if (inv.txHash) claimedTxHashes.add(inv.txHash);
+          }
+        }
+      }
+      if (Array.isArray(parsed?.claimedTxHashes)) {
+        for (const tx of parsed.claimedTxHashes) {
+          if (typeof tx === 'string' && tx.length >= 6) {
+            claimedTxHashes.add(tx);
           }
         }
       }
@@ -3819,25 +3811,27 @@ function loadCreatorStarsLedger() {
   }
 }
 
-function saveCreatorStarsLedger() {
+function saveRubInvoicesStore() {
   try {
-    if (!creatorStarsStorePath.startsWith(uploadsDir + path.sep)) return;
-    const obj: Record<string, CreatorStarsLedgerEntry> = {};
-    creatorStarsLedger.forEach((v, k) => {
-      obj[k] = v;
-    });
-    fs.writeFileSync(creatorStarsStorePath, JSON.stringify(obj), 'utf-8');
+    if (!rubInvoicesStorePath.startsWith(uploadsDir + path.sep)) return;
+    const cutoff = Date.now() - 72 * 60 * 60 * 1000;
+    const invoicesToSave: RubInvoice[] = [];
+    for (const inv of rubInvoices.values()) {
+      if (inv.status === 'paid' || inv.createdAt >= cutoff) {
+        invoicesToSave.push(inv);
+      }
+    }
+    const payload = {
+      invoices: invoicesToSave.slice(-500),
+      claimedTxHashes: Array.from(claimedTxHashes).slice(-1000),
+    };
+    fs.writeFileSync(rubInvoicesStorePath, JSON.stringify(payload), 'utf-8');
   } catch {
     // Non-fatal
   }
 }
 
-function normalizeHandleForLedger(handle?: string): string {
-  const clean = (handle || '').trim().toLowerCase().replace(/^@+/, '');
-  return clean.replace(/[^a-z0-9_]/g, '_') || 'creator';
-}
-
-loadCreatorStarsLedger();
+loadRubInvoicesStore();
 
 // --- Referral Bonus Ledger (+3 Days Monq Plus per Paid Invite) ---
 interface ReferralAccountRecord {
@@ -4220,7 +4214,6 @@ interface WorkspaceRecord {
   userTracks: Array<Record<string, unknown>>;
   userPlaylists: Array<Record<string, unknown>>;
   likes: Array<Record<string, unknown>>;
-  donations: Array<Record<string, unknown>>;
   firstSeenAt?: number;
   paidPlusUntil?: number;
   lifetimePlus?: boolean;
@@ -4245,7 +4238,6 @@ const workspacesStorePath = path.join(uploadsDir, 'monq_workspaces.json');
 const workspacesMap = new Map<string, WorkspaceRecord>();
 const publicTracksMap = new Map<string, Record<string, unknown>>();
 const publicPlaylistsMap = new Map<string, Record<string, unknown>>();
-const creatorStatsMap = new Map<string, Record<string, unknown>>();
 const trackCommentsMap = new Map<string, Array<Record<string, unknown>>>();
 const duoRoomsMap = new Map<string, Record<string, unknown>>();
 const tgLoginSessions = new Map<string, LoginSessionRecord>();
@@ -4256,7 +4248,6 @@ function loadWorkspacesStore() {
     const raw = fs.readFileSync(workspacesStorePath, 'utf-8');
     const parsed = JSON.parse(raw) as {
       workspaces?: Record<string, WorkspaceRecord>;
-      creatorStats?: Record<string, Record<string, unknown>>;
       comments?: Record<string, Array<Record<string, unknown>>>;
     };
     let purgedDirty = false;
@@ -4301,11 +4292,6 @@ function loadWorkspacesStore() {
         }
       }
     }
-    if (parsed.creatorStats && typeof parsed.creatorStats === 'object') {
-      for (const [k, s] of Object.entries(parsed.creatorStats)) {
-        if (s && typeof s === 'object') creatorStatsMap.set(k, s);
-      }
-    }
     if (parsed.comments && typeof parsed.comments === 'object') {
       for (const [trackId, list] of Object.entries(parsed.comments)) {
         if (Array.isArray(list)) trackCommentsMap.set(trackId, list.slice(-60));
@@ -4330,17 +4316,13 @@ function scheduleSaveWorkspacesStore() {
       workspacesMap.forEach((v, k) => {
         workspacesObj[k] = v;
       });
-      const statsObj: Record<string, Record<string, unknown>> = {};
-      creatorStatsMap.forEach((v, k) => {
-        statsObj[k] = v;
-      });
       const commentsObj: Record<string, Array<Record<string, unknown>>> = {};
       trackCommentsMap.forEach((v, k) => {
         commentsObj[k] = v;
       });
       fs.writeFileSync(
         workspacesStorePath,
-        JSON.stringify({ workspaces: workspacesObj, creatorStats: statsObj, comments: commentsObj }),
+        JSON.stringify({ workspaces: workspacesObj, comments: commentsObj }),
         'utf-8'
       );
     } catch {
@@ -4379,296 +4361,22 @@ async function tgApiRequest<T = unknown>(
   }
 }
 
-function creditCreatorStars(invoice: StarsInvoice): CreatorStarsLedgerEntry | null {
-  if (invoice.kind !== 'donation' || invoice.creditedToAuthor) return null;
-  const toHandle = (invoice.toTelegram || '@author').trim() || '@author';
-  const cleanHandleKey = normalizeHandleForLedger(toHandle);
-  const ledgerKey =
-    invoice.toUid && invoice.toUid !== 'monq_featured'
-      ? `uid:${invoice.toUid}`
-      : `tg:${cleanHandleKey}`;
+async function notifyTelegramRubPaymentSuccess(invoice: RubInvoice) {
+  if (!BOT_TOKEN || !invoice.telegramId) return;
+  const senderChatId = tgUserChatIds.get(invoice.telegramId) || Number(invoice.telegramId);
+  if (!Number.isFinite(senderChatId) || senderChatId <= 0) return;
 
-  const existing =
-    creatorStarsLedger.get(ledgerKey) ||
-    creatorStarsLedger.get(`tg:${cleanHandleKey}`) || {
-      key: ledgerKey,
-      ...(invoice.toUid && invoice.toUid !== 'monq_featured' ? { uid: invoice.toUid } : {}),
-      telegramHandle: toHandle.startsWith('@') ? toHandle : `@${toHandle}`,
-      totalStarsReceived: 0,
-      tipsCount: 0,
-      tips: [],
-      updatedAt: Date.now(),
-    };
-
-  if (invoice.toUid && invoice.toUid !== 'monq_featured' && !existing.uid) {
-    existing.uid = invoice.toUid;
-  }
-
-  const txHash = invoice.txHash || invoice.invoiceId;
-  if (!existing.tips.some((t) => t.txHash === txHash)) {
-    existing.totalStarsReceived += invoice.amountStars;
-    existing.tipsCount += 1;
-    existing.tips.unshift({
-      id: invoice.invoiceId,
-      fromUid: invoice.uid,
-      fromTelegram: invoice.telegramHandle || '@monq_user',
-      ...(invoice.toUid ? { toUid: invoice.toUid } : {}),
-      toTelegram: existing.telegramHandle,
-      amountStars: invoice.amountStars,
-      ...(invoice.targetId ? { targetId: invoice.targetId } : {}),
-      ...(invoice.targetTitle ? { targetTitle: invoice.targetTitle } : {}),
-      ...(invoice.targetType ? { targetType: invoice.targetType } : {}),
-      txHash,
-      createdAt: Date.now(),
-    });
-    if (existing.tips.length > 100) {
-      existing.tips = existing.tips.slice(0, 100);
-    }
-    existing.updatedAt = Date.now();
-  }
-
-  creatorStarsLedger.set(existing.key, existing);
-  if (existing.key !== `tg:${cleanHandleKey}`) {
-    creatorStarsLedger.set(`tg:${cleanHandleKey}`, existing);
-  }
-  invoice.creditedToAuthor = true;
-  saveCreatorStarsLedger();
-  return existing;
-}
-
-function findCreatorLedgerEntry(uid?: string, handle?: string): CreatorStarsLedgerEntry | undefined {
-  const candidates: string[] = [];
-  const pushUid = (u?: string) => {
-    const clean = (u || '').trim();
-    if (clean && clean !== 'monq_featured') candidates.push(`uid:${clean}`);
-  };
-  const pushHandle = (h?: string) => {
-    const clean = (h || '').trim();
-    if (clean) candidates.push(`tg:${normalizeHandleForLedger(clean)}`);
-  };
-
-  pushUid(uid);
-  if (uid?.startsWith('tg_')) {
-    const acc = tgAccountsMap.get(uid.slice(3));
-    if (acc?.linkedUid) pushUid(acc.linkedUid);
-    if (acc?.username) pushHandle(acc.username);
-  }
-  if (uid) {
-    const ws = workspacesMap.get(uid);
-    const wsHandle = (ws?.profile as { telegramHandle?: string } | undefined)?.telegramHandle;
-    if (wsHandle) pushHandle(wsHandle);
-  }
-  pushHandle(handle);
-
-  for (const key of candidates) {
-    const found = creatorStarsLedger.get(key);
-    if (found) return found;
-  }
-  return undefined;
-}
-
-function tryAutoPaySubscriptionFromDonations(params: {
-  uid?: string;
-  telegramId?: string;
-  handle?: string;
-  notify?: boolean;
-}): {
-  applied: boolean;
-  totalStarsReceived: number;
-  spentStars: number;
-  availableStars: number;
-  starsPlusUntil: number;
-  autoRenewedMonths: number;
-} {
-  const entry = findCreatorLedgerEntry(params.uid, params.handle);
-  if (!entry) {
-    return {
-      applied: false,
-      totalStarsReceived: 0,
-      spentStars: 0,
-      availableStars: 0,
-      starsPlusUntil: 0,
-      autoRenewedMonths: 0,
-    };
-  }
-
-  let tgId =
-    params.telegramId?.trim() ||
-    (params.uid?.startsWith('tg_') ? params.uid.slice(3) : undefined) ||
-    (entry.uid?.startsWith('tg_') ? entry.uid.slice(3) : undefined);
-
-  if (!tgId && params.uid) {
-    for (const acc of tgAccountsMap.values()) {
-      if (acc.linkedUid === params.uid) {
-        tgId = acc.telegramId;
-        break;
-      }
-    }
-  }
-
-  const acc = tgId ? tgAccountsMap.get(tgId) : undefined;
-  const wsUid = params.uid || acc?.linkedUid || entry.uid;
-  const ws = wsUid ? workspacesMap.get(wsUid) : undefined;
-  const hasLifetimeSub = Boolean(
-    acc?.lifetimePlus ||
-      ws?.lifetimePlus ||
-      (wsUid && promoOwnersMap.has(wsUid)) ||
-      (tgId && (promoOwnersMap.has(`tg_${tgId}`) || promoOwnersMap.has(tgId)))
-  );
-  const existingPaidUntil = Math.max(Number(acc?.paidPlusUntil || 0), Number(ws?.paidPlusUntil || 0));
-  const hasActivePaidSub = existingPaidUntil > Date.now();
-  if (hasLifetimeSub || hasActivePaidSub) {
-    // Already covered by lifetime promo or active 30-day Stars purchase
-  }
-
-  const now = Date.now();
-  const totalStarsReceived = Number(entry.totalStarsReceived || 0);
-  let spentStars = Number(entry.spentStars || 0);
-  let availableStars = Math.max(0, totalStarsReceived - spentStars);
-  let starsPlusUntil = Number(entry.starsPlusUntil || 0);
-  let autoRenewedMonths = Number(entry.autoRenewedMonths || 0);
-  let applied = false;
-
-  if (!hasLifetimeSub && !hasActivePaidSub && starsPlusUntil <= now && availableStars >= MONQ_PLUS_STARS) {
-    const firstSeenAt =
-      acc?.firstSeenAt ||
-      Number((ws?.profile as { createdAt?: number } | undefined)?.createdAt || 0) ||
-      now;
-    const trialEndsAt = firstSeenAt + 7 * 24 * 60 * 60 * 1000;
-    const baseStart = Math.max(now, trialEndsAt, starsPlusUntil);
-    starsPlusUntil = baseStart + 30 * 24 * 60 * 60 * 1000;
-    spentStars += MONQ_PLUS_STARS;
-    availableStars = Math.max(0, totalStarsReceived - spentStars);
-    autoRenewedMonths += 1;
-    entry.spentStars = spentStars;
-    entry.starsPlusUntil = starsPlusUntil;
-    entry.autoRenewedMonths = autoRenewedMonths;
-    entry.lastAutoSubAt = now;
-    entry.updatedAt = now;
-    saveCreatorStarsLedger();
-    applied = true;
-
-    if (ws && ws.profile) {
-      ws.profile = {
-        ...ws.profile,
-        starsPlusUntil,
-      };
-      ws.updatedAt = now;
-      scheduleSaveWorkspacesStore();
-    }
-
-    if (params.notify && BOT_TOKEN) {
-      const recipientChatId =
-        (tgId ? tgUserChatIds.get(tgId) || Number(tgId) : null) ||
-        findRecipientChatId(wsUid, entry.telegramHandle);
-      if (recipientChatId && Number.isFinite(recipientChatId) && recipientChatId > 0) {
-        const untilStr = new Date(starsPlusUntil).toLocaleDateString('ru-RU');
-        void tgApiRequest('sendMessage', {
-          chat_id: recipientChatId,
-          text:
-            `На вашем балансе донатов набралось ${MONQ_PLUS_STARS} зв.!\n\n` +
-            `Автоплатёж сработал: списано ${MONQ_PLUS_STARS} зв., подписка Monq Plus продлена на месяц (до ${untilStr}). Остаток на балансе: ${availableStars} зв.`,
-          ...(PUBLIC_APP_URL.startsWith('https://')
-            ? {
-                reply_markup: {
-                  inline_keyboard: [[{ text: 'Открыть Monq', web_app: { url: PUBLIC_APP_URL } }]],
-                },
-              }
-            : {}),
-        });
-      }
-    }
-  }
-
-  return {
-    applied,
-    totalStarsReceived,
-    spentStars,
-    availableStars,
-    starsPlusUntil,
-    autoRenewedMonths,
-  };
-}
-
-function findRecipientChatId(toUid?: string, toTelegram?: string): number | null {
-  const targetHandle = (toTelegram || '').trim().toLowerCase().replace(/^@+/, '');
-  for (const acc of tgAccountsMap.values()) {
-    const uidMatches = toUid && toUid !== 'monq_featured' && acc.linkedUid === toUid;
-    const handleMatches = targetHandle && acc.username && acc.username.toLowerCase() === targetHandle;
-    if (uidMatches || handleMatches) {
-      const cachedChat = tgUserChatIds.get(acc.telegramId) || Number(acc.telegramId);
-      if (Number.isFinite(cachedChat) && cachedChat > 0) {
-        return cachedChat;
-      }
-    }
-  }
-  return null;
-}
-
-async function createTelegramStarsInvoiceLink(params: {
-  invoiceId: string;
-  title: string;
-  description: string;
-  label: string;
-  amountStars: number;
-}): Promise<string | null> {
-  if (!BOT_TOKEN) return null;
-  const link = await tgApiRequest<string>('createInvoiceLink', {
-    title: params.title.slice(0, 32),
-    description: params.description.slice(0, 255),
-    payload: params.invoiceId,
-    provider_token: '',
-    currency: 'XTR',
-    prices: [
-      {
-        label: params.label.slice(0, 32),
-        amount: Math.max(1, Math.round(params.amountStars)),
-      },
-    ],
+  await tgApiRequest('sendMessage', {
+    chat_id: senderChatId,
+    text: `Оплата ${invoice.amountRub} ₽ подтверждена!\n\nПодписка Monq Plus активирована для ${invoice.telegramHandle} на 30 дней.`,
+    ...(PUBLIC_APP_URL.startsWith('https://')
+      ? {
+          reply_markup: {
+            inline_keyboard: [[{ text: '🎧 Вернуться в Monq', web_app: { url: PUBLIC_APP_URL } }]],
+          },
+        }
+      : {}),
   });
-  return typeof link === 'string' && link.startsWith('https://') ? link : null;
-}
-
-async function notifyTelegramPaymentSuccess(invoice: StarsInvoice) {
-  if (!BOT_TOKEN) return;
-
-  if (invoice.telegramId) {
-    const senderChatId = tgUserChatIds.get(invoice.telegramId) || Number(invoice.telegramId);
-    if (Number.isFinite(senderChatId) && senderChatId > 0) {
-      const summaryText =
-        invoice.kind === 'donation'
-          ? `Донат отправлен!\n\nПолучатель: ${invoice.toTelegram || 'автор Monq'}\nОбъект: ${invoice.targetTitle || 'Плейлист / трек'}\nСумма: ${invoice.amountStars} зв.\nЗвёзды автоматически зачислены на аккаунт автора.`
-          : `Оплата ${MONQ_PLUS_STARS} звёзд подтверждена!\n\nПодписка Monq Plus активирована для ${invoice.telegramHandle} навсегда.`;
-      await tgApiRequest('sendMessage', {
-        chat_id: senderChatId,
-        text: summaryText,
-        ...(PUBLIC_APP_URL.startsWith('https://')
-          ? {
-              reply_markup: {
-                inline_keyboard: [[{ text: '🎧 Вернуться в Monq', web_app: { url: PUBLIC_APP_URL } }]],
-              },
-            }
-          : {}),
-      });
-    }
-  }
-
-  if (invoice.kind === 'donation') {
-    const recipientChatId = findRecipientChatId(invoice.toUid, invoice.toTelegram);
-    if (recipientChatId) {
-      await tgApiRequest('sendMessage', {
-        chat_id: recipientChatId,
-        text: `Вам пришёл донат +${invoice.amountStars} зв.!\n\nОт слушателя: ${invoice.telegramHandle || '@monq_user'}\nЗа: ${invoice.targetTitle || 'ваш релиз в Monq'}\n\nЗвёзды автоматически зачислены на ваш счёт автора в Monq.`,
-        ...(PUBLIC_APP_URL.startsWith('https://')
-          ? {
-              reply_markup: {
-                inline_keyboard: [[{ text: 'Открыть баланс в Monq', web_app: { url: PUBLIC_APP_URL } }]],
-              },
-            }
-          : {}),
-      });
-    }
-  }
 }
 
 function findReferrerChatId(referrerUid: string): number | null {
@@ -4754,54 +4462,44 @@ async function grantReferralBonusDays(
   return existing;
 }
 
-async function markStarsInvoicePaid(invoice: StarsInvoice, txHash: string) {
-  if (claimedTxHashes.has(txHash)) return;
+async function markRubInvoicePaid(invoice: RubInvoice, txHash: string) {
+  if (claimedTxHashes.has(txHash) || invoice.status === 'paid') return;
   invoice.status = 'paid';
   invoice.txHash = txHash;
   claimedTxHashes.add(txHash);
-  if (invoice.kind === 'donation') {
-    creditCreatorStars(invoice);
-    tryAutoPaySubscriptionFromDonations({
-      uid: invoice.toUid,
-      handle: invoice.toTelegram,
-      notify: true,
-    });
-  } else {
-    const now = Date.now();
-    const existingAcc = invoice.telegramId ? tgAccountsMap.get(String(invoice.telegramId)) : undefined;
-    const ws = invoice.uid ? workspacesMap.get(invoice.uid) : undefined;
-    const firstSeenAt =
-      existingAcc?.firstSeenAt ||
-      ws?.firstSeenAt ||
-      now;
-    const trialEndsAt = firstSeenAt + 7 * 24 * 60 * 60 * 1000;
-    const existingPaidUntil = Math.max(
-      Number(existingAcc?.paidPlusUntil || 0),
-      Number(ws?.paidPlusUntil || 0)
-    );
-    const nextPaidUntil = Math.max(now, existingPaidUntil, trialEndsAt) + 30 * 24 * 60 * 60 * 1000;
+  saveRubInvoicesStore();
 
-    if (invoice.telegramId) {
-      upsertTelegramAccount({
-        telegramId: invoice.telegramId,
-        paidPlusUntil: nextPaidUntil,
-      });
-    }
-    if (ws) {
-      ws.paidPlusUntil = nextPaidUntil;
-      ws.profile = {
-        ...ws.profile,
-        subscriptionActive: true,
-        paidPlusUntil: nextPaidUntil,
-      };
-      ws.updatedAt = now;
-      scheduleSaveWorkspacesStore();
-    }
-    if (invoice.referredByUid) {
-      await grantReferralBonusDays(invoice.referredByUid, invoice.uid, 3);
-    }
+  const now = Date.now();
+  const existingAcc = invoice.telegramId ? tgAccountsMap.get(String(invoice.telegramId)) : undefined;
+  const ws = invoice.uid ? workspacesMap.get(invoice.uid) : undefined;
+  const firstSeenAt = existingAcc?.firstSeenAt || ws?.firstSeenAt || now;
+  const trialEndsAt = firstSeenAt + 7 * 24 * 60 * 60 * 1000;
+  const existingPaidUntil = Math.max(
+    Number(existingAcc?.paidPlusUntil || 0),
+    Number(ws?.paidPlusUntil || 0)
+  );
+  const nextPaidUntil = Math.max(now, existingPaidUntil, trialEndsAt) + 30 * 24 * 60 * 60 * 1000;
+
+  if (invoice.telegramId) {
+    upsertTelegramAccount({
+      telegramId: invoice.telegramId,
+      paidPlusUntil: nextPaidUntil,
+    });
   }
-  await notifyTelegramPaymentSuccess(invoice);
+  if (ws) {
+    ws.paidPlusUntil = nextPaidUntil;
+    ws.profile = {
+      ...ws.profile,
+      subscriptionActive: true,
+      paidPlusUntil: nextPaidUntil,
+    };
+    ws.updatedAt = now;
+    scheduleSaveWorkspacesStore();
+  }
+  if (invoice.referredByUid) {
+    await grantReferralBonusDays(invoice.referredByUid, invoice.uid, 3);
+  }
+  await notifyTelegramRubPaymentSuccess(invoice);
 }
 
 async function handleBotUpdate(update: {
@@ -4810,19 +4508,6 @@ async function handleBotUpdate(update: {
     from?: { id: number; username?: string; first_name?: string };
     chat: { id: number; type: string };
     text?: string;
-    successful_payment?: {
-      currency: string;
-      total_amount: number;
-      invoice_payload: string;
-      telegram_payment_charge_id: string;
-    };
-  };
-  pre_checkout_query?: {
-    id: string;
-    from: { id: number };
-    currency: string;
-    total_amount: number;
-    invoice_payload: string;
   };
   inline_query?: {
     id: string;
@@ -4906,31 +4591,13 @@ async function handleBotUpdate(update: {
           thumbnail_url: serviceCover,
           title: 'Monq — музыка без цензуры в Telegram',
           description: '7 дней бесплатно, персональная волна и плейлисты',
-          caption: `🎧 <b>Monq Music</b> — слушай любимые треки прямо в Telegram!\nПервые 7 дней бесплатно, далее Monq Plus за ${MONQ_PLUS_STARS} звёзд.`,
+          caption: `🎧 <b>Monq Music</b> — слушай любимые треки прямо в Telegram!\nПервые 7 дней бесплатно, далее Monq Plus за ${MONQ_PLUS_PRICE_RUB} ₽ (СБП НСПК / крипто).`,
           parse_mode: 'HTML',
           reply_markup: {
             inline_keyboard: [[{ text: '🎧 Открыть Monq', url: serviceLink }]],
           },
         },
       ],
-    });
-    return;
-  }
-
-  if (update.pre_checkout_query) {
-    const pcq = update.pre_checkout_query;
-    const inv = invoices.get(pcq.invoice_payload);
-    const validCurrency = pcq.currency === 'XTR';
-    const validAmount = inv
-      ? pcq.total_amount === inv.amountStars && Date.now() <= inv.expiresAt
-      : pcq.invoice_payload.startsWith('botplus_') && pcq.total_amount === MONQ_PLUS_STARS;
-
-    await tgApiRequest('answerPreCheckoutQuery', {
-      pre_checkout_query_id: pcq.id,
-      ok: Boolean(validCurrency && validAmount),
-      ...(validCurrency && validAmount
-        ? {}
-        : { error_message: 'Счёт устарел или сумма в звёздах не совпадает. Попробуйте заново.' }),
     });
     return;
   }
@@ -4947,46 +4614,6 @@ async function handleBotUpdate(update: {
     });
   }
 
-  if (msg.successful_payment) {
-    const sp = msg.successful_payment;
-    if (sp.currency !== 'XTR') return;
-    const txHash = `tgpay_${sp.telegram_payment_charge_id}`;
-    const inv = invoices.get(sp.invoice_payload);
-    if (inv) {
-      if (sp.total_amount >= inv.amountStars) {
-        await markStarsInvoicePaid(inv, txHash);
-      }
-      return;
-    }
-
-    if (sp.invoice_payload.startsWith('botplus_') && sp.total_amount >= MONQ_PLUS_STARS) {
-      if (msg.from?.id) {
-        const now = Date.now();
-        const existingAcc = tgAccountsMap.get(String(msg.from.id));
-        const trialEndsAt = (existingAcc?.firstSeenAt || now) + 7 * 24 * 60 * 60 * 1000;
-        const baseStart = Math.max(now, Number(existingAcc?.paidPlusUntil || 0), trialEndsAt);
-        upsertTelegramAccount({
-          telegramId: msg.from.id,
-          username: msg.from.username,
-          firstName: msg.from.first_name,
-          paidPlusUntil: baseStart + 30 * 24 * 60 * 60 * 1000,
-        });
-      }
-      await tgApiRequest('sendMessage', {
-        chat_id: msg.chat.id,
-        text: `Оплата ${MONQ_PLUS_STARS} звёзд подтверждена! Подписка Monq Plus активирована на 30 дней.`,
-        ...(PUBLIC_APP_URL.startsWith('https://')
-          ? {
-              reply_markup: {
-                inline_keyboard: [[{ text: '🎧 Открыть Monq', web_app: { url: PUBLIC_APP_URL } }]],
-              },
-            }
-          : {}),
-      });
-    }
-    return;
-  }
-
   const text = (msg.text || '').trim();
   if (!text) return;
 
@@ -4994,7 +4621,17 @@ async function handleBotUpdate(update: {
   const openAppButtons = PUBLIC_APP_URL.startsWith('https://')
     ? [
         [{ text: '🎧 Открыть Monq', web_app: { url: PUBLIC_APP_URL } }],
-        [{ text: `Monq Plus · ${MONQ_PLUS_STARS} звёзд`, web_app: { url: `${PUBLIC_APP_URL}/?plus=1` } }],
+        [
+          { text: `Monq Plus · ${MONQ_PLUS_PRICE_RUB} ₽`, web_app: { url: `${PUBLIC_APP_URL}/?plus=1` } },
+        ],
+        [
+          { text: '💳 Тарифы', web_app: { url: `${PUBLIC_APP_URL}/tariffs` } },
+          { text: '🛟 Поддержка', web_app: { url: `${PUBLIC_APP_URL}/support` } },
+        ],
+        [
+          { text: '📄 Соглашение', web_app: { url: `${PUBLIC_APP_URL}/terms` } },
+          { text: '🔒 Конфиденциальность', web_app: { url: `${PUBLIC_APP_URL}/privacy` } },
+        ],
       ]
     : [];
 
@@ -5054,7 +4691,7 @@ async function handleBotUpdate(update: {
           chat_id: msg.chat.id,
           text:
             `Привет, ${firstName}! Вас пригласили в Monq — слушайте музыку без цензуры!\n\n` +
-            `Первые 7 дней со дня входа — бесплатно, далее Monq Plus за ${MONQ_PLUS_STARS} звёзд. При оплате подписки ваш друг получит +3 дня бонуса.`,
+            `Первые 7 дней со дня входа — бесплатно, далее Monq Plus за ${MONQ_PLUS_PRICE_RUB} ₽. При оплате подписки ваш друг получит +3 дня бонуса.`,
           reply_markup: {
             inline_keyboard: [
               [{ text: 'Открыть Monq', web_app: { url: `${PUBLIC_APP_URL}/?ref=${encodeURIComponent(refUid)}` } }],
@@ -5095,41 +4732,71 @@ async function handleBotUpdate(update: {
       chat_id: msg.chat.id,
       text:
         `Привет, ${firstName}! Добро пожаловать в Monq — слушай свои любимые треки без цензуры!\n\n` +
-        `Аккаунт Telegram привязывается автоматически. Первые 7 дней со дня входа — бесплатно для всех, никаких автосписаний нет: дальше при желании оформляется Monq Plus за ${MONQ_PLUS_STARS} звёзд (Звёзды Telegram).`,
+        `• Пробный период: 7 дней бесплатно (без автосписаний)\n` +
+        `• Подписка Monq Plus (30 дней): ${MONQ_PLUS_PRICE_RUB} ₽ (СБП НСПК / криптоплатежи)\n` +
+        `• Поддержка: ${MONQ_SUPPORT_CONTACT} (и тикеты на сайте)\n` +
+        `Код проверки: ${PLATEGA_TEST_CODE}`,
       ...(openAppButtons.length > 0 ? { reply_markup: { inline_keyboard: openAppButtons } } : {}),
     });
     return;
   }
 
   if (cmd === '/plus' || cmd === '/pay') {
-    const tgId = msg.from?.id ? String(msg.from.id) : String(msg.chat.id);
-    const payload = `botplus_${tgId}_${Date.now().toString(36)}`;
-    const sent = await tgApiRequest('sendInvoice', {
-      chat_id: msg.chat.id,
-      title: 'Monq Plus',
-      description: `Безлимитный доступ к музыке без цензуры и режиму «Слушать вдвоём». Фиксированно ${MONQ_PLUS_STARS} звёзд.`,
-      payload,
-      provider_token: '',
-      currency: 'XTR',
-      prices: [{ label: 'Monq Plus', amount: MONQ_PLUS_STARS }],
-    });
-    if (!sent) {
-      await tgApiRequest('sendMessage', {
-        chat_id: msg.chat.id,
-        text: `Подписка Monq Plus стоит фиксированно ${MONQ_PLUS_STARS} звёзд. Откройте приложение Monq для оплаты Звёздами Telegram.`,
-        ...(openAppButtons.length > 0 ? { reply_markup: { inline_keyboard: openAppButtons } } : {}),
-      });
-    }
-    return;
-  }
-
-  if (cmd === '/stars') {
     await tgApiRequest('sendMessage', {
       chat_id: msg.chat.id,
       text:
-        `В Monq всё работает на Звёздах Telegram:\n` +
-        `• Подписка Monq Plus — фиксированно ${MONQ_PLUS_STARS} звёзд всегда\n` +
-        `• Донаты авторам — вы сами выбираете сколько звёзд закинуть, и звёзды автоматически зачисляются на аккаунт автора.`,
+        `Подписка Monq Plus — ${MONQ_PLUS_PRICE_RUB} ₽ за 30 дней.\n\n` +
+        `Доступна прямая оплата в рублях через СБП НСПК или криптоплатёж без автосписаний.\n` +
+        `Откройте приложение кнопкой «Monq Plus · ${MONQ_PLUS_PRICE_RUB} ₽» ниже, чтобы перейти к оплате.`,
+      ...(openAppButtons.length > 0 ? { reply_markup: { inline_keyboard: openAppButtons } } : {}),
+    });
+    return;
+  }
+
+  if (cmd === '/tariffs') {
+    await tgApiRequest('sendMessage', {
+      chat_id: msg.chat.id,
+      text:
+        `Тарифы Monq (${PLATEGA_TEST_CODE}):\n\n` +
+        `• Пробный доступ: 0 ₽ (7 дней)\n` +
+        `• Подписка Monq Plus (30 дней): ${MONQ_PLUS_PRICE_RUB} ₽ (СБП НСПК / криптоплатежи)`,
+      ...(openAppButtons.length > 0 ? { reply_markup: { inline_keyboard: openAppButtons } } : {}),
+    });
+    return;
+  }
+
+  if (cmd === '/privacy') {
+    await tgApiRequest('sendMessage', {
+      chat_id: msg.chat.id,
+      text:
+        `Политика конфиденциальности Monq (редакция от 14.12.2026):\n` +
+        `${PUBLIC_APP_URL}/privacy\n\n` +
+        `Данные платёжных карт и реквизиты СБП обрабатываются только на стороне защищённого платёжного провайдера. Контакт по персональным данным: ${MONQ_SUPPORT_CONTACT} (${PLATEGA_TEST_CODE}).`,
+      ...(openAppButtons.length > 0 ? { reply_markup: { inline_keyboard: openAppButtons } } : {}),
+    });
+    return;
+  }
+
+  if (cmd === '/terms') {
+    await tgApiRequest('sendMessage', {
+      chat_id: msg.chat.id,
+      text:
+        `Пользовательское соглашение Monq (редакция от 14.12.2026):\n` +
+        `${PUBLIC_APP_URL}/terms\n\n` +
+        `Цифровая подписка Monq Plus: ${MONQ_PLUS_PRICE_RUB} ₽ / 30 дней. Возвраты и обращения: ${MONQ_SUPPORT_CONTACT} (${PLATEGA_TEST_CODE}).`,
+      ...(openAppButtons.length > 0 ? { reply_markup: { inline_keyboard: openAppButtons } } : {}),
+    });
+    return;
+  }
+
+  if (cmd === '/support') {
+    await tgApiRequest('sendMessage', {
+      chat_id: msg.chat.id,
+      text:
+        `Поддержка Monq (${PLATEGA_TEST_CODE}):\n\n` +
+        `• Telegram поддержки: ${MONQ_SUPPORT_CONTACT}\n` +
+        `• Тикет-система на сайте: ${PUBLIC_APP_URL}/support\n\n` +
+        `Отвечаем напрямую в Telegram или по контакту из тикета в течение 24 часов.`,
       ...(openAppButtons.length > 0 ? { reply_markup: { inline_keyboard: openAppButtons } } : {}),
     });
   }
@@ -5154,8 +4821,11 @@ async function initTelegramBot() {
     await tgApiRequest('setMyCommands', {
       commands: [
         { command: 'start', description: 'Открыть музыкальный плеер Monq' },
-        { command: 'plus', description: `Оформить Monq Plus за ${MONQ_PLUS_STARS} звёзд` },
-        { command: 'stars', description: 'Оплата и донаты Звёздами Telegram' },
+        { command: 'tariffs', description: 'Актуальные тарифы и цены' },
+        { command: 'support', description: 'Служба поддержки и тикеты' },
+        { command: 'terms', description: 'Пользовательское соглашение' },
+        { command: 'privacy', description: 'Политика конфиденциальности' },
+        { command: 'plus', description: `Оформить Monq Plus (${MONQ_PLUS_PRICE_RUB} ₽)` },
       ],
     });
 
@@ -5179,7 +4849,7 @@ async function initTelegramBot() {
       const webhookSet = await tgApiRequest<boolean>('setWebhook', {
         url: webhookUrl,
         secret_token: TELEGRAM_WEBHOOK_SECRET,
-        allowed_updates: ['message', 'pre_checkout_query', 'inline_query'],
+        allowed_updates: ['message', 'inline_query'],
         drop_pending_updates: false,
       });
       if (webhookSet) {
@@ -5197,7 +4867,7 @@ async function initTelegramBot() {
         try {
           const updates = await tgApiRequest<Array<{ update_id: number } & Record<string, unknown>>>(
             'getUpdates',
-            { offset, timeout: 25, allowed_updates: ['message', 'pre_checkout_query', 'inline_query'] }
+            { offset, timeout: 25, allowed_updates: ['message', 'inline_query'] }
           );
           if (Array.isArray(updates)) {
             for (const upd of updates) {
@@ -5294,8 +4964,8 @@ app.get('/api/telegram/config', async (_req, res) => {
     supportsInline: botSupportsInline,
     miniAppUrl: `https://t.me/${effectiveBotUsername}?startapp=monq`,
     siteUrl: PUBLIC_APP_URL,
-    starsCurrency: 'XTR',
-    subscriptionStars: MONQ_PLUS_STARS,
+    currency: 'RUB',
+    subscriptionPriceRub: MONQ_PLUS_PRICE_RUB,
   });
 });
 
@@ -5413,7 +5083,7 @@ app.post('/api/share/send-card', async (req, res) => {
   const sent = await tgApiRequest('sendPhoto', {
     chat_id: chatId,
     photo,
-    caption: `🎧 <b>Monq Music</b> — музыка без цензуры прямо в Telegram!\nПервые 7 дней бесплатно, дальше Monq Plus за ${MONQ_PLUS_STARS} звёзд.`,
+    caption: `🎧 <b>Monq Music</b> — музыка без цензуры прямо в Telegram!\nПервые 7 дней бесплатно, дальше Monq Plus за ${MONQ_PLUS_PRICE_RUB} ₽.`,
     parse_mode: 'HTML',
     reply_markup: {
       inline_keyboard: [[{ text: '🎧 Открыть Monq', url: deepLink }]],
@@ -5484,12 +5154,6 @@ app.post('/api/telegram/verify-init-data', (req, res) => {
   const refRec =
     (accountRecord?.linkedUid ? referralsMap.get(accountRecord.linkedUid) : undefined) ||
     (tgUid ? referralsMap.get(tgUid) : undefined);
-  const autoSub = tryAutoPaySubscriptionFromDonations({
-    uid: accountRecord?.linkedUid || tgUid,
-    telegramId: result.user?.id ? String(result.user.id) : undefined,
-    handle: result.user?.username ? `@${result.user.username}` : undefined,
-    notify: true,
-  });
   res.json({
     valid: true,
     user: result.user || null,
@@ -5499,8 +5163,6 @@ app.post('/api/telegram/verify-init-data', (req, res) => {
     subscriptionActive: subActive,
     lifetimePlus,
     paidPlusUntil,
-    starsPlusUntil: autoSub.starsPlusUntil,
-    availableDonationStars: autoSub.availableStars,
     bonusPlusUntil: refRec?.bonusPlusUntil || 0,
     referralCreditsCount: refRec?.referralCreditsCount || 0,
     autoLinked: Boolean(result.user?.id),
@@ -5671,122 +5333,38 @@ app.post('/api/promo/verify-receipt', (req, res) => {
   res.json({ valid: true, lifetime: true });
 });
 
-app.get('/api/creator/stars', (req, res) => {
-  const uid = typeof req.query?.uid === 'string' ? req.query.uid.trim() : '';
-  const handle = typeof req.query?.handle === 'string' ? req.query.handle.trim() : '';
+function verifyPlategaSecretHeader(req: express.Request): boolean {
+  if (!PLATEGA_MERCHANT_ID || !PLATEGA_SECRET) return false;
+  const incomingMerchant = String(
+    req.headers['x-merchantid'] || req.headers['x-merchant-id'] || ''
+  ).trim();
+  const incomingSecret = String(req.headers['x-secret'] || '').trim();
+  if (!incomingMerchant || !incomingSecret) return false;
 
-  const entry = findCreatorLedgerEntry(uid, handle);
-  const autoSub = tryAutoPaySubscriptionFromDonations({
-    uid,
-    handle,
-    notify: true,
-  });
+  const merchantA = Buffer.from(incomingMerchant);
+  const merchantB = Buffer.from(PLATEGA_MERCHANT_ID);
+  const secretA = Buffer.from(incomingSecret);
+  const secretB = Buffer.from(PLATEGA_SECRET);
+  return (
+    merchantA.length === merchantB.length &&
+    crypto.timingSafeEqual(merchantA, merchantB) &&
+    secretA.length === secretB.length &&
+    crypto.timingSafeEqual(secretA, secretB)
+  );
+}
 
-  res.json({
-    totalStarsReceived: autoSub.totalStarsReceived,
-    spentStars: autoSub.spentStars,
-    availableStars: autoSub.availableStars,
-    starsPlusUntil: autoSub.starsPlusUntil,
-    autoRenewedMonths: autoSub.autoRenewedMonths,
-    autoPaidJustNow: autoSub.applied,
-    tipsCount: entry?.tipsCount ?? 0,
-    tips: entry?.tips ?? [],
-    currency: 'XTR',
-  });
-});
-
-app.post('/api/donation/create-invoice', async (req, res) => {
-  const uid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
-  const fromTelegram =
-    typeof req.body?.fromTelegram === 'string' ? req.body.fromTelegram.trim().slice(0, 64) : '@monq_user';
-  const telegramId =
-    typeof req.body?.telegramId === 'string' ? req.body.telegramId.trim().slice(0, 64) : undefined;
-  const toUid = typeof req.body?.toUid === 'string' ? req.body.toUid.trim().slice(0, 128) : '';
-  const toTelegram =
-    typeof req.body?.toTelegram === 'string' ? req.body.toTelegram.trim().slice(0, 64) : '@author';
-  const targetId =
-    typeof req.body?.targetId === 'string' ? req.body.targetId.trim().slice(0, 128) : '';
-  const targetTitle =
-    typeof req.body?.targetTitle === 'string' ? req.body.targetTitle.trim().slice(0, 140) : 'Донат автору';
-  const targetType = req.body?.targetType === 'playlist' ? 'playlist' : 'track';
-  const rawStars = Number(req.body?.amountStars ?? req.body?.amountGram ?? 0);
-  const amountStars = Math.round(rawStars);
-
-  if (!uid || !/^[a-zA-Z0-9_-]{3,128}$/.test(uid)) {
-    res.status(400).json({ error: 'Сначала авторизуйтесь в аккаунте Monq' });
-    return;
-  }
-  if (!Number.isFinite(amountStars) || amountStars < 1 || amountStars > 2500) {
-    res.status(400).json({ error: 'Укажите сумму от 1 до 2 500 звёзд Telegram' });
-    return;
-  }
-  if (!BOT_TOKEN) {
-    res.status(503).json({ error: 'Telegram-бот (bottoken) ещё не настроен для оплаты Звёздами.' });
-    return;
-  }
-
-  const now = Date.now();
-  const rand = crypto.randomBytes(3).toString('hex');
-  const invoiceId = `don_${now.toString(36)}_${rand}`;
-
-  const invoiceUrl = await createTelegramStarsInvoiceLink({
-    invoiceId,
-    title: `Донат автору · ${amountStars} зв.`,
-    description: `Поддержка ${toTelegram} за «${targetTitle}». Звёзды зачислятся на аккаунт автора в Monq.`,
-    label: `Донат ${toTelegram}`,
-    amountStars,
-  });
-
-  if (!invoiceUrl) {
-    res.status(502).json({
-      error: 'Telegram временно не вернул ссылку на оплату Звёздами. Проверьте токен бота и попробуйте снова.',
-    });
-    return;
-  }
-
-  if (invoices.size > 500) {
-    const oldest = invoices.keys().next().value;
-    if (oldest) invoices.delete(oldest);
-  }
-
-  const invoice: StarsInvoice = {
-    invoiceId,
-    kind: 'donation',
-    uid,
-    telegramHandle: fromTelegram,
-    ...(telegramId ? { telegramId } : {}),
-    toUid,
-    toTelegram,
-    targetId,
-    targetTitle,
-    targetType,
-    amountStars,
-    currency: 'XTR',
-    invoiceUrl,
-    status: 'pending',
-    createdAt: now,
-    expiresAt: now + 30 * 60 * 1000,
-  };
-  invoices.set(invoice.invoiceId, invoice);
-
-  res.json({
-    invoiceId: invoice.invoiceId,
-    invoiceUrl: invoice.invoiceUrl,
-    amountStars: invoice.amountStars,
-    currency: 'XTR',
-    toTelegram,
-    status: invoice.status,
-    expiresAt: invoice.expiresAt,
-    botUsername,
-  });
-});
-
-app.post('/api/payment/create-invoice', async (req, res) => {
+app.post('/api/payment/rub/create', async (req, res) => {
   const uid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
   const telegramHandle =
-    typeof req.body?.telegramHandle === 'string' ? req.body.telegramHandle.trim().slice(0, 64) : '@monq_user';
+    typeof req.body?.telegramHandle === 'string'
+      ? req.body.telegramHandle.trim().slice(0, 64)
+      : '@monq_user';
   const telegramId =
     typeof req.body?.telegramId === 'string' ? req.body.telegramId.trim().slice(0, 64) : undefined;
+  const method: RubPaymentMethod = req.body?.method === 'crypto' ? 'crypto' : 'sbp';
+  const rawAmount =
+    req.body?.amountRub !== undefined ? Number(req.body.amountRub) : MONQ_PLUS_PRICE_RUB;
+  const amountRub = Math.round(rawAmount);
   const rawReferredBy =
     typeof req.body?.referredByUid === 'string' ? req.body.referredByUid.trim() : '';
   const referredByUid =
@@ -5800,104 +5378,340 @@ app.post('/api/payment/create-invoice', async (req, res) => {
     res.status(400).json({ error: 'Сначала авторизуйтесь в аккаунте Monq' });
     return;
   }
+  if (!Number.isFinite(amountRub) || amountRub < 10 || amountRub > MONQ_MAX_TX_RUB) {
+    res.status(400).json({ error: 'Указана недопустимая сумма платежа в рублях' });
+    return;
+  }
+
+  if (!PLATEGA_MERCHANT_ID || !PLATEGA_SECRET) {
+    res.status(503).json({
+      error: `Онлайн-оплата в рублях подключается после проверки кассы Platega (${PLATEGA_TEST_CODE}). По вопросам доступа напишите в поддержку ${MONQ_SUPPORT_CONTACT}.`,
+    });
+    return;
+  }
 
   const now = Date.now();
-  const autoSub = tryAutoPaySubscriptionFromDonations({
-    uid,
-    telegramId,
-    handle: telegramHandle,
-    notify: true,
-  });
-  if (autoSub.starsPlusUntil > now) {
-    res.json({
-      alreadyCoveredByDonations: true,
-      starsPlusUntil: autoSub.starsPlusUntil,
-      availableStars: autoSub.availableStars,
-      amountStars: MONQ_PLUS_STARS,
-      currency: 'XTR',
-      status: 'paid',
-    });
-    return;
-  }
-
-  if (!BOT_TOKEN) {
-    res.status(503).json({
-      error: 'Telegram-бот (bottoken) ещё не настроен на сервере для оплаты Звёздами.',
-    });
-    return;
-  }
-  // Reuse active pending subscription invoice for same uid
-  for (const existing of invoices.values()) {
+  for (const existing of rubInvoices.values()) {
     if (
-      existing.kind === 'subscription' &&
       existing.uid === uid &&
+      existing.method === method &&
+      existing.amountRub === amountRub &&
       existing.status === 'pending' &&
-      existing.invoiceUrl &&
+      existing.paymentUrl &&
       existing.expiresAt > now + 60_000
     ) {
       if (referredByUid && !existing.referredByUid) {
         existing.referredByUid = referredByUid;
+        saveRubInvoicesStore();
       }
       res.json({
         invoiceId: existing.invoiceId,
-        invoiceUrl: existing.invoiceUrl,
-        amountStars: MONQ_PLUS_STARS,
-        currency: 'XTR',
+        paymentUrl: existing.paymentUrl,
+        amountRub: existing.amountRub,
+        currency: 'RUB',
+        method: existing.method,
         status: existing.status,
         expiresAt: existing.expiresAt,
-        botUsername,
       });
       return;
     }
   }
 
   const rand = crypto.randomBytes(3).toString('hex');
-  const invoiceId = `inv_${now.toString(36)}_${rand}`;
-  const invoiceUrl = await createTelegramStarsInvoiceLink({
-    invoiceId,
-    title: 'Monq Plus',
-    description: `Безлимитный доступ к музыке без цензуры и «Волна на двоих» на 30 дней · ${MONQ_PLUS_STARS} звёзд.`,
-    label: 'Monq Plus',
-    amountStars: MONQ_PLUS_STARS,
-  });
+  const invoiceId = `rub_${now.toString(36)}_${rand}`;
+  const paymentMethodCode = method === 'crypto' ? PLATEGA_CRYPTO_METHOD_ID : 2;
+  const baseApi = PLATEGA_API_BASE.replace(/\/+$/, '');
 
-  if (!invoiceUrl) {
+  let paymentUrl = '';
+  let providerTxId = '';
+  try {
+    const resp = await fetch(`${baseApi}/transaction/process`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-MerchantId': PLATEGA_MERCHANT_ID,
+        'X-Secret': PLATEGA_SECRET,
+      },
+      body: JSON.stringify({
+        paymentMethod: paymentMethodCode,
+        paymentDetails: {
+          amount: amountRub,
+          currency: 'RUB',
+        },
+        description: `Подписка Monq Plus · 30 дней (${invoiceId})`,
+        return: `${PUBLIC_APP_URL}/?plus=1`,
+        failedUrl: `${PUBLIC_APP_URL}/?plus=1`,
+        payload: invoiceId,
+      }),
+      signal: AbortSignal.timeout(12_000),
+    });
+    const data = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!resp.ok || !data) {
+      res.status(502).json({
+        error: `Платёжный шлюз временно недоступен. Попробуйте позже или напишите в ${MONQ_SUPPORT_CONTACT}.`,
+      });
+      return;
+    }
+    paymentUrl = String(data.redirect || data.url || data.paymentUrl || '');
+    providerTxId = String(data.transactionId || data.id || '');
+    if (!paymentUrl.startsWith('http')) {
+      res.status(502).json({
+        error: `Провайдер не вернул ссылку на оплату. Обратитесь в поддержку ${MONQ_SUPPORT_CONTACT}.`,
+      });
+      return;
+    }
+  } catch {
     res.status(502).json({
-      error: 'Не удалось создать счёт Telegram Stars (XTR). Проверьте настройки бота.',
+      error: `Не удалось связаться с платёжным провайдером. Попробуйте снова или напишите в ${MONQ_SUPPORT_CONTACT}.`,
     });
     return;
   }
 
-  if (invoices.size > 500) {
-    const oldest = invoices.keys().next().value;
-    if (oldest) invoices.delete(oldest);
+  if (rubInvoices.size > 500) {
+    const oldest = rubInvoices.keys().next().value;
+    if (oldest) rubInvoices.delete(oldest);
   }
 
-  const invoice: StarsInvoice = {
+  const invoice: RubInvoice = {
     invoiceId,
-    kind: 'subscription',
     uid,
     telegramHandle: telegramHandle || '@monq_user',
     ...(telegramId ? { telegramId } : {}),
     ...(referredByUid ? { referredByUid } : {}),
-    amountStars: MONQ_PLUS_STARS,
-    currency: 'XTR',
-    invoiceUrl,
+    method,
+    amountRub,
+    currency: 'RUB',
+    paymentUrl,
+    ...(providerTxId ? { providerTxId } : {}),
     status: 'pending',
     createdAt: now,
     expiresAt: now + 30 * 60 * 1000,
   };
-  invoices.set(invoice.invoiceId, invoice);
+  rubInvoices.set(invoice.invoiceId, invoice);
+  saveRubInvoicesStore();
 
   res.json({
     invoiceId: invoice.invoiceId,
-    invoiceUrl: invoice.invoiceUrl,
-    amountStars: MONQ_PLUS_STARS,
-    currency: 'XTR',
+    paymentUrl: invoice.paymentUrl,
+    amountRub: invoice.amountRub,
+    currency: 'RUB',
+    method: invoice.method,
     status: invoice.status,
     expiresAt: invoice.expiresAt,
-    botUsername,
   });
+});
+
+app.post('/api/payment/platega/webhook', async (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  const status = String(body.status || '').toUpperCase();
+  const payloadId = String(body.payload || '').trim();
+  const providerId = String(body.id || body.transactionId || '').trim();
+
+  let authorized = verifyPlategaSecretHeader(req);
+  let verifiedStatus = status;
+
+  if (!authorized && providerId && PLATEGA_MERCHANT_ID && PLATEGA_SECRET) {
+    try {
+      const baseApi = PLATEGA_API_BASE.replace(/\/+$/, '');
+      const checkResp = await fetch(`${baseApi}/transaction/${encodeURIComponent(providerId)}`, {
+        headers: {
+          'X-MerchantId': PLATEGA_MERCHANT_ID,
+          'X-Secret': PLATEGA_SECRET,
+        },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (checkResp.ok) {
+        const checkJson = (await checkResp.json().catch(() => null)) as Record<string, unknown> | null;
+        const remoteStatus = String(checkJson?.status || '').toUpperCase();
+        if (remoteStatus === 'CONFIRMED' || remoteStatus === 'PAID' || remoteStatus === 'SUCCEEDED') {
+          authorized = true;
+          verifiedStatus = remoteStatus;
+        }
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+  }
+
+  if (!authorized) {
+    res.status(401).json({ ok: false });
+    return;
+  }
+
+  let invoice = payloadId ? rubInvoices.get(payloadId) : undefined;
+  if (!invoice && providerId) {
+    for (const candidate of rubInvoices.values()) {
+      if (candidate.providerTxId === providerId) {
+        invoice = candidate;
+        break;
+      }
+    }
+  }
+
+  if (invoice && (verifiedStatus === 'CONFIRMED' || verifiedStatus === 'PAID' || verifiedStatus === 'SUCCEEDED')) {
+    const txHash = `platega_${providerId || invoice.invoiceId}`;
+    await markRubInvoicePaid(invoice, txHash);
+  }
+
+  res.json({ ok: true });
+});
+
+app.get('/api/payment/rub/check/:invoiceId', async (req, res) => {
+  const invoiceId = String(req.params.invoiceId || '');
+  if (!/^(rub|inv)_[a-zA-Z0-9_]{6,48}$/.test(invoiceId)) {
+    res.status(400).json({ error: 'Некорректный ID счёта' });
+    return;
+  }
+
+  const invoice = rubInvoices.get(invoiceId);
+  if (!invoice) {
+    res.status(404).json({ error: 'Счёт не найден или устарел' });
+    return;
+  }
+
+  if (
+    invoice.status === 'pending' &&
+    invoice.providerTxId &&
+    PLATEGA_MERCHANT_ID &&
+    PLATEGA_SECRET
+  ) {
+    try {
+      const baseApi = PLATEGA_API_BASE.replace(/\/+$/, '');
+      const statusResp = await fetch(`${baseApi}/transaction/${encodeURIComponent(invoice.providerTxId)}`, {
+        headers: {
+          'X-MerchantId': PLATEGA_MERCHANT_ID,
+          'X-Secret': PLATEGA_SECRET,
+        },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (statusResp.ok) {
+        const statusJson = (await statusResp.json().catch(() => null)) as Record<string, unknown> | null;
+        const remoteStatus = String(statusJson?.status || '').toUpperCase();
+        if (remoteStatus === 'CONFIRMED' || remoteStatus === 'PAID' || remoteStatus === 'SUCCEEDED') {
+          await markRubInvoicePaid(invoice, `platega_${invoice.providerTxId}`);
+        }
+      }
+    } catch {
+      // Non-fatal; webhook or next poll handles it
+    }
+  }
+
+  if (invoice.status === 'paid' && invoice.txHash) {
+    const signature = crypto
+      .createHmac('sha256', RECEIPT_SECRET)
+      .update(`${invoice.invoiceId}:${invoice.uid}:${invoice.txHash}`)
+      .digest('hex');
+    res.json({
+      invoiceId: invoice.invoiceId,
+      status: 'paid',
+      paid: true,
+      txHash: invoice.txHash,
+      signature,
+      amountRub: invoice.amountRub,
+      currency: 'RUB',
+    });
+    return;
+  }
+
+  if (Date.now() > invoice.expiresAt) {
+    if (invoice.status !== 'expired') {
+      invoice.status = 'expired';
+      saveRubInvoicesStore();
+    }
+    res.json({ invoiceId: invoice.invoiceId, status: 'expired', paid: false });
+    return;
+  }
+
+  res.json({
+    invoiceId: invoice.invoiceId,
+    status: invoice.status,
+    paid: false,
+    amountRub: invoice.amountRub,
+    currency: 'RUB',
+    expiresAt: invoice.expiresAt,
+  });
+});
+
+interface SupportTicketRecord {
+  id: string;
+  uid: string;
+  contact: string;
+  subject: string;
+  message: string;
+  status: 'open' | 'answered' | 'closed';
+  createdAt: number;
+}
+
+const supportTicketsFilePath = path.join(uploadsDir, 'monq_support_tickets.json');
+function loadSupportTickets(): SupportTicketRecord[] {
+  try {
+    if (fs.existsSync(supportTicketsFilePath)) {
+      const parsed = JSON.parse(fs.readFileSync(supportTicketsFilePath, 'utf8'));
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // ignore corrupted read
+  }
+  return [];
+}
+const supportTicketsList: SupportTicketRecord[] = loadSupportTickets();
+function saveSupportTickets() {
+  try {
+    fs.writeFileSync(supportTicketsFilePath, JSON.stringify(supportTicketsList.slice(0, 500), null, 2), 'utf8');
+  } catch {
+    // non-fatal
+  }
+}
+
+app.get('/api/payment/limits', (_req, res) => {
+  res.json({
+    plusPriceRub: MONQ_PLUS_PRICE_RUB,
+    maxSingleTxRub: MONQ_MAX_TX_RUB,
+    minSingleTxRub: 10,
+    currency: 'RUB',
+    supportContact: MONQ_SUPPORT_CONTACT,
+    verificationCode: PLATEGA_TEST_CODE,
+  });
+});
+
+app.get('/api/support/tickets', (req, res) => {
+  const uid = typeof req.query.uid === 'string' ? req.query.uid.trim() : '';
+  if (!uid || !/^[a-zA-Z0-9_-]{3,128}$/.test(uid)) {
+    res.json({ tickets: [] });
+    return;
+  }
+  const filtered = supportTicketsList.filter((t) => t.uid === uid).slice(0, 20);
+  res.json({ tickets: filtered });
+});
+
+app.post('/api/support/tickets', (req, res) => {
+  const uid = typeof req.body?.uid === 'string' && /^[a-zA-Z0-9_-]{3,128}$/.test(req.body.uid.trim())
+    ? req.body.uid.trim()
+    : 'guest';
+  const contact = typeof req.body?.contact === 'string' ? req.body.contact.trim().slice(0, 120) : '';
+  const subject = typeof req.body?.subject === 'string' ? req.body.subject.trim().slice(0, 140) : 'Обращение в поддержку';
+  const message = typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 1000) : '';
+
+  if (contact.length < 3 || message.length < 5) {
+    res.status(400).json({ error: 'Укажите контакт и текст обращения (минимум 5 символов)' });
+    return;
+  }
+
+  const ticket: SupportTicketRecord = {
+    id: `MQ-${Date.now().toString().slice(-5)}${crypto.randomBytes(1).toString('hex').toUpperCase()}`,
+    uid,
+    contact,
+    subject: subject || 'Обращение в поддержку',
+    message,
+    status: 'open',
+    createdAt: Date.now(),
+  };
+
+  supportTicketsList.unshift(ticket);
+  if (supportTicketsList.length > 500) supportTicketsList.length = 500;
+  saveSupportTickets();
+
+  res.json({ ok: true, ticket });
 });
 
 app.get('/api/referral/status', (req, res) => {
@@ -5917,54 +5731,6 @@ app.get('/api/referral/status', (req, res) => {
     referralCreditsCount: refRec?.referralCreditsCount || 0,
   });
 });
-
-function handleCheckStarsInvoice(req: express.Request, res: express.Response) {
-  const invoiceId = String(req.params.invoiceId || '');
-  if (!/^(inv|don)_[a-zA-Z0-9_]{6,48}$/.test(invoiceId)) {
-    res.status(400).json({ error: 'Некорректный ID счёта' });
-    return;
-  }
-
-  const invoice = invoices.get(invoiceId);
-  if (!invoice) {
-    res.status(404).json({ error: 'Счёт не найден или устарел' });
-    return;
-  }
-
-  if (invoice.status === 'paid' && invoice.txHash) {
-    const signature = crypto
-      .createHmac('sha256', RECEIPT_SECRET)
-      .update(`${invoice.invoiceId}:${invoice.uid}:${invoice.txHash}`)
-      .digest('hex');
-    res.json({
-      invoiceId: invoice.invoiceId,
-      status: 'paid',
-      paid: true,
-      txHash: invoice.txHash,
-      signature,
-      amountStars: invoice.amountStars,
-      creditedToAuthor: Boolean(invoice.creditedToAuthor),
-    });
-    return;
-  }
-
-  if (Date.now() > invoice.expiresAt) {
-    invoice.status = 'expired';
-    res.json({ invoiceId: invoice.invoiceId, status: 'expired', paid: false });
-    return;
-  }
-
-  res.json({
-    invoiceId: invoice.invoiceId,
-    status: invoice.status,
-    paid: false,
-    amountStars: invoice.amountStars,
-    expiresAt: invoice.expiresAt,
-  });
-}
-
-app.get('/api/payment/check/:invoiceId', handleCheckStarsInvoice);
-app.get('/api/donation/check/:invoiceId', handleCheckStarsInvoice);
 
 // --- Fast Telegram Account Login & Workspace Sync (No Google Required) ---
 app.post('/api/telegram/login-session', async (_req, res) => {
@@ -6072,16 +5838,6 @@ app.get('/api/account/workspace', (req, res) => {
     refRec?.referralCreditsCount || 0,
     Number((ws?.profile as { referralCreditsCount?: number } | undefined)?.referralCreditsCount || 0)
   );
-  const autoSub = tryAutoPaySubscriptionFromDonations({
-    uid,
-    telegramId: uid.startsWith('tg_') ? uid.slice(3) : undefined,
-    handle: (ws?.profile as { telegramHandle?: string } | undefined)?.telegramHandle,
-    notify: true,
-  });
-  const starsPlusUntil = Math.max(
-    autoSub.starsPlusUntil,
-    Number((ws?.profile as { starsPlusUntil?: number } | undefined)?.starsPlusUntil || 0)
-  );
 
   const sanitizedWorkspace = ws
     ? {
@@ -6091,7 +5847,6 @@ app.get('/api/account/workspace', (req, res) => {
           subscriptionActive,
           lifetimePlus,
           paidPlusUntil,
-          starsPlusUntil,
           bonusPlusUntil,
         },
       }
@@ -6105,10 +5860,6 @@ app.get('/api/account/workspace', (req, res) => {
     paidPlusUntil,
     firstSeenAt,
     bonusPlusUntil,
-    starsPlusUntil,
-    availableDonationStars: autoSub.availableStars,
-    spentDonationStars: autoSub.spentStars,
-    totalDonationStars: autoSub.totalStarsReceived,
     referralCreditsCount,
   });
 });
@@ -6157,9 +5908,6 @@ app.put('/api/account/workspace', (req, res) => {
     ? req.body.userPlaylists.slice(0, 60)
     : prev?.userPlaylists || [];
   const likes = Array.isArray(req.body?.likes) ? req.body.likes.slice(0, 300) : prev?.likes || [];
-  const donations = Array.isArray(req.body?.donations)
-    ? req.body.donations.slice(0, 100)
-    : prev?.donations || [];
 
   // Public tracks feed disabled — users discover tracks via Search & Personal Wave
   for (const [id, trk] of publicTracksMap.entries()) {
@@ -6175,17 +5923,12 @@ app.put('/api/account/workspace', (req, res) => {
     }
   }
 
-  if (req.body?.creatorStat && typeof req.body.creatorStat === 'object' && typeof req.body.creatorStat.key === 'string') {
-    creatorStatsMap.set(req.body.creatorStat.key, req.body.creatorStat);
-  }
-
   const next: WorkspaceRecord = {
     uid,
     profile: incomingProfile,
     userTracks: [],
     userPlaylists,
     likes,
-    donations,
     firstSeenAt: effectiveFirstSeenAt,
     ...(serverPaidUntil > 0 ? { paidPlusUntil: serverPaidUntil } : {}),
     ...(serverLifetime ? { lifetimePlus: true } : {}),
@@ -6200,7 +5943,6 @@ app.get('/api/catalog/public', (_req, res) => {
   res.json({
     tracks: [],
     playlists: Array.from(publicPlaylistsMap.values()).slice(0, 60),
-    creatorStats: Array.from(creatorStatsMap.values()).slice(0, 40),
   });
 });
 
@@ -6260,14 +6002,6 @@ app.post('/api/rooms/:roomId/sync', (req, res) => {
 });
 
 async function startServer() {
-  if (!isVercel) {
-    try {
-      const dotenvPkg = ['dot', 'env/config'].join('');
-      await import(/* @vite-ignore */ dotenvPkg);
-    } catch {
-      // Optional in production
-    }
-  }
   if (process.env.NODE_ENV !== 'production' && !isVercel) {
     const vitePkg = ['vi', 'te'].join('');
     const { createServer: createViteServer } = await import(/* @vite-ignore */ vitePkg);

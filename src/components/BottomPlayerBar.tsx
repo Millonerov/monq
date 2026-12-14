@@ -7,7 +7,6 @@ import {
   Play,
   SkipBack,
   SkipForward,
-  Sparkles,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -32,7 +31,6 @@ interface BottomPlayerBarProps {
   onVolumeChange: (vol: number) => void;
   onChangeCrossfade: (sec: CrossfadeSec) => void;
   onToggleLike: () => void;
-  onOpenDonate: (track: Track) => void;
   onOpenAddToPlaylist: (track: Track) => void;
 }
 
@@ -52,7 +50,6 @@ export function BottomPlayerBar({
   onVolumeChange,
   onChangeCrossfade,
   onToggleLike,
-  onOpenDonate,
   onOpenAddToPlaylist,
 }: BottomPlayerBarProps) {
   const [fxOpen, setFxOpen] = useState(false);
@@ -152,7 +149,7 @@ export function BottomPlayerBar({
         </div>
       </div>
 
-      {/* Right: Playlist, Donate, EQ/Crossfade, Volume */}
+      {/* Right: Playlist, EQ/Crossfade, Volume */}
       <div className="hidden md:flex items-center gap-2 shrink-0">
         <button
           type="button"
@@ -161,15 +158,6 @@ export function BottomPlayerBar({
           className="p-2 rounded-lg text-zinc-400 hover:text-white transition-colors"
         >
           <ListPlus className="w-4 h-4" />
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onOpenDonate(currentTrack)}
-          className="px-3 py-1.5 rounded-full bg-white/[0.06] hover:bg-white/10 text-xs text-zinc-200 flex items-center gap-1.5 transition-colors"
-        >
-          <Sparkles className={`w-3.5 h-3.5 ${accent.text}`} />
-          <span>Донат</span>
         </button>
 
         <div ref={fxWrapRef} className="relative flex items-center">

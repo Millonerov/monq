@@ -220,7 +220,7 @@ export function PlaylistModal({
               }`}
             >
               <Globe className="w-4 h-4 shrink-0" />
-              Для всех · с донатами
+              Для всех · публичный
             </button>
             <button
               type="button"

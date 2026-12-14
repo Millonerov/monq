@@ -1,6 +1,6 @@
 {
   "name": "Monq",
-  "description": "Музыкальный стриминг нового поколения в Telegram. Создавай плейлисты, слушай волну «Это я буду слушать», поддерживай авторов Звёздами Telegram и оформляй подписку Monq Plus за фиксированные 99 звёзд.",
+  "description": "Музыкальный стриминг нового поколения в Telegram. Создавай плейлисты, слушай волну «Это я буду слушать» и оформляй подписку Monq Plus за 199 ₽.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
