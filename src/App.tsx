@@ -406,8 +406,12 @@ function MonqWorkspace() {
   }, []);
 
   useEffect(() => {
-    const tgApp = window.Telegram?.WebApp;
-    if (tgApp) {
+    let tgInitialized = false;
+    const initTgApp = () => {
+      if (tgInitialized) return true;
+      const tgApp = window.Telegram?.WebApp;
+      if (!tgApp) return false;
+      tgInitialized = true;
       tgApp.ready?.();
       tgApp.expand?.();
       if (tgApp.initDataUnsafe?.user) {
@@ -495,6 +499,21 @@ function MonqWorkspace() {
             .catch(() => {});
         }
       }
+      return true;
+    };
+
+    let tgWaitTimer: number | null = null;
+    if (!initTgApp()) {
+      let attempts = 0;
+      tgWaitTimer = window.setInterval(() => {
+        attempts += 1;
+        if (initTgApp() || attempts >= 20) {
+          if (tgWaitTimer !== null) {
+            window.clearInterval(tgWaitTimer);
+            tgWaitTimer = null;
+          }
+        }
+      }, 150);
     }
 
     fetch('/api/telegram/config')
@@ -545,6 +564,11 @@ function MonqWorkspace() {
           .catch(() => {});
       }
     }
+    return () => {
+      if (tgWaitTimer !== null) {
+        window.clearInterval(tgWaitTimer);
+      }
+    };
   }, []);
 
   useEffect(() => {

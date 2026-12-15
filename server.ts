@@ -3458,8 +3458,14 @@ app.get('/api/stream-sc/:scId', async (req, res) => {
       return;
     }
 
-    // Wait for assembled fMP4/audio buffer so ALL clients (Telegram Desktop QtWebEngine, iOS Safari, Android WebView)
-    // receive proper HTTP 206 Partial Content with Accept-Ranges: bytes and exact Content-Length / Content-Range.
+    const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+    const isInitialFullStream = !rangeHeader || /^bytes=0-$/i.test(rangeHeader);
+    if (isInitialFullStream) {
+      streamScHlsJobLive(req, res, desc.job);
+      return;
+    }
+
+    // For byte-range probes (bytes=0-1 on iOS Safari) and mid-track seeking, serve from assembled buffer with HTTP 206.
     const assembled = await desc.job.donePromise;
     if (!assembled) {
       if (!res.headersSent) {
@@ -4769,9 +4775,11 @@ async function handleBotUpdate(update: {
     await tgApiRequest('sendMessage', {
       chat_id: msg.chat.id,
       text:
-        `Политика конфиденциальности Monq (редакция от 14.12.2026):\n` +
-        `${PUBLIC_APP_URL}/privacy\n\n` +
-        `Данные платёжных карт и реквизиты СБП обрабатываются только на стороне защищённого платёжного провайдера. Контакт по персональным данным: ${MONQ_SUPPORT_CONTACT} (${PLATEGA_TEST_CODE}).`,
+        `Политика конфиденциальности Monq (редакция от 14.12.2026):\n\n` +
+        `1. Какие данные собираем: Telegram ID, @username, имя, аватар, избранные треки, плейлисты и обращения в поддержку, а также ID, сумму и статус платежей.\n` +
+        `2. Платёжные данные: реквизиты СБП, карт и криптокошельков обрабатываются только на стороне платёжного шлюза и не хранятся на серверах Monq.\n` +
+        `3. Передача и права: данные не продаются третьим лицам и используются только для работы сервиса и оплаты. Запросить удаление или уточнение данных: ${MONQ_SUPPORT_CONTACT}.\n\n` +
+        `Полный текст документа: ${PUBLIC_APP_URL}/privacy (${PLATEGA_TEST_CODE})`,
       ...(openAppButtons.length > 0 ? { reply_markup: { inline_keyboard: openAppButtons } } : {}),
     });
     return;
@@ -4781,9 +4789,11 @@ async function handleBotUpdate(update: {
     await tgApiRequest('sendMessage', {
       chat_id: msg.chat.id,
       text:
-        `Пользовательское соглашение Monq (редакция от 14.12.2026):\n` +
-        `${PUBLIC_APP_URL}/terms\n\n` +
-        `Цифровая подписка Monq Plus: ${MONQ_PLUS_PRICE_RUB} ₽ / 30 дней. Возвраты и обращения: ${MONQ_SUPPORT_CONTACT} (${PLATEGA_TEST_CODE}).`,
+        `Пользовательское соглашение Monq (редакция от 14.12.2026):\n\n` +
+        `• Сервис предоставляет доступ к стримингу музыки и плейлистам (7 дней бесплатно, далее Monq Plus — ${MONQ_PLUS_PRICE_RUB} ₽ / 30 дней без автосписаний).\n` +
+        `• Оплата в рублях через СБП НСПК или криптоплатежи.\n` +
+        `• Возврат при ошибке и поддержка: ${MONQ_SUPPORT_CONTACT} (${PLATEGA_TEST_CODE}).\n\n` +
+        `Полный текст: ${PUBLIC_APP_URL}/terms`,
       ...(openAppButtons.length > 0 ? { reply_markup: { inline_keyboard: openAppButtons } } : {}),
     });
     return;
@@ -6001,6 +6011,315 @@ app.post('/api/rooms/:roomId/sync', (req, res) => {
   res.json({ ok: true, room: next });
 });
 
+type ServerLegalTab = 'tariffs' | 'terms' | 'privacy' | 'support';
+
+function renderLegalHtmlPage(tab: ServerLegalTab): string {
+  const titles: Record<ServerLegalTab, string> = {
+    tariffs: `Тарифы Monq — ${MONQ_PLUS_PRICE_RUB} ₽`,
+    terms: 'Пользовательское соглашение Monq',
+    privacy: 'Политика конфиденциальности Monq',
+    support: 'Служба поддержки Monq',
+  };
+
+  const navLink = (key: ServerLegalTab, label: string) => {
+    const active = tab === key;
+    return `<a href="/${key}" class="nav-link${active ? ' active' : ''}">${label}</a>`;
+  };
+
+  const bodyByTab: Record<ServerLegalTab, string> = {
+    tariffs: `
+      <h1>Тарифы и стоимость услуг Monq</h1>
+      <p class="meta">Актуально на 14 декабря 2026 г. · Валюта: российский рубль (₽) · ${PLATEGA_TEST_CODE}</p>
+      <p>Цены фиксированы. Автоматических списаний с карты и скрытых подписок нет — оплата подтверждается пользователем вручную.</p>
+
+      <div class="row">
+        <div>
+          <strong>Пробный доступ</strong>
+          <div class="muted">7 дней с момента первого входа: прослушивание треков, поиск, плейлисты и персональная Волна.</div>
+        </div>
+        <div class="price green">0 ₽</div>
+      </div>
+
+      <div class="row">
+        <div>
+          <strong>Подписка Monq Plus · 30 дней</strong>
+          <div class="muted">Безлимитный доступ к стримингу, комнаты совместного прослушивания «Слушать вдвоём», синхронизация медиатеки между устройствами.</div>
+        </div>
+        <div class="price">${MONQ_PLUS_PRICE_RUB} ₽<span class="subprice">разовый платёж</span></div>
+      </div>
+
+      <h2>Способы оплаты</h2>
+      <ul>
+        <li>СБП (НСПК) по QR-коду или прямой ссылке из приложения банка.</li>
+        <li>Криптоплатежи (USDT / TON).</li>
+        <li>Доступ активируется автоматически сразу после подтверждения оплаты платёжным провайдером.</li>
+      </ul>
+      <p class="muted">Поддержка: <a href="https://t.me/MonqHelper">${MONQ_SUPPORT_CONTACT}</a> · Код проверки: ${PLATEGA_TEST_CODE}</p>
+    `,
+    terms: `
+      <h1>Пользовательское соглашение Monq</h1>
+      <p class="meta">Редакция от 14 декабря 2026 г. · ${PUBLIC_APP_URL} · Бот: @MonqMusic_bot</p>
+
+      <h2>1. Общие положения</h2>
+      <p>Настоящее Пользовательское соглашение (далее — «Соглашение») регулирует порядок использования цифрового музыкального сервиса Monq, доступного по адресу ${PUBLIC_APP_URL} и через Telegram-бота @MonqMusic_bot (далее — «Сервис»). Начиная использование Сервиса или оформляя оплату, Пользователь принимает условия настоящего Соглашения.</p>
+
+      <h2>2. Описание услуг и тарифы</h2>
+      <p>Сервис предоставляет Пользователю доступ к воспроизведению аудиопотоков, поиску композиций, формированию персональных и публичных плейлистов, а также комнатам совместного прослушивания. Новым Пользователям предоставляется бесплатный ознакомительный период 7 дней.</p>
+      <p>Стоимость платного доступа «Monq Plus» составляет <strong>${MONQ_PLUS_PRICE_RUB} ₽</strong> за 30 календарных дней.</p>
+
+      <h2>3. Порядок оплаты</h2>
+      <p>Оплата цифровых услуг осуществляется в российских рублях через СБП НСПК или криптоплатежи. Сервис не производит автоматических рекуррентных списаний без подтверждения Пользователя. Цифровой доступ активируется автоматически после подтверждения транзакции платёжным провайдером.</p>
+
+      <h2>4. Порядок возврата средств</h2>
+      <p>Подписка Monq Plus является цифровой услугой, доступ предоставляется мгновенно после оплаты. При технической ошибке списания или непредоставлении доступа Пользователь вправе обратиться за возвратом средств в течение 14 календарных дней через тикет-систему в разделе <a href="/support">Поддержка</a> или в Telegram <a href="https://t.me/MonqHelper">${MONQ_SUPPORT_CONTACT}</a> с указанием даты и идентификатора платежа.</p>
+
+      <h2>5. Права, обязанности и контакты</h2>
+      <p>Пользователь обязуется использовать Сервис в личных некоммерческих целях и не предпринимать попыток несанкционированного вмешательства в работу Сервиса. Контакт поддержки: <a href="https://t.me/MonqHelper">${MONQ_SUPPORT_CONTACT}</a>. Код проверки: ${PLATEGA_TEST_CODE}.</p>
+    `,
+    privacy: `
+      <h1>Политика конфиденциальности Monq</h1>
+      <p class="meta">Редакция от 14 декабря 2026 г. · ${PUBLIC_APP_URL} · Бот: @MonqMusic_bot</p>
+
+      <h2>1. Общие положения</h2>
+      <p>Настоящая Политика конфиденциальности определяет порядок обработки и защиты информации о пользователях сервиса Monq (${PUBLIC_APP_URL}, @MonqMusic_bot) в соответствии с Федеральным законом РФ № 152-ФЗ «О персональных данных».</p>
+
+      <h2>2. Состав обрабатываемых данных</h2>
+      <p>При использовании Сервиса могут обрабатываться: идентификатор пользователя Telegram (ID), отображаемое имя, @username и ссылка на аватар; списки избранных треков, плейлисты и пользовательские настройки; контактные данные, переданные при обращении в тикет-систему поддержки; технические сведения (IP-адрес, тип браузера, cookies/localStorage), а также идентификатор, сумма и статус платёжных транзакций.</p>
+      <p>Реквизиты банковских карт, данные СБП и криптокошельков обрабатываются непосредственно на защищённой стороне платёжного провайдера и не передаются и не хранятся на серверах Monq.</p>
+
+      <h2>3. Цели обработки данных</h2>
+      <p>Данные используются исключительно для авторизации пользователя, синхронизации медиатеки и настроек между устройствами, активации оплаченного доступа Monq Plus, обработки обращений в службу поддержки и предотвращения мошеннических действий.</p>
+
+      <h2>4. Хранение и передача третьим лицам</h2>
+      <p>Сервис применяет технические меры защиты соединений (HTTPS/TLS) и доступа к данным. Персональные данные не продаются и не передаются третьим лицам, за исключением случаев, необходимых для проведения оплаты через платёжный шлюз (в рамках выбранного способа оплаты) или предусмотренных законодательством РФ.</p>
+
+      <h2>5. Права пользователя и контакты оператора</h2>
+      <p>Пользователь вправе запросить уточнение или удаление своих данных, а также отозвать согласие на обработку, направив обращение через тикет-систему в разделе <a href="/support">Поддержка</a> или в Telegram <a href="https://t.me/MonqHelper">${MONQ_SUPPORT_CONTACT}</a>. Кодовое слово проверки: ${PLATEGA_TEST_CODE}.</p>
+    `,
+    support: `
+      <h1>Служба поддержки Monq</h1>
+      <p class="meta">Ответ в течение 24 часов · Telegram: <a href="https://t.me/MonqHelper">${MONQ_SUPPORT_CONTACT}</a> · ${PLATEGA_TEST_CODE}</p>
+      <p>По вопросам работы сервиса, оплаты Monq Plus или возврата напишите напрямую в Telegram <a href="https://t.me/MonqHelper">${MONQ_SUPPORT_CONTACT}</a> или отправьте тикет через форму ниже.</p>
+
+      <form id="support-form" class="form">
+        <label>Email или @username для ответа
+          <input type="text" name="contact" required minlength="3" placeholder="@username или name@example.com" />
+        </label>
+        <label>Тема обращения
+          <select name="subject">
+            <option value="Вопрос по оплате / подписке">Вопрос по оплате / подписке</option>
+            <option value="Возврат платежа">Возврат платежа</option>
+            <option value="Техническая проблема">Техническая проблема</option>
+            <option value="Удаление данных / жалоба">Удаление данных / жалоба</option>
+          </select>
+        </label>
+        <label>Сообщение
+          <textarea name="message" rows="4" required minlength="5" placeholder="Опишите проблему, укажите дату и сумму платежа..."></textarea>
+        </label>
+        <button type="submit">Отправить обращение</button>
+        <p id="support-status" class="muted"></p>
+      </form>
+      <script>
+        (function(){
+          var form = document.getElementById('support-form');
+          var statusEl = document.getElementById('support-status');
+          if(!form) return;
+          form.addEventListener('submit', function(e){
+            e.preventDefault();
+            var data = {
+              uid: 'web_support',
+              contact: form.contact.value.trim(),
+              subject: form.subject.value,
+              message: form.message.value.trim()
+            };
+            statusEl.textContent = 'Отправка...';
+            fetch('/api/support/tickets', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(data)
+            }).then(function(r){ return r.json(); }).then(function(res){
+              if(res && res.ok && res.ticket){
+                statusEl.textContent = 'Тикет #' + res.ticket.id + ' принят! Ответим на указанный контакт.';
+                form.message.value = '';
+              } else {
+                statusEl.textContent = (res && res.error) ? res.error : 'Не удалось отправить обращение.';
+              }
+            }).catch(function(){
+              statusEl.textContent = 'Ошибка сети. Напишите в Telegram ${MONQ_SUPPORT_CONTACT}.';
+            });
+          });
+        })();
+      </script>
+    `,
+  };
+
+  return `<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>${titles[tab]}</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #0a0a0a;
+      color: #e4e4e7;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      font-size: 15px;
+      line-height: 1.65;
+      overflow-x: hidden;
+      -webkit-text-size-adjust: 100%;
+    }
+    .wrap {
+      width: 100%;
+      max-width: 720px;
+      margin: 0 auto;
+      padding: 20px 16px 56px;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px 16px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid rgba(255,255,255,0.12);
+    }
+    .brand {
+      color: #ffffff;
+      font-weight: 700;
+      font-size: 16px;
+      text-decoration: none;
+    }
+    .back {
+      color: #a1a1aa;
+      font-size: 13px;
+      text-decoration: none;
+    }
+    .back:hover { color: #ffffff; }
+    .nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 18px;
+      padding: 12px 0;
+      border-bottom: 1px solid rgba(255,255,255,0.12);
+      margin-bottom: 24px;
+    }
+    .nav-link {
+      color: #a1a1aa;
+      text-decoration: none;
+      font-size: 14px;
+      padding-bottom: 3px;
+      border-bottom: 2px solid transparent;
+    }
+    .nav-link.active {
+      color: #ffffff;
+      font-weight: 600;
+      border-bottom-color: #ffffff;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 22px;
+      line-height: 1.3;
+      color: #ffffff;
+    }
+    h2 {
+      margin: 24px 0 8px;
+      font-size: 16px;
+      line-height: 1.4;
+      color: #ffffff;
+    }
+    p { margin: 0 0 12px; }
+    ul { margin: 0 0 16px; padding-left: 18px; }
+    li { margin-bottom: 6px; }
+    a { color: #7dd3fc; }
+    .meta { font-size: 13px; color: #a1a1aa; margin-bottom: 18px; }
+    .muted { font-size: 13px; color: #a1a1aa; }
+    .row {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 14px;
+      padding: 16px 0;
+      border-bottom: 1px solid rgba(255,255,255,0.12);
+    }
+    .price {
+      font-size: 18px;
+      font-weight: 700;
+      color: #ffffff;
+      white-space: nowrap;
+      text-align: right;
+    }
+    .price.green { color: #34d399; }
+    .subprice {
+      display: block;
+      font-size: 12px;
+      font-weight: 400;
+      color: #a1a1aa;
+    }
+    .form {
+      display: grid;
+      gap: 14px;
+      margin-top: 16px;
+    }
+    label {
+      display: grid;
+      gap: 6px;
+      font-size: 13px;
+      color: #d4d4d8;
+    }
+    input, select, textarea {
+      width: 100%;
+      padding: 10px 12px;
+      background: #141414;
+      color: #ffffff;
+      border: 1px solid rgba(255,255,255,0.2);
+      border-radius: 0;
+      font: inherit;
+      font-size: 14px;
+    }
+    button {
+      justify-self: start;
+      padding: 11px 20px;
+      background: #ffffff;
+      color: #09090b;
+      border: none;
+      border-radius: 0;
+      font: inherit;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <div class="topbar">
+      <a class="brand" href="/">Monq</a>
+      <a class="back" href="/">← Открыть плеер</a>
+    </div>
+    <nav class="nav" aria-label="Документы">
+      ${navLink('tariffs', 'Тарифы')}
+      ${navLink('terms', 'Соглашение')}
+      ${navLink('privacy', 'Конфиденциальность')}
+      ${navLink('support', 'Поддержка')}
+    </nav>
+    ${bodyByTab[tab]}
+  </main>
+</body>
+</html>`;
+}
+
+app.get(['/privacy', '/terms', '/tariffs', '/support'], (req, res) => {
+  const cleanTab = req.path.replace(/^\/+|\/+$/g, '').toLowerCase() as ServerLegalTab;
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.status(200).type('html').send(renderLegalHtmlPage(cleanTab));
+});
+
 async function startServer() {
   if (process.env.NODE_ENV !== 'production' && !isVercel) {
     const vitePkg = ['vi', 'te'].join('');
@@ -6029,7 +6348,11 @@ async function startServer() {
         },
       })
     );
-    app.get('/{*splat}', (_req, res) => {
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api/')) {
+        res.status(404).json({ error: 'Not found' });
+        return;
+      }
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(path.join(distPath, 'index.html'));
     });

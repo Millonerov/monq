@@ -19,13 +19,28 @@
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:image" content="https://monqservice.duckdns.org/pwa-512x512.png" />
+    <style>
+      html, body {
+        background-color: #000000;
+        color: #f4f4f5;
+        margin: 0;
+      }
+    </style>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Climate+Crisis&family=Dela+Gothic+One&display=swap" rel="stylesheet" />
-    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <link
+      href="https://fonts.googleapis.com/css2?family=Climate+Crisis&family=Dela+Gothic+One&display=swap"
+      rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
+    />
+    <noscript>
+      <link href="https://fonts.googleapis.com/css2?family=Climate+Crisis&family=Dela+Gothic+One&display=swap" rel="stylesheet" />
+    </noscript>
   </head>
   <body class="bg-black text-zinc-100 antialiased selection:bg-amber-500/30 selection:text-amber-100">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
+    <script src="https://telegram.org/js/telegram-web-app.js" async></script>
   </body>
 </html>

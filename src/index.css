@@ -36,6 +36,11 @@
   .font-dela * {
     font-family: 'Dela Gothic One', sans-serif !important;
   }
+
+  .font-editorial,
+  .font-editorial * {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif !important;
+  }
 }
 
 /* Custom slim range slider for volume control */
