@@ -72,7 +72,7 @@ export function GramModal({
   onActivateSubscription,
 }: GramModalProps) {
   const [paymentMethod, setPaymentMethod] = useState<PlategaMethod>('sbp');
-  const [consentAccepted, setConsentAccepted] = useState(true);
+  const [consentAccepted, setConsentAccepted] = useState(false);
   const [creatingInvoice, setCreatingInvoice] = useState(false);
   const [testActionLoading, setTestActionLoading] = useState(false);
   const [confirming, setConfirming] = useState(false);
@@ -86,6 +86,7 @@ export function GramModal({
     setInvoice(null);
     setError('');
     setCheckHint('');
+    setConsentAccepted(false);
     setPaymentConfirmed(false);
     setCreatingInvoice(false);
     setTestActionLoading(false);
@@ -284,7 +285,7 @@ export function GramModal({
     );
 
   return (
-    <div className="font-dela fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/85 backdrop-blur-sm p-0 sm:p-4">
+    <div className="font-editorial fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/85 backdrop-blur-sm p-0 sm:p-4">
       <div className="w-full sm:max-w-md bg-[#070709] border-t sm:border border-white/15 rounded-none sm:rounded-2xl overflow-hidden max-h-[92dvh] overflow-y-auto">
         <div className="flex items-center justify-between px-5 sm:px-6 py-4 border-b border-white/10 bg-[#070709]">
           <h2 className="text-lg font-semibold text-zinc-100 flex items-center gap-2">
@@ -408,7 +409,7 @@ export function GramModal({
                   className="mt-0.5 w-4 h-4 rounded border-white/20 bg-black accent-sky-400 shrink-0"
                 />
                 <span>
-                  Согласен с условиями {renderLegalLink('offer', 'публичной оферты', '/offer')},{' '}
+                  Согласен с условиями {renderLegalLink('offer', 'пользовательского соглашения (оферты)', '/offer')},{' '}
                   {renderLegalLink('privacy', 'политики конфиденциальности', '/privacy')} и даю{' '}
                   {renderLegalLink('consent', 'согласие на обработку ПДн', '/consent')}.
                 </span>

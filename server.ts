@@ -6,6 +6,13 @@ import os from 'os';
 import path from 'path';
 import multer from 'multer';
 import type { chooseFormat as ChooseFormatFn, Ytdl as YtdlClass } from '@distube/ytdl-core';
+import {
+  AGREEMENT_DOC,
+  CONSENT_DOC,
+  LEGAL_DOCS_UPDATED_AT,
+  PRIVACY_DOC,
+  type LegalDocumentData,
+} from './src/data/legalDocs';
 
 type YtdlModule = {
   Ytdl: typeof YtdlClass;
@@ -5299,9 +5306,10 @@ async function handleBotUpdate(update: {
       chat_id: msg.chat.id,
       text:
         `Привет, ${firstName}! Добро пожаловать в Monq — музыкальный плеер в Telegram.\n\n` +
-        `• Первые 7 дней — бесплатно\n` +
-        `• Далее Monq Plus — ${MONQ_PLUS_PRICE_RUB} ₽ / 30 дней (СБП / Карта РФ через Platega, без автосписаний)\n` +
-        `• Документы: ${PUBLIC_APP_URL}/offer и ${PUBLIC_APP_URL}/privacy`,
+        `• Первые 7 дней — бесплатно (0 ₽)\n` +
+        `• Тариф Monq Plus — ${MONQ_PLUS_PRICE_RUB} ₽ / 30 дней (СБП НСПК / Карта РФ через Platega, без автосписаний)\n` +
+        `• Документы: ${PUBLIC_APP_URL}/offer и ${PUBLIC_APP_URL}/privacy\n` +
+        `• Поддержка: @MonqMusic_bot (/support) и ${PUBLIC_APP_URL}/support`,
       ...(startOpenButtons.length > 0 ? { reply_markup: { inline_keyboard: startOpenButtons } } : {}),
     });
     return;
@@ -5311,10 +5319,10 @@ async function handleBotUpdate(update: {
     await tgApiRequest('sendMessage', {
       chat_id: msg.chat.id,
       text:
-        `🔒 <b>Политика конфиденциальности Monq</b> (ред. от 16.12.2026)\n\n` +
-        `<b>Какие данные собираются:</b> Telegram ID, username, имя, аватар, ID сессии, лайки/плейлисты и статус оплаты.\n` +
-        `<b>Передача третьим лицам:</b> минимальные данные заказа передаются платёжному оператору Platega (для оплаты ${MONQ_PLUS_PRICE_RUB} ₽) и Telegram (авторизация Mini App). Банковские карты сервис не хранит.\n\n` +
-        `Полный документ: ${PUBLIC_APP_URL}/privacy`,
+        `🔒 <b>Политика конфиденциальности Monq</b> (ред. от ${LEGAL_DOCS_UPDATED_AT})\n\n` +
+        `Собираются идентификаторы аккаунта (Telegram ID, username, имя, UID), техническая информация (IP, устройство/браузер) и история взаимодействий (лайки, плейлисты, статус заказа).\n` +
+        `Передача третьим лицам возможна только по закону, для проведения оплаты ${MONQ_PLUS_PRICE_RUB} ₽ через Platega или с согласия пользователя.\n\n` +
+        `Полный текст (разделы 1–7): ${PUBLIC_APP_URL}/privacy`,
       parse_mode: 'HTML',
       reply_markup: {
         inline_keyboard: [
@@ -5330,14 +5338,14 @@ async function handleBotUpdate(update: {
     await tgApiRequest('sendMessage', {
       chat_id: msg.chat.id,
       text:
-        `📄 <b>Публичная оферта Monq</b> (ред. от 16.12.2026)\n\n` +
-        `• Пробный период: 7 дней бесплатно с момента первого входа.\n` +
-        `• Подписка Monq Plus: ${MONQ_PLUS_PRICE_RUB} ₽ за 30 дней (разовая ручная оплата через Platega: СБП или карта РФ, без автопродлений).\n\n` +
-        `Полный текст оферты: ${PUBLIC_APP_URL}/offer`,
+        `📄 <b>Пользовательское соглашение (Публичная оферта) Monq</b> (ред. от ${LEGAL_DOCS_UPDATED_AT})\n\n` +
+        `• Пробный период: 0 ₽ на 7 календарных дней с момента первого входа.\n` +
+        `• Подписка Monq Plus: ${MONQ_PLUS_PRICE_RUB} ₽ за 30 календарных дней (разовая оплата через Platega: СБП НСПК или карта РФ, без автопродлений).\n\n` +
+        `Полный текст (разделы 1–10): ${PUBLIC_APP_URL}/offer`,
       parse_mode: 'HTML',
       reply_markup: {
         inline_keyboard: [
-          [{ text: 'Открыть оферту (/offer)', url: `${PUBLIC_APP_URL}/offer` }],
+          [{ text: 'Открыть соглашение (/offer)', url: `${PUBLIC_APP_URL}/offer` }],
           [{ text: 'Политика (/privacy)', url: `${PUBLIC_APP_URL}/privacy` }],
         ],
       },
@@ -5349,12 +5357,13 @@ async function handleBotUpdate(update: {
     await tgApiRequest('sendMessage', {
       chat_id: msg.chat.id,
       text:
-        `🛟 <b>Поддержка Monq</b>\n\n` +
-        `По вопросам оплаты (${MONQ_PLUS_PRICE_RUB} ₽), возвратов, удаления данных и работы плеера откройте страницу поддержки:\n` +
-        `${PUBLIC_APP_URL}/support`,
+        `🛟 <b>Поддержка и тикет-система Monq</b>\n\n` +
+        `• Тариф Monq Plus: ${MONQ_PLUS_PRICE_RUB} ₽ / 30 дней (после 7 дней бесплатного триала).\n` +
+        `• Обращение по оплате, возвратам (в течение 24 часов) или удалению данных можно отправить через тикет-форму на сайте или напрямую боту @MonqMusic_bot.\n\n` +
+        `Страница поддержки и тикетов: ${PUBLIC_APP_URL}/support`,
       parse_mode: 'HTML',
       reply_markup: {
-        inline_keyboard: [[{ text: 'Открыть поддержку', url: `${PUBLIC_APP_URL}/support` }]],
+        inline_keyboard: [[{ text: 'Открыть поддержку и тикеты', url: `${PUBLIC_APP_URL}/support` }]],
       },
     });
     return;
@@ -5395,8 +5404,8 @@ async function initTelegramBot() {
         { command: 'start', description: 'Открыть музыкальный плеер Monq' },
         { command: 'plus', description: `Оформить Monq Plus (${MONQ_PLUS_PRICE_RUB} ₽)` },
         { command: 'privacy', description: 'Политика конфиденциальности' },
-        { command: 'offer', description: 'Публичная оферта' },
-        { command: 'support', description: 'Поддержка и возвраты' },
+        { command: 'offer', description: 'Пользовательское соглашение' },
+        { command: 'support', description: 'Поддержка, тарифы и тикеты' },
       ],
     });
 
@@ -6414,7 +6423,7 @@ function renderStandalonePageShell(title: string, activeSlug: 'offer' | 'privacy
       background: #070709;
     }
     .topbar-inner {
-      max-width: 780px;
+      max-width: 820px;
       margin: 0 auto;
       display: flex;
       flex-wrap: wrap;
@@ -6439,7 +6448,7 @@ function renderStandalonePageShell(title: string, activeSlug: 'offer' | 'privacy
     .nav-link { color: #a1a1aa; padding: 6px 0; }
     .nav-link.active { color: #ffffff; border-bottom: 2px solid #ffffff; }
     .wrap {
-      max-width: 780px;
+      max-width: 820px;
       margin: 0 auto;
       padding: 24px 16px 56px;
     }
@@ -6452,10 +6461,10 @@ function renderStandalonePageShell(title: string, activeSlug: 'offer' | 'privacy
     .meta {
       font-size: 13px;
       color: #71717a;
-      margin: 0 0 24px;
+      margin: 0 0 22px;
     }
     h2 {
-      margin: 26px 0 8px;
+      margin: 26px 0 10px;
       font-size: 16px;
       color: #ffffff;
     }
@@ -6473,6 +6482,41 @@ function renderStandalonePageShell(title: string, activeSlug: 'offer' | 'privacy
       border: 1px solid rgba(255,255,255,0.1);
       border-radius: 10px;
     }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 12px;
+      margin: 16px 0;
+    }
+    .tariff-card {
+      padding: 16px;
+      background: rgba(255,255,255,0.03);
+      border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 10px;
+    }
+    .tariff-price {
+      font-size: 22px;
+      font-weight: 700;
+      color: #ffffff;
+      margin: 4px 0 8px;
+    }
+    .field {
+      width: 100%;
+      max-width: 100%;
+      min-height: 44px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid rgba(255,255,255,0.15);
+      background: #0d0e12;
+      color: #ffffff;
+      font-size: 14px;
+      font-family: inherit;
+      margin-top: 6px;
+    }
+    textarea.field { min-height: 110px; resize: vertical; }
+    .form-row { margin-bottom: 14px; }
+    .form-label { display: block; font-size: 13px; color: #a1a1aa; }
+    .closing-bold { margin-top: 22px; color: #ffffff; font-weight: 600; }
     .btn {
       display: inline-flex;
       align-items: center;
@@ -6502,10 +6546,10 @@ function renderStandalonePageShell(title: string, activeSlug: 'offer' | 'privacy
     <div class="topbar-inner">
       <a href="/" class="brand">Monq Music</a>
       <nav class="nav">
-        ${navLink('offer', 'Оферта', '/offer')}
+        ${navLink('offer', 'Соглашение', '/offer')}
         ${navLink('privacy', 'Политика', '/privacy')}
         ${navLink('consent', 'Согласие ПДн', '/consent')}
-        ${navLink('support', 'Поддержка', '/support')}
+        ${navLink('support', 'Поддержка и тарифы', '/support')}
       </nav>
     </div>
   </header>
@@ -6516,30 +6560,110 @@ function renderStandalonePageShell(title: string, activeSlug: 'offer' | 'privacy
 </html>`;
 }
 
+function renderLegalDocBodyHtml(doc: LegalDocumentData): string {
+  const parts: string[] = [];
+  parts.push(`<h1>${escapeTgHtml(doc.title)}</h1>`);
+  parts.push(`<p class="meta">${escapeTgHtml(doc.subtitle)}</p>`);
+  if (doc.intro) {
+    parts.push(`<div class="box"><p style="margin-bottom:0">${escapeTgHtml(doc.intro)}</p></div>`);
+  }
+  for (const section of doc.sections) {
+    parts.push(`<h2>${escapeTgHtml(section.title)}</h2>`);
+    for (const p of section.paragraphs) {
+      parts.push(`<p${p.strong ? ' style="font-weight:600;color:#fff"' : ''}>${escapeTgHtml(p.text)}</p>`);
+      if (p.bullets && p.bullets.length > 0) {
+        parts.push('<ul>');
+        for (const bullet of p.bullets) {
+          parts.push(`<li>${escapeTgHtml(bullet)}</li>`);
+        }
+        parts.push('</ul>');
+      }
+    }
+  }
+  if (doc.closingBold) {
+    parts.push(`<p class="closing-bold">${escapeTgHtml(doc.closingBold)}</p>`);
+  }
+  return parts.join('\n');
+}
+
+interface SupportTicketRecord {
+  ticketId: string;
+  contact: string;
+  topic: string;
+  invoiceId?: string;
+  message: string;
+  createdAt: number;
+}
+
+const supportTicketsStorePath = path.resolve(uploadsDir, 'monq_support_tickets.json');
+const supportTicketsList: SupportTicketRecord[] = [];
+
+try {
+  if (supportTicketsStorePath.startsWith(uploadsDir + path.sep) && fs.existsSync(supportTicketsStorePath)) {
+    const parsed = JSON.parse(fs.readFileSync(supportTicketsStorePath, 'utf-8')) as {
+      tickets?: SupportTicketRecord[];
+    };
+    if (Array.isArray(parsed?.tickets)) {
+      supportTicketsList.push(...parsed.tickets.slice(-200));
+    }
+  }
+} catch {
+  // Non-fatal
+}
+
+function saveSupportTicket(ticket: SupportTicketRecord) {
+  supportTicketsList.push(ticket);
+  if (supportTicketsList.length > 300) {
+    supportTicketsList.splice(0, supportTicketsList.length - 300);
+  }
+  try {
+    if (!supportTicketsStorePath.startsWith(uploadsDir + path.sep)) return;
+    fs.writeFileSync(
+      supportTicketsStorePath,
+      JSON.stringify({ tickets: supportTicketsList }),
+      'utf-8'
+    );
+  } catch {
+    // Non-fatal
+  }
+}
+
+app.post('/api/support/ticket', (req, res) => {
+  const contact = typeof req.body?.contact === 'string' ? req.body.contact.trim().slice(0, 140) : '';
+  const topic = typeof req.body?.topic === 'string' ? req.body.topic.trim().slice(0, 120) : 'Вопрос по сервису';
+  const invoiceId = typeof req.body?.invoiceId === 'string' ? req.body.invoiceId.trim().slice(0, 80) : '';
+  const message = typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 2000) : '';
+
+  if (!contact || !message) {
+    return res.status(400).json({ error: 'Укажите контакт для ответа и текст обращения.' });
+  }
+
+  const ticketId = `TCK-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+  const ticket: SupportTicketRecord = {
+    ticketId,
+    contact,
+    topic: topic || 'Вопрос по сервису',
+    ...(invoiceId ? { invoiceId } : {}),
+    message,
+    createdAt: Date.now(),
+  };
+  saveSupportTicket(ticket);
+
+  return res.json({
+    ok: true,
+    ticketId,
+    message: `Обращение ${ticketId} зарегистрировано. Ответ поступит в течение 1–3 рабочих дней.`,
+  });
+});
+
 app.get(['/privacy', '/privacy-policy'], (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(
     renderStandalonePageShell(
-      'Политика конфиденциальности',
+      PRIVACY_DOC.title,
       'privacy',
-      `<h1>Политика конфиденциальности Monq</h1>
-      <p class="meta">Редакция от 16.12.2026 · Домен: monqservice.duckdns.org · Бот: @MonqMusic_bot</p>
-      <h2>1. Общие положения</h2>
-      <p>Настоящая Политика определяет порядок сбора, хранения, обработки и защиты персональных данных пользователей музыкального веб-сервиса и Telegram Mini App <strong>Monq</strong>.</p>
-      <h2>2. Какие данные мы собираем</h2>
-      <ul>
-        <li>Telegram ID, username, имя и URL аватара пользователя при авторизации через Telegram.</li>
-        <li>Технический идентификатор сессии (UID) и дату первого входа для расчёта 7-дневного бесплатного периода.</li>
-        <li>Пользовательскую медиатеку: лайкнутые треки, плейлисты и настройки оформления.</li>
-        <li>Идентификатор заказа и статус оплаты (оплачено / ожидает) при оформлении подписки Monq Plus (199 ₽ / 30 дней). Реквизиты банковских карт сервисом Monq не собираются и не хранятся.</li>
-      </ul>
-      <h2>3. Цели обработки и правовые основания</h2>
-      <p>Данные используются исключительно для предоставления функционала стримингового плеера, синхронизации избранного между устройствами, подбора персональной Волны и активации подписки Monq Plus.</p>
-      <h2>4. Передача данных третьим лицам</h2>
-      <p>Передача минимально необходимых технических сведений (ID заказа, сумма 199 ₽, способ оплаты) осуществляется исключительно платёжному оператору <strong>Platega</strong> для проведения и подтверждения оплаты, а также платформе <strong>Telegram</strong> при работе Mini App.</p>
-      <h2>5. Срок хранения и удаление данных</h2>
-      <p>Данные хранятся до достижения целей обработки или до отзыва согласия пользователем. Для удаления или выгрузки данных обратитесь в <a href="/support">поддержку Monq</a>.</p>`
+      renderLegalDocBodyHtml(PRIVACY_DOC)
     )
   );
 });
@@ -6549,21 +6673,9 @@ app.get(['/offer', '/terms'], (_req, res) => {
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(
     renderStandalonePageShell(
-      'Публичная оферта',
+      AGREEMENT_DOC.title,
       'offer',
-      `<h1>Публичная оферта сервиса Monq</h1>
-      <p class="meta">Редакция от 16.12.2026 · Домен: monqservice.duckdns.org</p>
-      <h2>1. Предмет оферты</h2>
-      <p>Сервис Monq предоставляет пользователю доступ к цифровому музыкальному каталогу, персональной «Волне», сборке плейлистов и комнатам совместного прослушивания на условиях простой неисключительной лицензии.</p>
-      <h2>2. Стоимость и условия подписки Monq Plus</h2>
-      <div class="box">
-        <p><strong>Ознакомительный период:</strong> 7 календарных дней бесплатно с момента первого запуска.</p>
-        <p style="margin-bottom:0"><strong>Тариф Monq Plus:</strong> 199 ₽ за 30 календарных дней. Разовая ручная оплата без автоматических списаний и скрытых подписок.</p>
-      </div>
-      <h2>3. Оплата через Platega</h2>
-      <p>Оплата принимается в рублях РФ через платёжный шлюз <strong>Platega</strong> (СБП по QR-коду, банковские карты РФ, а также тестовый терминал Platega Test). Доступ активируется сразу после подтверждения транзакции.</p>
-      <h2>4. Возврат и контакты</h2>
-      <p>По вопросам возврата средств в случае технического сбоя или двойного списания обращайтесь на страницу <a href="/support">/support</a> или через команду <code>/support</code> в @MonqMusic_bot.</p>`
+      renderLegalDocBodyHtml(AGREEMENT_DOC)
     )
   );
 });
@@ -6573,13 +6685,9 @@ app.get('/consent', (_req, res) => {
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(
     renderStandalonePageShell(
-      'Согласие на обработку персональных данных',
+      CONSENT_DOC.title,
       'consent',
-      `<h1>Согласие на обработку персональных данных</h1>
-      <p class="meta">Редакция от 16.12.2026 · Monq Music</p>
-      <p>Используя сервис <strong>Monq</strong> (monqservice.duckdns.org) и оформляя подписку Monq Plus (199 ₽ / 30 дней), пользователь свободно, своей волей и в своём интересе даёт согласие на обработку персональных данных (Telegram ID, username, имя, технический UID сессии, история избранного, статус заказа) в соответствии с <a href="/privacy">Политикой конфиденциальности</a>.</p>
-      <p>Согласие включает сбор, запись, хранение, уточнение, передачу платёжному провайдеру Platega для проведения оплаты по <a href="/offer">Публичной оферте</a> и удаление данных по запросу пользователя.</p>
-      <p>Отозвать согласие можно в любой момент через <a href="/support">службу поддержки Monq</a>.</p>`
+      renderLegalDocBodyHtml(CONSENT_DOC)
     )
   );
 });
@@ -6589,15 +6697,103 @@ app.get('/support', (_req, res) => {
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(
     renderStandalonePageShell(
-      'Поддержка Monq',
+      'Поддержка, тарифы и тикет-система',
       'support',
-      `<h1>Поддержка и возвраты Monq</h1>
-      <p class="meta">Ежедневно · Бот: @MonqMusic_bot</p>
-      <div class="box">
-        <p><strong>Оплата Monq Plus (199 ₽ / 30 дней):</strong> при оплате через Platega (СБП или карту РФ) подписка активируется автоматически в течение нескольких секунд.</p>
-        <p style="margin-bottom:0"><strong>Возврат и удаление данных:</strong> напишите в Telegram <a href="https://t.me/MonqMusic_bot" target="_blank" rel="noopener">@MonqMusic_bot</a> (укажите ваш @username и номер счёта <code>plt_...</code>) — заявки обрабатываются в течение 1–3 рабочих дней.</p>
+      `<h1>Поддержка и тарифы сервиса Monq</h1>
+      <p class="meta">Актуально на ${LEGAL_DOCS_UPDATED_AT} · Домен: monqservice.duckdns.org · Бот поддержки: @MonqMusic_bot</p>
+
+      <h2>Актуальные цены и тарифы</h2>
+      <div class="grid">
+        <div class="tariff-card">
+          <div style="font-size:13px;color:#a1a1aa">Тариф «Ознакомительный период»</div>
+          <div class="tariff-price">0 ₽ / 7 дней</div>
+          <p style="margin-bottom:0">Полный доступ к потоковому музыкальному плееру, персональной «Волне» и медиатеке на первые 7 календарных дней с момента первого входа. Карта не требуется.</p>
+        </div>
+        <div class="tariff-card">
+          <div style="font-size:13px;color:#38bdf8">Тариф «Monq Plus»</div>
+          <div class="tariff-price">${MONQ_PLUS_PRICE_RUB} ₽ / 30 дней</div>
+          <p style="margin-bottom:0">Безлимитный доступ к музыке, синхронизация плейлистов и избранного между устройствами, комнаты «Слушать вдвоём». Разовая ручная оплата через Platega (СБП НСПК или карта РФ), без скрытых автосписаний.</p>
+        </div>
       </div>
-      <a href="/" class="btn btn-primary">Вернуться в плеер Monq</a>`
+
+      <h2>Прямые контакты поддержки</h2>
+      <div class="box">
+        <p><strong>Личный Telegram-бот поддержки (не группа):</strong> <a href="https://t.me/MonqMusic_bot" target="_blank" rel="noopener">@MonqMusic_bot</a> (команда <code>/support</code>).</p>
+        <p><strong>Оформление возврата:</strong> при технических сбоях или непредоставлении доступа обратитесь в течение 24 часов с момента оплаты, указав Telegram <code>@username</code> и ID счёта (<code>plt_...</code>). Срок рассмотрения — 1–3 рабочих дня.</p>
+        <p style="margin-bottom:0"><strong>Документы сервиса:</strong> <a href="/offer">Пользовательское соглашение</a> · <a href="/privacy">Политика конфиденциальности</a> · <a href="/consent">Согласие ПДн</a></p>
+      </div>
+
+      <h2>Тикет-система поддержки</h2>
+      <form id="ticket-form" class="box">
+        <div class="form-row">
+          <label class="form-label" for="t-contact">Ваш Telegram @username или Email для ответа *</label>
+          <input id="t-contact" name="contact" type="text" class="field" placeholder="@username или name@example.com" required />
+        </div>
+        <div class="form-row">
+          <label class="form-label" for="t-topic">Тема обращения</label>
+          <select id="t-topic" name="topic" class="field">
+            <option value="Оплата Monq Plus (199 ₽)">Оплата Monq Plus (199 ₽)</option>
+            <option value="Возврат средств">Возврат средств</option>
+            <option value="Удаление или выгрузка ПДн">Удаление или выгрузка ПДн</option>
+            <option value="Технический вопрос по плееру">Технический вопрос по плееру</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label class="form-label" for="t-invoice">Номер заказа / счёта (если есть)</label>
+          <input id="t-invoice" name="invoiceId" type="text" class="field" placeholder="plt_..." />
+        </div>
+        <div class="form-row">
+          <label class="form-label" for="t-message">Описание вопроса *</label>
+          <textarea id="t-message" name="message" class="field" placeholder="Опишите ситуацию или укажите детали платежа" required></textarea>
+        </div>
+        <button id="t-submit" type="submit" class="btn btn-primary">Отправить тикет в поддержку</button>
+        <p id="t-result" style="margin-top:12px;margin-bottom:0;font-size:13px;color:#38bdf8;display:none;"></p>
+      </form>
+
+      <a href="/" class="btn btn-ghost">Вернуться в плеер Monq</a>
+
+      <script>
+        (function() {
+          var form = document.getElementById('ticket-form');
+          var btn = document.getElementById('t-submit');
+          var resEl = document.getElementById('t-result');
+          if (!form) return;
+          form.addEventListener('submit', function(e) {
+            e.preventDefault();
+            btn.disabled = true;
+            resEl.style.display = 'block';
+            resEl.style.color = '#a1a1aa';
+            resEl.textContent = 'Отправка тикета...';
+            fetch('/api/support/ticket', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                contact: document.getElementById('t-contact').value,
+                topic: document.getElementById('t-topic').value,
+                invoiceId: document.getElementById('t-invoice').value,
+                message: document.getElementById('t-message').value
+              })
+            })
+            .then(function(r) { return r.json(); })
+            .then(function(data) {
+              if (data && data.ok) {
+                resEl.style.color = '#34d399';
+                resEl.textContent = data.message;
+                form.reset();
+              } else {
+                resEl.style.color = '#fb7185';
+                resEl.textContent = (data && data.error) ? data.error : 'Не удалось отправить тикет.';
+              }
+              btn.disabled = false;
+            })
+            .catch(function() {
+              resEl.style.color = '#fb7185';
+              resEl.textContent = 'Ошибка сети. Попробуйте написать напрямую в @MonqMusic_bot.';
+              btn.disabled = false;
+            });
+          });
+        })();
+      </script>`
     )
   );
 });

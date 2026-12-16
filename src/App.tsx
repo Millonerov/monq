@@ -4911,18 +4911,25 @@ function MonqWorkspace() {
                   </div>
                 </div>
 
-                {/* Legal Documents Footer in Settings */}
-                <div className="pt-4 border-t border-white/10 flex flex-wrap items-center justify-between gap-3 text-xs text-zinc-400">
-                  <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+                {/* Legal Documents & Support Grid in Settings */}
+                <div className="font-editorial pt-4 border-t border-white/10 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-zinc-400">
+                      Документы, тарифы и поддержка
+                    </span>
+                    <span className="text-[11px] text-zinc-500">Monq · 16.12.2026</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <button
                       type="button"
                       onClick={() => {
                         setLegalTab('offer');
                         setLegalModalOpen(true);
                       }}
-                      className="min-h-[36px] hover:text-white underline underline-offset-4"
+                      className="w-full min-h-[46px] px-3.5 py-2.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.09] border border-white/10 text-left text-[13px] font-medium text-zinc-200 hover:text-white flex items-center justify-between gap-2 transition-colors"
                     >
-                      Публичная оферта
+                      <span>Пользовательское соглашение</span>
+                      <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
                     </button>
                     <button
                       type="button"
@@ -4930,9 +4937,10 @@ function MonqWorkspace() {
                         setLegalTab('privacy');
                         setLegalModalOpen(true);
                       }}
-                      className="min-h-[36px] hover:text-white underline underline-offset-4"
+                      className="w-full min-h-[46px] px-3.5 py-2.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.09] border border-white/10 text-left text-[13px] font-medium text-zinc-200 hover:text-white flex items-center justify-between gap-2 transition-colors"
                     >
-                      Политика конфиденциальности
+                      <span>Политика конфиденциальности</span>
+                      <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
                     </button>
                     <button
                       type="button"
@@ -4940,20 +4948,23 @@ function MonqWorkspace() {
                         setLegalTab('consent');
                         setLegalModalOpen(true);
                       }}
-                      className="min-h-[36px] hover:text-white underline underline-offset-4"
+                      className="w-full min-h-[46px] px-3.5 py-2.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.09] border border-white/10 text-left text-[13px] font-medium text-zinc-200 hover:text-white flex items-center justify-between gap-2 transition-colors"
                     >
-                      Согласие на обработку ПДн
+                      <span>Согласие на обработку ПДн</span>
+                      <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
                     </button>
-                    <a
-                      href="/support"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="min-h-[36px] inline-flex items-center hover:text-white underline underline-offset-4"
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLegalTab('support');
+                        setLegalModalOpen(true);
+                      }}
+                      className="w-full min-h-[46px] px-3.5 py-2.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.09] border border-white/10 text-left text-[13px] font-medium text-zinc-200 hover:text-white flex items-center justify-between gap-2 transition-colors"
                     >
-                      Поддержка
-                    </a>
+                      <span>Поддержка, тарифы и тикеты</span>
+                      <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+                    </button>
                   </div>
-                  <span className="text-[11px] text-zinc-500">Monq · 16.12.2026</span>
                 </div>
               </motion.div>
             )}
@@ -5126,6 +5137,14 @@ function MonqWorkspace() {
       <LegalModal
         isOpen={legalModalOpen}
         initialTab={legalTab}
+        defaultContact={
+          profile?.telegramHandle ||
+          (detectedTgUser?.username ? `@${detectedTgUser.username}` : '')
+        }
+        onOpenPlus={() => {
+          setLegalModalOpen(false);
+          setPlusModalOpen(true);
+        }}
         onClose={() => setLegalModalOpen(false)}
       />
 
