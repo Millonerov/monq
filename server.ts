@@ -42,6 +42,13 @@ function getEnvCaseInsensitive(...candidates: string[]): string {
 const BOT_TOKEN = getEnvCaseInsensitive('bottoken', 'bot_token', 'BotToken', 'BOTTOKEN');
 const PROMO_SECRET = getEnvCaseInsensitive('promo', 'PROMO', 'promo_code', 'PROMO_CODE');
 const MONQ_PLUS_PRICE_STARS = 199;
+const MONQ_PLUS_PRICE_RUB = 199;
+const PLATEGA_MERCHANT_ID = getEnvCaseInsensitive('PLATEGA_MERCHANT_ID', 'platega_merchant_id');
+const PLATEGA_SECRET = getEnvCaseInsensitive('PLATEGA_SECRET', 'platega_secret');
+const PLATEGA_TEST_MODE =
+  getEnvCaseInsensitive('PLATEGA_TEST_MODE', 'platega_test_mode').toLowerCase() === 'true' ||
+  !PLATEGA_MERCHANT_ID ||
+  !PLATEGA_SECRET;
 
 function resolvePublicAppUrl(): string {
   const explicit = getEnvCaseInsensitive('BOT_SITE_URL', 'PUBLIC_SITE_URL', 'RENDER_EXTERNAL_URL');
@@ -2952,6 +2959,7 @@ const scHlsMetaCache = new Map<
   { segmentUrls: string[]; hasMap: boolean; mime: string; rewrittenM3u8: string; cachedAt: number }
 >();
 const scHlsSegCache = new Map<string, { buf: Buffer; mime: string; cachedAt: number }>();
+const scHlsSegInFlight = new Map<string, Promise<Buffer | null>>();
 const scAltRedirectCache = new Map<string, { url: string; cachedAt: number }>();
 const scProgressiveWarmInFlight = new Map<string, Promise<void>>();
 const ytFallbackCache = new Map<string, { audioUrl: string; cachedAt: number }>();
@@ -3078,6 +3086,55 @@ type ScPlaybackDescriptor =
   | { kind: 'hls_job'; job: ScInFlightStreamJob }
   | { kind: 'error'; status: number; error: string };
 
+async function fetchAndCacheScHlsSegment(
+  scId: string,
+  segIdx: number,
+  segUrl: string,
+  mime: string,
+  maxAttempts = 3
+): Promise<Buffer | null> {
+  const key = `${scId}:${segIdx}`;
+  const cached = scHlsSegCache.get(key);
+  if (cached) {
+    scHlsSegCache.delete(key);
+    scHlsSegCache.set(key, cached);
+    return cached.buf;
+  }
+  const jobBuf = scInFlightJobs.get(scId)?.partBuffers[segIdx];
+  if (jobBuf) {
+    setBoundedHlsSegCache(key, jobBuf, mime);
+    return jobBuf;
+  }
+  const pending = scHlsSegInFlight.get(key);
+  if (pending) return pending;
+
+  const p = (async (): Promise<Buffer | null> => {
+    const timeouts = [2800, 4200, 6000];
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const segResp = await fetch(segUrl, {
+        signal: AbortSignal.timeout(timeouts[Math.min(attempt, timeouts.length - 1)]),
+      }).catch(() => null);
+      if (segResp?.ok) {
+        const arr = await segResp.arrayBuffer().catch(() => null);
+        if (arr && arr.byteLength > 0) {
+          const buf = Buffer.from(arr);
+          setBoundedHlsSegCache(key, buf, mime);
+          return buf;
+        }
+      }
+      if (segResp && (segResp.status === 403 || segResp.status === 410)) {
+        break;
+      }
+    }
+    return null;
+  })().finally(() => {
+    scHlsSegInFlight.delete(key);
+  });
+
+  scHlsSegInFlight.set(key, p);
+  return p;
+}
+
 function createScHlsJob(
   scId: string,
   segmentUrls: string[],
@@ -3107,19 +3164,7 @@ function createScHlsJob(
   job.donePromise = (async (): Promise<{ buf: Buffer; mime: string } | null> => {
     const fetchSegment = async (idx: number) => {
       const segUrl = segmentUrls[idx];
-      let segBuf: Buffer | null = null;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const segResp = await fetch(segUrl, {
-          signal: AbortSignal.timeout(attempt === 0 ? 2500 : 3800),
-        }).catch(() => null);
-        if (segResp?.ok) {
-          const arr = await segResp.arrayBuffer().catch(() => null);
-          if (arr && arr.byteLength > 0) {
-            segBuf = Buffer.from(arr);
-            break;
-          }
-        }
-      }
+      const segBuf = await fetchAndCacheScHlsSegment(scId, idx, segUrl, mime, 3);
       if (segBuf) {
         job.partBuffers[idx] = segBuf;
       } else {
@@ -3128,8 +3173,8 @@ function createScHlsJob(
       notifyListeners();
     };
 
-    // Priority-fetch head segments first so playback starts immediately without competing with tail segments
-    const priorityCount = Math.min(segmentUrls.length, 2);
+    // Priority-fetch head segments (init + first ~30s) before filling the rest of the track
+    const priorityCount = Math.min(segmentUrls.length, 4);
     if (priorityCount > 0) {
       await Promise.all(
         Array.from({ length: priorityCount }, (_, i) => fetchSegment(i))
@@ -3137,7 +3182,7 @@ function createScHlsJob(
     }
 
     let nextIdx = priorityCount;
-    const workerCount = Math.min(8, Math.max(0, segmentUrls.length - priorityCount));
+    const workerCount = Math.min(4, Math.max(0, segmentUrls.length - priorityCount));
     const runWorker = async () => {
       while (true) {
         const idx = nextIdx++;
@@ -3152,6 +3197,10 @@ function createScHlsJob(
     job.finished = true;
     notifyListeners();
 
+    if (hasMap && job.failedSegments.size > 0) {
+      return null;
+    }
+
     const fullBuf = Buffer.concat(job.partBuffers.filter((b): b is Buffer => Boolean(b)));
     if (fullBuf.length === 0) return null;
 
@@ -3160,8 +3209,8 @@ function createScHlsJob(
       scId,
       fullBuf,
       mime,
-      isVercel ? 24 : 36,
-      isVercel ? 100 * 1024 * 1024 : 150 * 1024 * 1024
+      isVercel ? 24 : 42,
+      isVercel ? 100 * 1024 * 1024 : 180 * 1024 * 1024
     );
     return { buf: fullBuf, mime };
   })().finally(() => {
@@ -3193,7 +3242,7 @@ function setBoundedHlsSegCache(key: string, buf: Buffer, mime: string) {
   if (buf.length === 0 || buf.length > 2 * 1024 * 1024) return;
   scHlsSegCache.delete(key);
   scHlsSegCache.set(key, { buf, mime, cachedAt: Date.now() });
-  while (scHlsSegCache.size > 120) {
+  while (scHlsSegCache.size > 650) {
     const oldest = scHlsSegCache.keys().next().value;
     if (!oldest) break;
     scHlsSegCache.delete(oldest);
@@ -3439,6 +3488,7 @@ function streamScHlsJobLive(
 ) {
   let cleanedUp = false;
   let headersSentLocal = false;
+  let waitingDrain = false;
   let nextToWrite = 0;
 
   const cleanup = () => {
@@ -3448,8 +3498,8 @@ function streamScHlsJobLive(
   };
 
   const tryDrain = () => {
-    if (cleanedUp || res.destroyed || res.writableEnded) {
-      cleanup();
+    if (cleanedUp || waitingDrain || res.destroyed || res.writableEnded) {
+      if (res.destroyed || res.writableEnded) cleanup();
       return;
     }
 
@@ -3482,11 +3532,26 @@ function streamScHlsJobLive(
     while (nextToWrite < job.segmentCount) {
       const segBuf = job.partBuffers[nextToWrite];
       if (segBuf) {
-        res.write(segBuf);
+        const canContinue = res.write(segBuf);
         nextToWrite++;
+        if (!canContinue) {
+          waitingDrain = true;
+          res.once('drain', () => {
+            waitingDrain = false;
+            onProgress();
+          });
+          return;
+        }
         continue;
       }
       if (job.failedSegments.has(nextToWrite)) {
+        if (job.hasMap) {
+          cleanup();
+          if (!res.writableEnded) {
+            res.end();
+          }
+          return;
+        }
         nextToWrite++;
         continue;
       }
@@ -3497,6 +3562,7 @@ function streamScHlsJobLive(
       while (nextToWrite < job.segmentCount) {
         const segBuf = job.partBuffers[nextToWrite];
         if (segBuf) res.write(segBuf);
+        else if (job.hasMap) break;
         nextToWrite++;
       }
       cleanup();
@@ -3694,23 +3760,14 @@ app.get('/api/stream-sc-hls/:scId.m3u8', async (req, res) => {
       return;
     }
 
-    // Warm segments 0 & 1 immediately in background while client parses m3u8
-    void Promise.all(
-      meta.segmentUrls.slice(0, 2).map(async (segUrl, idx) => {
-        const key = `${scId}:${idx}`;
-        if (scHlsSegCache.has(key) || scInFlightJobs.get(scId)?.partBuffers[idx]) return;
-        const r = await fetch(segUrl, { signal: AbortSignal.timeout(2500) }).catch(() => null);
-        if (!r?.ok) return;
-        const arr = await r.arrayBuffer().catch(() => null);
-        if (arr && arr.byteLength > 0) {
-          setBoundedHlsSegCache(key, Buffer.from(arr), meta.mime);
-        }
-      })
-    ).catch(() => {});
+    // Pre-fetch ALL segments in background into VPS RAM so 19s+ segments never stall on mobile CDN
+    if (!getBoundedAudioCache(scAudioBufferCache, scId, 20 * 60 * 1000) && !scInFlightJobs.has(scId)) {
+      createScHlsJob(scId, meta.segmentUrls, meta.hasMap, meta.mime);
+    }
 
     res.status(200);
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
-    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.setHeader('Cache-Control', 'public, max-age=180');
     res.setHeader('X-Accel-Buffering', 'no');
     res.send(meta.rewrittenM3u8);
   } catch {
@@ -3730,7 +3787,7 @@ app.get('/api/sc-hls-seg/:scId/:segIdx', async (req, res) => {
 
   try {
     let meta = scHlsMetaCache.get(scId);
-    if (!meta || Date.now() - meta.cachedAt >= 10 * 60 * 1000) {
+    if (!meta || Date.now() - meta.cachedAt >= 8 * 60 * 1000) {
       await resolveScPlaybackDescriptor(scId, false);
       meta = scHlsMetaCache.get(scId);
     }
@@ -3746,41 +3803,68 @@ app.get('/api/sc-hls-seg/:scId/:segIdx', async (req, res) => {
       sendBufferWithRange(req, res, inMem.buf, segMime);
       return;
     }
-    const jobBuf = scInFlightJobs.get(scId)?.partBuffers[segIdx];
-    if (jobBuf) {
-      sendBufferWithRange(req, res, jobBuf, segMime);
-      return;
-    }
 
-    // Speculatively warm the very next segment in background so playback never stalls
-    if (segIdx + 1 < meta.segmentUrls.length) {
-      const nextKey = `${scId}:${segIdx + 1}`;
-      const nextUrl = meta.segmentUrls[segIdx + 1];
-      if (!scHlsSegCache.has(nextKey)) {
-        void fetch(nextUrl, { signal: AbortSignal.timeout(2500) })
-          .then(async (r) => {
-            if (!r?.ok) return;
-            const arr = await r.arrayBuffer().catch(() => null);
-            if (arr && arr.byteLength > 0) setBoundedHlsSegCache(nextKey, Buffer.from(arr), segMime);
-          })
-          .catch(() => {});
+    const activeJob = scInFlightJobs.get(scId);
+    if (activeJob) {
+      const existingPart = activeJob.partBuffers[segIdx];
+      if (existingPart) {
+        setBoundedHlsSegCache(key, existingPart, segMime);
+        sendBufferWithRange(req, res, existingPart, segMime);
+        return;
+      }
+      if (!activeJob.finished && !activeJob.failedSegments.has(segIdx)) {
+        const waitedBuf = await new Promise<Buffer | null>((resolve) => {
+          const timer = setTimeout(() => {
+            activeJob.listeners.delete(onUpdate);
+            resolve(null);
+          }, 4000);
+          const onUpdate = () => {
+            const b = activeJob.partBuffers[segIdx];
+            if (b) {
+              clearTimeout(timer);
+              activeJob.listeners.delete(onUpdate);
+              resolve(b);
+            } else if (activeJob.finished || activeJob.failedSegments.has(segIdx)) {
+              clearTimeout(timer);
+              activeJob.listeners.delete(onUpdate);
+              resolve(null);
+            }
+          };
+          activeJob.listeners.add(onUpdate);
+        });
+        if (waitedBuf) {
+          setBoundedHlsSegCache(key, waitedBuf, segMime);
+          sendBufferWithRange(req, res, waitedBuf, segMime);
+          return;
+        }
       }
     }
 
-    const segResp = await fetch(meta.segmentUrls[segIdx], {
-      signal: AbortSignal.timeout(3500),
-    }).catch(() => null);
-    if (!segResp?.ok) {
+    // Speculatively warm the next 2 segments via deduplicated cache so playback never stalls
+    for (let look = 1; look <= 2; look++) {
+      const nextIdx = segIdx + look;
+      if (nextIdx < meta.segmentUrls.length) {
+        const nextUrl = meta.segmentUrls[nextIdx];
+        if (!scHlsSegCache.has(`${scId}:${nextIdx}`)) {
+          void fetchAndCacheScHlsSegment(scId, nextIdx, nextUrl, segMime, 2).catch(() => {});
+        }
+      }
+    }
+
+    let buf = await fetchAndCacheScHlsSegment(scId, segIdx, meta.segmentUrls[segIdx], segMime, 3);
+    if (!buf) {
+      // Refresh HLS manifest once in case SoundCloud CDN signed segment URLs expired
+      scHlsMetaCache.delete(scId);
+      await resolveScPlaybackDescriptor(scId, false);
+      const freshMeta = scHlsMetaCache.get(scId);
+      if (freshMeta?.segmentUrls[segIdx]) {
+        buf = await fetchAndCacheScHlsSegment(scId, segIdx, freshMeta.segmentUrls[segIdx], segMime, 2);
+      }
+    }
+    if (!buf) {
       res.status(502).json({ error: 'Segment fetch failed' });
       return;
     }
-    const arr = await segResp.arrayBuffer().catch(() => null);
-    if (!arr || arr.byteLength === 0) {
-      res.status(502).json({ error: 'Empty segment' });
-      return;
-    }
-    const buf = Buffer.from(arr);
-    setBoundedHlsSegCache(key, buf, segMime);
     sendBufferWithRange(req, res, buf, segMime);
   } catch {
     if (!res.headersSent) {
@@ -4155,6 +4239,79 @@ function saveStarsInvoicesStore() {
 }
 
 loadStarsInvoicesStore();
+
+// --- Platega (199 RUB / 30 Days) & Platega Test Invoices ---
+interface PlategaInvoice {
+  invoiceId: string;
+  plategaTxId?: string;
+  uid: string;
+  telegramHandle: string;
+  telegramId?: string;
+  referredByUid?: string;
+  amountRub: number;
+  currency: 'RUB';
+  method: 'sbp' | 'card';
+  mode: 'live' | 'test';
+  paymentUrl: string;
+  status: 'pending' | 'paid' | 'expired' | 'cancelled';
+  txHash?: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+const plategaInvoicesStorePath = path.resolve(uploadsDir, 'monq_platega_invoices.json');
+const plategaInvoices = new Map<string, PlategaInvoice>();
+
+function loadPlategaInvoicesStore() {
+  try {
+    if (
+      plategaInvoicesStorePath.startsWith(uploadsDir + path.sep) &&
+      fs.existsSync(plategaInvoicesStorePath)
+    ) {
+      const parsed = JSON.parse(fs.readFileSync(plategaInvoicesStorePath, 'utf-8')) as {
+        invoices?: PlategaInvoice[];
+      };
+      const cutoff = Date.now() - 72 * 60 * 60 * 1000;
+      if (Array.isArray(parsed?.invoices)) {
+        for (const inv of parsed.invoices) {
+          if (
+            inv &&
+            typeof inv.invoiceId === 'string' &&
+            typeof inv.uid === 'string' &&
+            (inv.status === 'paid' || Number(inv.createdAt || 0) >= cutoff)
+          ) {
+            plategaInvoices.set(inv.invoiceId, inv);
+            if (inv.txHash) claimedTxHashes.add(inv.txHash);
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+function savePlategaInvoicesStore() {
+  try {
+    if (!plategaInvoicesStorePath.startsWith(uploadsDir + path.sep)) return;
+    const cutoff = Date.now() - 72 * 60 * 60 * 1000;
+    const list: PlategaInvoice[] = [];
+    for (const inv of plategaInvoices.values()) {
+      if (inv.status === 'paid' || inv.createdAt >= cutoff) {
+        list.push(inv);
+      }
+    }
+    fs.writeFileSync(
+      plategaInvoicesStorePath,
+      JSON.stringify({ invoices: list.slice(-500) }),
+      'utf-8'
+    );
+  } catch {
+    // Non-fatal
+  }
+}
+
+loadPlategaInvoicesStore();
 
 // --- Referral Bonus Ledger (+3 Days Monq Plus per Paid Invite) ---
 interface ReferralAccountRecord {
@@ -4684,24 +4841,6 @@ async function tgApiRequest<T = unknown>(
   }
 }
 
-async function notifyTelegramStarsPaymentSuccess(invoice: StarsInvoice) {
-  if (!BOT_TOKEN || !invoice.telegramId) return;
-  const senderChatId = tgUserChatIds.get(invoice.telegramId) || Number(invoice.telegramId);
-  if (!Number.isFinite(senderChatId) || senderChatId <= 0) return;
-
-  await tgApiRequest('sendMessage', {
-    chat_id: senderChatId,
-    text: `Оплата ${invoice.amountStars} ★ подтверждена!\n\nПодписка Monq Plus активирована для ${invoice.telegramHandle} на 30 дней.`,
-    ...(PUBLIC_APP_URL.startsWith('https://')
-      ? {
-          reply_markup: {
-            inline_keyboard: [[{ text: '🎧 Вернуться в Monq', web_app: { url: PUBLIC_APP_URL } }]],
-          },
-        }
-      : {}),
-  });
-}
-
 function findReferrerChatId(referrerUid: string): number | null {
   if (referrerUid.startsWith('tg_')) {
     const rawId = referrerUid.slice(3);
@@ -4785,16 +4924,16 @@ async function grantReferralBonusDays(
   return existing;
 }
 
-async function markStarsInvoicePaid(invoice: StarsInvoice, txHash: string) {
-  if (claimedTxHashes.has(txHash) || invoice.status === 'paid') return;
-  invoice.status = 'paid';
-  invoice.txHash = txHash;
-  claimedTxHashes.add(txHash);
-  saveStarsInvoicesStore();
-
+async function grantPaidPlusAccessForUser(params: {
+  uid: string;
+  telegramHandle: string;
+  telegramId?: string;
+  referredByUid?: string;
+  paidSummaryText: string;
+}) {
   const now = Date.now();
-  const existingAcc = invoice.telegramId ? tgAccountsMap.get(String(invoice.telegramId)) : undefined;
-  const ws = invoice.uid ? workspacesMap.get(invoice.uid) : undefined;
+  const existingAcc = params.telegramId ? tgAccountsMap.get(String(params.telegramId)) : undefined;
+  const ws = params.uid ? workspacesMap.get(params.uid) : undefined;
   const firstSeenAt = existingAcc?.firstSeenAt || ws?.firstSeenAt || now;
   const trialEndsAt = firstSeenAt + 7 * 24 * 60 * 60 * 1000;
   const existingPaidUntil = Math.max(
@@ -4803,9 +4942,9 @@ async function markStarsInvoicePaid(invoice: StarsInvoice, txHash: string) {
   );
   const nextPaidUntil = Math.max(now, existingPaidUntil, trialEndsAt) + 30 * 24 * 60 * 60 * 1000;
 
-  if (invoice.telegramId) {
+  if (params.telegramId) {
     upsertTelegramAccount({
-      telegramId: invoice.telegramId,
+      telegramId: params.telegramId,
       paidPlusUntil: nextPaidUntil,
     });
   }
@@ -4819,10 +4958,57 @@ async function markStarsInvoicePaid(invoice: StarsInvoice, txHash: string) {
     ws.updatedAt = now;
     scheduleSaveWorkspacesStore();
   }
-  if (invoice.referredByUid) {
-    await grantReferralBonusDays(invoice.referredByUid, invoice.uid, 3);
+  if (params.referredByUid) {
+    await grantReferralBonusDays(params.referredByUid, params.uid, 3);
   }
-  await notifyTelegramStarsPaymentSuccess(invoice);
+  if (BOT_TOKEN && params.telegramId) {
+    const senderChatId = tgUserChatIds.get(params.telegramId) || Number(params.telegramId);
+    if (Number.isFinite(senderChatId) && senderChatId > 0) {
+      await tgApiRequest('sendMessage', {
+        chat_id: senderChatId,
+        text: params.paidSummaryText,
+        ...(PUBLIC_APP_URL.startsWith('https://')
+          ? {
+              reply_markup: {
+                inline_keyboard: [[{ text: '🎧 Вернуться в Monq', web_app: { url: PUBLIC_APP_URL } }]],
+              },
+            }
+          : {}),
+      });
+    }
+  }
+}
+
+async function markStarsInvoicePaid(invoice: StarsInvoice, txHash: string) {
+  if (claimedTxHashes.has(txHash) || invoice.status === 'paid') return;
+  invoice.status = 'paid';
+  invoice.txHash = txHash;
+  claimedTxHashes.add(txHash);
+  saveStarsInvoicesStore();
+
+  await grantPaidPlusAccessForUser({
+    uid: invoice.uid,
+    telegramHandle: invoice.telegramHandle,
+    telegramId: invoice.telegramId,
+    referredByUid: invoice.referredByUid,
+    paidSummaryText: `Оплата ${invoice.amountStars} ★ подтверждена!\n\nПодписка Monq Plus активирована для ${invoice.telegramHandle} на 30 дней.`,
+  });
+}
+
+async function markPlategaInvoicePaid(invoice: PlategaInvoice, txHash: string) {
+  if (claimedTxHashes.has(txHash) || invoice.status === 'paid') return;
+  invoice.status = 'paid';
+  invoice.txHash = txHash;
+  claimedTxHashes.add(txHash);
+  savePlategaInvoicesStore();
+
+  await grantPaidPlusAccessForUser({
+    uid: invoice.uid,
+    telegramHandle: invoice.telegramHandle,
+    telegramId: invoice.telegramId,
+    referredByUid: invoice.referredByUid,
+    paidSummaryText: `Оплата ${invoice.amountRub} ₽ (${invoice.mode === 'test' ? 'Platega Test' : 'Platega'}) подтверждена!\n\nПодписка Monq Plus активирована для ${invoice.telegramHandle} на 30 дней.`,
+  });
 }
 
 async function handleBotUpdate(update: {
@@ -4937,9 +5123,9 @@ async function handleBotUpdate(update: {
           id: `monq_${refParam.slice(0, 50)}`,
           photo_url: serviceCover,
           thumbnail_url: serviceCover,
-          title: 'Monq — музыка без цензуры в Telegram',
-          description: '7 дней бесплатно, персональная волна и плейлисты',
-          caption: `🎧 <b>Monq Music</b> — слушай любимые треки прямо в Telegram!\nПервые 7 дней бесплатно, далее Monq Plus за ${MONQ_PLUS_PRICE_STARS} ★ (Telegram Stars).`,
+          title: 'Monq — музыка в Telegram',
+          description: '7 дней бесплатно, далее Monq Plus за 199 ₽ / 30 дней',
+          caption: `🎧 <b>Monq Music</b> — слушай любимые треки прямо в Telegram!\nПервые 7 дней бесплатно, далее Monq Plus за ${MONQ_PLUS_PRICE_RUB} ₽ / 30 дней (Platega).`,
           parse_mode: 'HTML',
           reply_markup: {
             inline_keyboard: [[{ text: '🎧 Открыть Monq', url: serviceLink }]],
@@ -4998,10 +5184,20 @@ async function handleBotUpdate(update: {
   if (!text) return;
 
   const cmd = text.split(/\s+/)[0].toLowerCase().split('@')[0];
+  const startOpenButtons = PUBLIC_APP_URL.startsWith('https://')
+    ? [
+        [{ text: '🎧 Открыть Monq', web_app: { url: PUBLIC_APP_URL } }],
+        [{ text: `Monq Plus · ${MONQ_PLUS_PRICE_RUB} ₽`, web_app: { url: `${PUBLIC_APP_URL}/?plus=1` } }],
+        [
+          { text: 'Политика конфиденциальности', url: `${PUBLIC_APP_URL}/privacy` },
+          { text: 'Оферта', url: `${PUBLIC_APP_URL}/offer` },
+        ],
+      ]
+    : [];
   const openAppButtons = PUBLIC_APP_URL.startsWith('https://')
     ? [
         [{ text: '🎧 Открыть Monq', web_app: { url: PUBLIC_APP_URL } }],
-        [{ text: `Monq Plus · ${MONQ_PLUS_PRICE_STARS} ★`, web_app: { url: `${PUBLIC_APP_URL}/?plus=1` } }],
+        [{ text: `Оплатить Monq Plus · ${MONQ_PLUS_PRICE_RUB} ₽`, web_app: { url: `${PUBLIC_APP_URL}/?plus=1` } }],
       ]
     : [];
 
@@ -5060,11 +5256,12 @@ async function handleBotUpdate(update: {
         await tgApiRequest('sendMessage', {
           chat_id: msg.chat.id,
           text:
-            `Привет, ${firstName}! Вас пригласили в Monq — слушайте музыку без цензуры!\n\n` +
-            `Первые 7 дней со дня входа — бесплатно, далее Monq Plus за ${MONQ_PLUS_PRICE_STARS} ★ (Telegram Stars). При оплате подписки ваш друг получит +3 дня бонуса.`,
+            `Привет, ${firstName}! Тебя пригласили в Monq — музыкальный плеер в Telegram.\n\n` +
+            `Первые 7 дней бесплатно, далее Monq Plus — ${MONQ_PLUS_PRICE_RUB} ₽ за 30 дней без автосписаний.`,
           reply_markup: {
             inline_keyboard: [
-              [{ text: 'Открыть Monq', web_app: { url: `${PUBLIC_APP_URL}/?ref=${encodeURIComponent(refUid)}` } }],
+              [{ text: '🎧 Открыть Monq', web_app: { url: `${PUBLIC_APP_URL}/?ref=${encodeURIComponent(refUid)}` } }],
+              [{ text: 'Политика и оферта', url: `${PUBLIC_APP_URL}/offer` }],
             ],
           },
         });
@@ -5090,8 +5287,8 @@ async function handleBotUpdate(update: {
           chat_id: msg.chat.id,
           text:
             `Вход в Monq подтверждён для ${msg.from.username ? `@${msg.from.username}` : msg.from.first_name}!\n\n` +
-            `Вернитесь в браузер — ваш профиль, треки, плейлисты и подписка уже загружаются.`,
-          ...(openAppButtons.length > 0 ? { reply_markup: { inline_keyboard: openAppButtons } } : {}),
+            `Вернитесь в браузер — ваш профиль, треки и плейлисты уже загружаются.`,
+          ...(startOpenButtons.length > 0 ? { reply_markup: { inline_keyboard: [startOpenButtons[0]] } } : {}),
         });
         return;
       }
@@ -5101,48 +5298,78 @@ async function handleBotUpdate(update: {
     await tgApiRequest('sendMessage', {
       chat_id: msg.chat.id,
       text:
-        `Привет, ${firstName}! Добро пожаловать в Monq — слушай свои любимые треки без цензуры!\n\n` +
-        `• Пробный период: 7 дней бесплатно (без автосписаний)\n` +
-        `• Подписка Monq Plus (30 дней): ${MONQ_PLUS_PRICE_STARS} ★ (Telegram Stars)`,
-      ...(openAppButtons.length > 0 ? { reply_markup: { inline_keyboard: openAppButtons } } : {}),
+        `Привет, ${firstName}! Добро пожаловать в Monq — музыкальный плеер в Telegram.\n\n` +
+        `• Первые 7 дней — бесплатно\n` +
+        `• Далее Monq Plus — ${MONQ_PLUS_PRICE_RUB} ₽ / 30 дней (СБП / Карта РФ через Platega, без автосписаний)\n` +
+        `• Документы: ${PUBLIC_APP_URL}/offer и ${PUBLIC_APP_URL}/privacy`,
+      ...(startOpenButtons.length > 0 ? { reply_markup: { inline_keyboard: startOpenButtons } } : {}),
+    });
+    return;
+  }
+
+  if (cmd === '/privacy') {
+    await tgApiRequest('sendMessage', {
+      chat_id: msg.chat.id,
+      text:
+        `🔒 <b>Политика конфиденциальности Monq</b> (ред. от 16.12.2026)\n\n` +
+        `<b>Какие данные собираются:</b> Telegram ID, username, имя, аватар, ID сессии, лайки/плейлисты и статус оплаты.\n` +
+        `<b>Передача третьим лицам:</b> минимальные данные заказа передаются платёжному оператору Platega (для оплаты ${MONQ_PLUS_PRICE_RUB} ₽) и Telegram (авторизация Mini App). Банковские карты сервис не хранит.\n\n` +
+        `Полный документ: ${PUBLIC_APP_URL}/privacy`,
+      parse_mode: 'HTML',
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: 'Открыть политику (/privacy)', url: `${PUBLIC_APP_URL}/privacy` }],
+          [{ text: 'Согласие на обработку ПДн', url: `${PUBLIC_APP_URL}/consent` }],
+        ],
+      },
+    });
+    return;
+  }
+
+  if (cmd === '/offer' || cmd === '/terms') {
+    await tgApiRequest('sendMessage', {
+      chat_id: msg.chat.id,
+      text:
+        `📄 <b>Публичная оферта Monq</b> (ред. от 16.12.2026)\n\n` +
+        `• Пробный период: 7 дней бесплатно с момента первого входа.\n` +
+        `• Подписка Monq Plus: ${MONQ_PLUS_PRICE_RUB} ₽ за 30 дней (разовая ручная оплата через Platega: СБП или карта РФ, без автопродлений).\n\n` +
+        `Полный текст оферты: ${PUBLIC_APP_URL}/offer`,
+      parse_mode: 'HTML',
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: 'Открыть оферту (/offer)', url: `${PUBLIC_APP_URL}/offer` }],
+          [{ text: 'Политика (/privacy)', url: `${PUBLIC_APP_URL}/privacy` }],
+        ],
+      },
+    });
+    return;
+  }
+
+  if (cmd === '/support') {
+    await tgApiRequest('sendMessage', {
+      chat_id: msg.chat.id,
+      text:
+        `🛟 <b>Поддержка Monq</b>\n\n` +
+        `По вопросам оплаты (${MONQ_PLUS_PRICE_RUB} ₽), возвратов, удаления данных и работы плеера откройте страницу поддержки:\n` +
+        `${PUBLIC_APP_URL}/support`,
+      parse_mode: 'HTML',
+      reply_markup: {
+        inline_keyboard: [[{ text: 'Открыть поддержку', url: `${PUBLIC_APP_URL}/support` }]],
+      },
     });
     return;
   }
 
   if (cmd === '/plus' || cmd === '/pay') {
-    const invId = `inv_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
-    if (msg.from?.id) {
-      const acc = tgAccountsMap.get(String(msg.from.id));
-      starsInvoices.set(invId, {
-        invoiceId: invId,
-        uid: acc?.linkedUid || `tg_${msg.from.id}`,
-        telegramHandle: msg.from.username ? `@${msg.from.username}` : `@tg_${msg.from.id}`,
-        telegramId: String(msg.from.id),
-        amountStars: MONQ_PLUS_PRICE_STARS,
-        currency: 'XTR',
-        invoiceUrl: '',
-        status: 'pending',
-        createdAt: Date.now(),
-        expiresAt: Date.now() + 60 * 60 * 1000,
-      });
-      saveStarsInvoicesStore();
-    }
-    const sentInv = await tgApiRequest('sendInvoice', {
+    await tgApiRequest('sendMessage', {
       chat_id: msg.chat.id,
-      title: 'Monq Plus · 30 дней',
-      description: 'Безлимитный доступ к музыке, «Слушать вдвоём» и синхронизации плейлистов на 30 дней',
-      payload: invId,
-      provider_token: '',
-      currency: 'XTR',
-      prices: [{ label: 'Monq Plus (30 дней)', amount: MONQ_PLUS_PRICE_STARS }],
+      text:
+        `✨ <b>Monq Plus — ${MONQ_PLUS_PRICE_RUB} ₽ / 30 дней</b>\n\n` +
+        `Безлимитный доступ к музыке, синхронизация плейлистов и «Волна на двоих».\n` +
+        `Оплата через Platega (СБП или карта РФ${PLATEGA_TEST_MODE ? ', доступен Platega Test' : ''}) без автосписаний.`,
+      parse_mode: 'HTML',
+      ...(openAppButtons.length > 0 ? { reply_markup: { inline_keyboard: openAppButtons } } : {}),
     });
-    if (!sentInv) {
-      await tgApiRequest('sendMessage', {
-        chat_id: msg.chat.id,
-        text: `Подписка Monq Plus — ${MONQ_PLUS_PRICE_STARS} ★ (Telegram Stars) за 30 дней без автосписаний.\n\nОткройте приложение ниже, чтобы оплатить.`,
-        ...(openAppButtons.length > 0 ? { reply_markup: { inline_keyboard: openAppButtons } } : {}),
-      });
-    }
     return;
   }
 }
@@ -5166,8 +5393,19 @@ async function initTelegramBot() {
     await tgApiRequest('setMyCommands', {
       commands: [
         { command: 'start', description: 'Открыть музыкальный плеер Monq' },
-        { command: 'plus', description: `Оформить Monq Plus (${MONQ_PLUS_PRICE_STARS} ★)` },
+        { command: 'plus', description: `Оформить Monq Plus (${MONQ_PLUS_PRICE_RUB} ₽)` },
+        { command: 'privacy', description: 'Политика конфиденциальности' },
+        { command: 'offer', description: 'Публичная оферта' },
+        { command: 'support', description: 'Поддержка и возвраты' },
       ],
+    });
+
+    await tgApiRequest('setMyDescription', {
+      description:
+        `Monq — музыкальный плеер в Telegram. 7 дней бесплатно, далее Monq Plus за ${MONQ_PLUS_PRICE_RUB} ₽ / 30 дней без автосписаний.`,
+    });
+    await tgApiRequest('setMyShortDescription', {
+      short_description: `Monq — музыкальный плеер и персональная Волна (${MONQ_PLUS_PRICE_RUB} ₽ / 30 дн.).`,
     });
 
     if (PUBLIC_APP_URL.startsWith('https://')) {
@@ -5305,8 +5543,16 @@ app.get('/api/telegram/config', async (_req, res) => {
     supportsInline: botSupportsInline,
     miniAppUrl: `https://t.me/${effectiveBotUsername}?startapp=monq`,
     siteUrl: PUBLIC_APP_URL,
-    currency: 'XTR',
+    currency: 'RUB',
+    subscriptionPriceRub: MONQ_PLUS_PRICE_RUB,
     subscriptionPriceStars: MONQ_PLUS_PRICE_STARS,
+    plategaTestMode: PLATEGA_TEST_MODE,
+    legalUrls: {
+      offer: '/offer',
+      privacy: '/privacy',
+      consent: '/consent',
+      support: '/support',
+    },
   });
 });
 
@@ -5824,6 +6070,608 @@ app.get('/api/payment/stars/check/:invoiceId', (req, res) => {
     currency: 'XTR',
     expiresAt: invoice.expiresAt,
   });
+});
+
+// --- Platega (199 RUB / 30 days) & Platega Test Payment Endpoints ---
+app.post('/api/payment/platega/create', async (req, res) => {
+  const uid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+  const telegramHandle =
+    typeof req.body?.telegramHandle === 'string'
+      ? req.body.telegramHandle.trim().slice(0, 64)
+      : '@monq_user';
+  const telegramId =
+    typeof req.body?.telegramId === 'string' ? req.body.telegramId.trim().slice(0, 64) : undefined;
+  const rawReferredBy =
+    typeof req.body?.referredByUid === 'string' ? req.body.referredByUid.trim() : '';
+  const referredByUid =
+    rawReferredBy &&
+    rawReferredBy !== uid &&
+    /^[a-zA-Z0-9_-]{3,128}$/.test(rawReferredBy)
+      ? rawReferredBy
+      : undefined;
+  const method: 'sbp' | 'card' = req.body?.method === 'card' ? 'card' : 'sbp';
+
+  if (!uid || !/^[a-zA-Z0-9_-]{3,128}$/.test(uid)) {
+    res.status(400).json({ error: 'Сначала авторизуйтесь в профиле Monq' });
+    return;
+  }
+
+  const now = Date.now();
+  const invoiceId = `plt_${now.toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+  const reqOrigin =
+    req.headers.host && !/localhost|127\.0\.0\.1/i.test(String(req.headers.host))
+      ? `${req.protocol || 'https'}://${req.headers.host}`
+      : PUBLIC_APP_URL;
+
+  if (!PLATEGA_TEST_MODE && PLATEGA_MERCHANT_ID && PLATEGA_SECRET) {
+    try {
+      const plategaMethodId = method === 'card' ? 11 : 2;
+      const upstream = await fetch('https://app.platega.io/transaction/process', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-MerchantId': PLATEGA_MERCHANT_ID,
+          'X-Secret': PLATEGA_SECRET,
+        },
+        body: JSON.stringify({
+          paymentMethod: plategaMethodId,
+          paymentDetails: {
+            amount: MONQ_PLUS_PRICE_RUB,
+            currency: 'RUB',
+          },
+          description: 'Подписка Monq Plus на 30 дней',
+          return: `${reqOrigin}/?plus=paid&inv=${encodeURIComponent(invoiceId)}`,
+          failedUrl: `${reqOrigin}/?plus=failed&inv=${encodeURIComponent(invoiceId)}`,
+          payload: invoiceId,
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      const json = (await upstream.json().catch(() => null)) as {
+        transactionId?: string;
+        id?: string;
+        redirect?: string;
+        paymentUrl?: string;
+        url?: string;
+        message?: string;
+      } | null;
+      const paymentUrl = json?.redirect || json?.paymentUrl || json?.url || '';
+      const plategaTxId = String(json?.transactionId || json?.id || '').trim();
+      if (!upstream.ok || !paymentUrl) {
+        res.status(502).json({
+          error: json?.message || 'Не удалось создать платёж в Platega. Попробуйте позже.',
+        });
+        return;
+      }
+
+      if (plategaInvoices.size > 500) {
+        const oldest = plategaInvoices.keys().next().value;
+        if (oldest) plategaInvoices.delete(oldest);
+      }
+      const invoice: PlategaInvoice = {
+        invoiceId,
+        ...(plategaTxId ? { plategaTxId } : {}),
+        uid,
+        telegramHandle: telegramHandle || '@monq_user',
+        ...(telegramId ? { telegramId } : {}),
+        ...(referredByUid ? { referredByUid } : {}),
+        amountRub: MONQ_PLUS_PRICE_RUB,
+        currency: 'RUB',
+        method,
+        mode: 'live',
+        paymentUrl,
+        status: 'pending',
+        createdAt: now,
+        expiresAt: now + 60 * 60 * 1000,
+      };
+      plategaInvoices.set(invoiceId, invoice);
+      savePlategaInvoicesStore();
+      res.json({
+        invoiceId: invoice.invoiceId,
+        paymentUrl: invoice.paymentUrl,
+        amountRub: invoice.amountRub,
+        currency: invoice.currency,
+        method: invoice.method,
+        mode: invoice.mode,
+        status: invoice.status,
+        expiresAt: invoice.expiresAt,
+      });
+      return;
+    } catch {
+      res.status(502).json({ error: 'Шлюз Platega временно недоступен' });
+      return;
+    }
+  }
+
+  // Platega Test mode (active when PLATEGA_TEST_MODE=true or Platega keys are not yet configured)
+  if (plategaInvoices.size > 500) {
+    const oldest = plategaInvoices.keys().next().value;
+    if (oldest) plategaInvoices.delete(oldest);
+  }
+  const testUrl = `/platega-test?id=${encodeURIComponent(invoiceId)}`;
+  const invoice: PlategaInvoice = {
+    invoiceId,
+    uid,
+    telegramHandle: telegramHandle || '@monq_user',
+    ...(telegramId ? { telegramId } : {}),
+    ...(referredByUid ? { referredByUid } : {}),
+    amountRub: MONQ_PLUS_PRICE_RUB,
+    currency: 'RUB',
+    method,
+    mode: 'test',
+    paymentUrl: testUrl,
+    status: 'pending',
+    createdAt: now,
+    expiresAt: now + 60 * 60 * 1000,
+  };
+  plategaInvoices.set(invoiceId, invoice);
+  savePlategaInvoicesStore();
+
+  res.json({
+    invoiceId: invoice.invoiceId,
+    paymentUrl: invoice.paymentUrl,
+    amountRub: invoice.amountRub,
+    currency: invoice.currency,
+    method: invoice.method,
+    mode: invoice.mode,
+    status: invoice.status,
+    expiresAt: invoice.expiresAt,
+  });
+});
+
+app.get('/api/payment/platega/check/:invoiceId', async (req, res) => {
+  const invoiceId = String(req.params.invoiceId || '').trim();
+  if (!/^plt_[a-zA-Z0-9_]{6,48}$/.test(invoiceId)) {
+    res.status(400).json({ error: 'Некорректный ID платежа' });
+    return;
+  }
+  const invoice = plategaInvoices.get(invoiceId);
+  if (!invoice) {
+    res.status(404).json({ error: 'Платёж не найден или устарел' });
+    return;
+  }
+
+  // Poll live Platega transaction status if still pending and credentials exist
+  if (
+    invoice.status === 'pending' &&
+    invoice.mode === 'live' &&
+    invoice.plategaTxId &&
+    PLATEGA_MERCHANT_ID &&
+    PLATEGA_SECRET
+  ) {
+    try {
+      const checkResp = await fetch(
+        `https://app.platega.io/transaction/${encodeURIComponent(invoice.plategaTxId)}`,
+        {
+          headers: {
+            'X-MerchantId': PLATEGA_MERCHANT_ID,
+            'X-Secret': PLATEGA_SECRET,
+          },
+          signal: AbortSignal.timeout(4500),
+        }
+      );
+      if (checkResp.ok) {
+        const data = (await checkResp.json().catch(() => null)) as { status?: string } | null;
+        const st = String(data?.status || '').toUpperCase();
+        if (st === 'CONFIRMED' || st === 'PAID' || st === 'SUCCESS' || st === 'COMPLETED') {
+          await markPlategaInvoicePaid(invoice, `platega_${invoice.plategaTxId}`);
+        } else if (st === 'CANCELED' || st === 'CANCELLED' || st === 'EXPIRED' || st === 'FAILED') {
+          invoice.status = 'cancelled';
+          savePlategaInvoicesStore();
+        }
+      }
+    } catch {
+      // ignore transient poll error
+    }
+  }
+
+  if (invoice.status === 'paid' && invoice.txHash) {
+    const signature = crypto
+      .createHmac('sha256', RECEIPT_SECRET)
+      .update(`${invoice.invoiceId}:${invoice.uid}:${invoice.txHash}`)
+      .digest('hex');
+    res.json({
+      invoiceId: invoice.invoiceId,
+      status: 'paid',
+      paid: true,
+      txHash: invoice.txHash,
+      signature,
+      amountRub: invoice.amountRub,
+      currency: 'RUB',
+      mode: invoice.mode,
+    });
+    return;
+  }
+
+  if (invoice.status === 'cancelled') {
+    res.json({ invoiceId: invoice.invoiceId, status: 'cancelled', paid: false, mode: invoice.mode });
+    return;
+  }
+
+  if (Date.now() > invoice.expiresAt) {
+    if (invoice.status !== 'expired') {
+      invoice.status = 'expired';
+      savePlategaInvoicesStore();
+    }
+    res.json({ invoiceId: invoice.invoiceId, status: 'expired', paid: false, mode: invoice.mode });
+    return;
+  }
+
+  res.json({
+    invoiceId: invoice.invoiceId,
+    status: invoice.status,
+    paid: false,
+    amountRub: invoice.amountRub,
+    currency: 'RUB',
+    mode: invoice.mode,
+    expiresAt: invoice.expiresAt,
+  });
+});
+
+app.post('/api/payment/platega/test-complete', async (req, res) => {
+  const invoiceId = typeof req.body?.invoiceId === 'string' ? req.body.invoiceId.trim() : '';
+  const action = req.body?.action === 'cancelled' ? 'cancelled' : 'paid';
+  if (!/^plt_[a-zA-Z0-9_]{6,48}$/.test(invoiceId)) {
+    res.status(400).json({ ok: false, error: 'Некорректный ID тестового платежа' });
+    return;
+  }
+  const invoice = plategaInvoices.get(invoiceId);
+  if (!invoice) {
+    res.status(404).json({ ok: false, error: 'Тестовый счёт не найден' });
+    return;
+  }
+  if (invoice.mode !== 'test') {
+    res.status(403).json({ ok: false, error: 'Тестовое подтверждение доступно только в режиме Platega Test' });
+    return;
+  }
+
+  if (action === 'cancelled') {
+    invoice.status = 'cancelled';
+    savePlategaInvoicesStore();
+    res.json({ ok: true, paid: false, status: 'cancelled' });
+    return;
+  }
+
+  const txHash = invoice.txHash || `platega_test_${invoice.invoiceId}`;
+  await markPlategaInvoicePaid(invoice, txHash);
+  res.json({
+    ok: true,
+    paid: true,
+    status: 'paid',
+    txHash,
+    amountRub: invoice.amountRub,
+    currency: 'RUB',
+  });
+});
+
+app.post('/api/payment/platega/webhook', async (req, res) => {
+  try {
+    if (PLATEGA_MERCHANT_ID && PLATEGA_SECRET) {
+      const mId = String(req.headers['x-merchantid'] || '');
+      const sec = String(req.headers['x-secret'] || '');
+      if (mId !== PLATEGA_MERCHANT_ID || sec !== PLATEGA_SECRET) {
+        res.status(401).json({ ok: false });
+        return;
+      }
+    }
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const status = String(body.status || '').toUpperCase();
+    const payloadId = String(body.payload || '').trim();
+    const txId = String(body.id || body.transactionId || '').trim();
+
+    let target: PlategaInvoice | undefined = payloadId ? plategaInvoices.get(payloadId) : undefined;
+    if (!target && txId) {
+      for (const inv of plategaInvoices.values()) {
+        if (inv.plategaTxId === txId) {
+          target = inv;
+          break;
+        }
+      }
+    }
+
+    if (target) {
+      if (status === 'CONFIRMED' || status === 'PAID' || status === 'SUCCESS' || status === 'COMPLETED') {
+        await markPlategaInvoicePaid(target, `platega_${txId || target.invoiceId}`);
+      } else if (status === 'CANCELED' || status === 'CANCELLED' || status === 'FAILED' || status === 'EXPIRED') {
+        target.status = 'cancelled';
+        savePlategaInvoicesStore();
+      }
+    }
+    res.json({ ok: true });
+  } catch {
+    res.json({ ok: true });
+  }
+});
+
+function renderStandalonePageShell(title: string, activeSlug: 'offer' | 'privacy' | 'consent' | 'support' | 'platega-test', bodyHtml: string): string {
+  const navLink = (slug: 'offer' | 'privacy' | 'consent' | 'support', label: string, href: string) =>
+    `<a href="${href}" class="nav-link${activeSlug === slug ? ' active' : ''}">${label}</a>`;
+  return `<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#000000" />
+  <title>${escapeTgHtml(title)} — Monq</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      max-width: 100%;
+      overflow-x: hidden;
+      background: #070709;
+      color: #e4e4e7;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: #38bdf8; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .topbar {
+      border-bottom: 1px solid rgba(255,255,255,0.1);
+      padding: 14px 16px;
+      background: #070709;
+    }
+    .topbar-inner {
+      max-width: 780px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      color: #ffffff;
+      font-weight: 700;
+      font-size: 16px;
+    }
+    .nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      font-size: 13px;
+    }
+    .nav-link { color: #a1a1aa; padding: 6px 0; }
+    .nav-link.active { color: #ffffff; border-bottom: 2px solid #ffffff; }
+    .wrap {
+      max-width: 780px;
+      margin: 0 auto;
+      padding: 24px 16px 56px;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 24px;
+      line-height: 1.25;
+      color: #ffffff;
+    }
+    .meta {
+      font-size: 13px;
+      color: #71717a;
+      margin: 0 0 24px;
+    }
+    h2 {
+      margin: 26px 0 8px;
+      font-size: 16px;
+      color: #ffffff;
+    }
+    p, li {
+      font-size: 14px;
+      color: #d4d4d8;
+      margin: 0 0 10px;
+      overflow-wrap: anywhere;
+    }
+    ul { margin: 0 0 12px; padding-left: 20px; }
+    .box {
+      margin: 18px 0;
+      padding: 16px;
+      background: rgba(255,255,255,0.03);
+      border: 1px solid rgba(255,255,255,0.1);
+      border-radius: 10px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 46px;
+      padding: 12px 18px;
+      border-radius: 10px;
+      border: none;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      width: 100%;
+    }
+    .btn-primary { background: #38bdf8; color: #09090b; }
+    .btn-primary:hover { background: #7dd3fc; text-decoration: none; }
+    .btn-ghost {
+      margin-top: 10px;
+      background: transparent;
+      color: #a1a1aa;
+      border: 1px solid rgba(255,255,255,0.14);
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="/" class="brand">Monq Music</a>
+      <nav class="nav">
+        ${navLink('offer', 'Оферта', '/offer')}
+        ${navLink('privacy', 'Политика', '/privacy')}
+        ${navLink('consent', 'Согласие ПДн', '/consent')}
+        ${navLink('support', 'Поддержка', '/support')}
+      </nav>
+    </div>
+  </header>
+  <main class="wrap">
+    ${bodyHtml}
+  </main>
+</body>
+</html>`;
+}
+
+app.get(['/privacy', '/privacy-policy'], (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(
+    renderStandalonePageShell(
+      'Политика конфиденциальности',
+      'privacy',
+      `<h1>Политика конфиденциальности Monq</h1>
+      <p class="meta">Редакция от 16.12.2026 · Домен: monqservice.duckdns.org · Бот: @MonqMusic_bot</p>
+      <h2>1. Общие положения</h2>
+      <p>Настоящая Политика определяет порядок сбора, хранения, обработки и защиты персональных данных пользователей музыкального веб-сервиса и Telegram Mini App <strong>Monq</strong>.</p>
+      <h2>2. Какие данные мы собираем</h2>
+      <ul>
+        <li>Telegram ID, username, имя и URL аватара пользователя при авторизации через Telegram.</li>
+        <li>Технический идентификатор сессии (UID) и дату первого входа для расчёта 7-дневного бесплатного периода.</li>
+        <li>Пользовательскую медиатеку: лайкнутые треки, плейлисты и настройки оформления.</li>
+        <li>Идентификатор заказа и статус оплаты (оплачено / ожидает) при оформлении подписки Monq Plus (199 ₽ / 30 дней). Реквизиты банковских карт сервисом Monq не собираются и не хранятся.</li>
+      </ul>
+      <h2>3. Цели обработки и правовые основания</h2>
+      <p>Данные используются исключительно для предоставления функционала стримингового плеера, синхронизации избранного между устройствами, подбора персональной Волны и активации подписки Monq Plus.</p>
+      <h2>4. Передача данных третьим лицам</h2>
+      <p>Передача минимально необходимых технических сведений (ID заказа, сумма 199 ₽, способ оплаты) осуществляется исключительно платёжному оператору <strong>Platega</strong> для проведения и подтверждения оплаты, а также платформе <strong>Telegram</strong> при работе Mini App.</p>
+      <h2>5. Срок хранения и удаление данных</h2>
+      <p>Данные хранятся до достижения целей обработки или до отзыва согласия пользователем. Для удаления или выгрузки данных обратитесь в <a href="/support">поддержку Monq</a>.</p>`
+    )
+  );
+});
+
+app.get(['/offer', '/terms'], (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(
+    renderStandalonePageShell(
+      'Публичная оферта',
+      'offer',
+      `<h1>Публичная оферта сервиса Monq</h1>
+      <p class="meta">Редакция от 16.12.2026 · Домен: monqservice.duckdns.org</p>
+      <h2>1. Предмет оферты</h2>
+      <p>Сервис Monq предоставляет пользователю доступ к цифровому музыкальному каталогу, персональной «Волне», сборке плейлистов и комнатам совместного прослушивания на условиях простой неисключительной лицензии.</p>
+      <h2>2. Стоимость и условия подписки Monq Plus</h2>
+      <div class="box">
+        <p><strong>Ознакомительный период:</strong> 7 календарных дней бесплатно с момента первого запуска.</p>
+        <p style="margin-bottom:0"><strong>Тариф Monq Plus:</strong> 199 ₽ за 30 календарных дней. Разовая ручная оплата без автоматических списаний и скрытых подписок.</p>
+      </div>
+      <h2>3. Оплата через Platega</h2>
+      <p>Оплата принимается в рублях РФ через платёжный шлюз <strong>Platega</strong> (СБП по QR-коду, банковские карты РФ, а также тестовый терминал Platega Test). Доступ активируется сразу после подтверждения транзакции.</p>
+      <h2>4. Возврат и контакты</h2>
+      <p>По вопросам возврата средств в случае технического сбоя или двойного списания обращайтесь на страницу <a href="/support">/support</a> или через команду <code>/support</code> в @MonqMusic_bot.</p>`
+    )
+  );
+});
+
+app.get('/consent', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(
+    renderStandalonePageShell(
+      'Согласие на обработку персональных данных',
+      'consent',
+      `<h1>Согласие на обработку персональных данных</h1>
+      <p class="meta">Редакция от 16.12.2026 · Monq Music</p>
+      <p>Используя сервис <strong>Monq</strong> (monqservice.duckdns.org) и оформляя подписку Monq Plus (199 ₽ / 30 дней), пользователь свободно, своей волей и в своём интересе даёт согласие на обработку персональных данных (Telegram ID, username, имя, технический UID сессии, история избранного, статус заказа) в соответствии с <a href="/privacy">Политикой конфиденциальности</a>.</p>
+      <p>Согласие включает сбор, запись, хранение, уточнение, передачу платёжному провайдеру Platega для проведения оплаты по <a href="/offer">Публичной оферте</a> и удаление данных по запросу пользователя.</p>
+      <p>Отозвать согласие можно в любой момент через <a href="/support">службу поддержки Monq</a>.</p>`
+    )
+  );
+});
+
+app.get('/support', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(
+    renderStandalonePageShell(
+      'Поддержка Monq',
+      'support',
+      `<h1>Поддержка и возвраты Monq</h1>
+      <p class="meta">Ежедневно · Бот: @MonqMusic_bot</p>
+      <div class="box">
+        <p><strong>Оплата Monq Plus (199 ₽ / 30 дней):</strong> при оплате через Platega (СБП или карту РФ) подписка активируется автоматически в течение нескольких секунд.</p>
+        <p style="margin-bottom:0"><strong>Возврат и удаление данных:</strong> напишите в Telegram <a href="https://t.me/MonqMusic_bot" target="_blank" rel="noopener">@MonqMusic_bot</a> (укажите ваш @username и номер счёта <code>plt_...</code>) — заявки обрабатываются в течение 1–3 рабочих дней.</p>
+      </div>
+      <a href="/" class="btn btn-primary">Вернуться в плеер Monq</a>`
+    )
+  );
+});
+
+app.get('/platega-test', (req, res) => {
+  const invoiceId = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+  const inv = invoiceId ? plategaInvoices.get(invoiceId) : undefined;
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  if (!inv) {
+    res.send(
+      renderStandalonePageShell(
+        'Platega Test',
+        'platega-test',
+        `<h1>Platega Test · Счёт не найден</h1>
+        <p class="meta">Срок действия тестового счёта истёк либо не указан ID платежа.</p>
+        <a href="/?plus=1" class="btn btn-primary">Вернуться в Monq Plus</a>`
+      )
+    );
+    return;
+  }
+  const safeId = escapeTgHtml(inv.invoiceId);
+  const safeHandle = escapeTgHtml(inv.telegramHandle || '@monq_user');
+  const methodLabel = inv.method === 'card' ? 'Банковская карта РФ' : 'СБП · QR';
+  res.send(
+    renderStandalonePageShell(
+      'Platega Test · Оплата 199 ₽',
+      'platega-test',
+      `<h1>Platega Test</h1>
+      <p class="meta">Тестовый платёжный терминал · Подписка Monq Plus</p>
+      <div class="box">
+        <p><strong>Заказ:</strong> <code>${safeId}</code></p>
+        <p><strong>Профиль:</strong> ${safeHandle}</p>
+        <p><strong>Способ:</strong> ${methodLabel}</p>
+        <p style="margin-bottom:0;font-size:18px;color:#fff"><strong>К оплате: ${inv.amountRub} ₽</strong></p>
+      </div>
+      <div id="status-msg" style="margin-bottom:14px;font-size:13px;color:#a1a1aa"></div>
+      <button id="pay-btn" type="button" class="btn btn-primary">Оплатить ${inv.amountRub} ₽ (Platega Test)</button>
+      <button id="cancel-btn" type="button" class="btn btn-ghost">Отменить и вернуться</button>
+      <script>
+        (function(){
+          var id = ${JSON.stringify(inv.invoiceId)};
+          var msg = document.getElementById('status-msg');
+          var payBtn = document.getElementById('pay-btn');
+          var cancelBtn = document.getElementById('cancel-btn');
+          function send(action){
+            payBtn.disabled = true;
+            cancelBtn.disabled = true;
+            msg.textContent = 'Обрабатываем...';
+            fetch('/api/payment/platega/test-complete', {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({ invoiceId: id, action: action })
+            }).then(function(r){ return r.json(); }).then(function(d){
+              if (d && d.paid) {
+                msg.style.color = '#34d399';
+                msg.textContent = 'Оплата 199 ₽ подтверждена! Возвращаем в Monq...';
+                setTimeout(function(){ window.location.href = '/?plus=1'; }, 700);
+              } else {
+                window.location.href = '/?plus=1';
+              }
+            }).catch(function(){
+              payBtn.disabled = false;
+              cancelBtn.disabled = false;
+              msg.style.color = '#fb7185';
+              msg.textContent = 'Ошибка соединения с сервером.';
+            });
+          }
+          payBtn.addEventListener('click', function(){ send('paid'); });
+          cancelBtn.addEventListener('click', function(){ send('cancelled'); });
+        })();
+      </script>`
+    )
+  );
 });
 
 app.get('/api/referral/status', (req, res) => {

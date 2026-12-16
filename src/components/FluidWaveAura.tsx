@@ -246,9 +246,15 @@ export function FluidWaveAura({ isPlaying, trackKey, coverUrl, pointerPos }: Flu
       `rgba(${Math.round(c.r)}, ${Math.round(c.g)}, ${Math.round(c.b)}, ${a})`;
 
     const render = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        rafId = 0;
+        return;
+      }
+
       const { isPlaying: playing, pointerPos: ptr } = stateRef.current;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const rect = canvas.getBoundingClientRect();
+      const isDesktopView = rect.width >= 900;
+      const dpr = isDesktopView ? Math.min(window.devicePixelRatio || 1, 1.5) : 1;
       const w = Math.max(320, Math.floor(rect.width * dpr));
       const h = Math.max(240, Math.floor(rect.height * dpr));
 
@@ -266,7 +272,6 @@ export function FluidWaveAura({ isPlaying, trackKey, coverUrl, pointerPos }: Flu
       lerpColor(currPal.bright, tgtPal.bright, 0.05);
       lerpColor(currPal.rim, tgtPal.rim, 0.05);
 
-      const isDesktopView = rect.width >= 900;
       const idleFocalX = isDesktopView ? 0.72 : 0.5;
       const idleFocalY = isDesktopView ? 0.48 : 0.34;
       const targetCursorX = ptr.active ? ptr.x : idleFocalX + Math.cos(time * 0.6) * 0.025;
@@ -293,7 +298,6 @@ export function FluidWaveAura({ isPlaying, trackKey, coverUrl, pointerPos }: Flu
 
       // 1) Wide radial ambient glow emanating from the playing track (smoothly covers behind header to y=0)
       if (exp > 0.02) {
-        ctx.save();
         const outerR = Math.max(w, h) * (0.48 + exp * 0.44);
         const trackBloom = ctx.createRadialGradient(
           glowCX,
@@ -325,10 +329,9 @@ export function FluidWaveAura({ isPlaying, trackKey, coverUrl, pointerPos }: Flu
         innerBloom.addColorStop(1, 'rgba(0, 0, 0, 0)');
         ctx.fillStyle = innerBloom;
         ctx.fillRect(0, 0, w, h);
-        ctx.restore();
       }
 
-      // 2) Subtle organic aura silhouette around the track / cursor
+      // 2) Soft radial aura core (GPU-friendly without per-frame canvas blur filter)
       const n = 14;
       const points: Array<{ x: number; y: number }> = [];
       const radiusX = orbBaseR + (minDim * 0.34 - orbBaseR) * exp;
@@ -346,12 +349,13 @@ export function FluidWaveAura({ isPlaying, trackKey, coverUrl, pointerPos }: Flu
         });
       }
 
-      ctx.save();
-      ctx.filter = `blur(${Math.round((26 + exp * 22) * dpr)}px)`;
-      drawSmoothClosedCurve(ctx, points);
-      ctx.fillStyle = rgbStr(currPal.mid, playing ? 0.36 : 0.24);
-      ctx.fill();
-      ctx.restore();
+      const auraRadius = Math.max(radiusX, radiusY) * 1.45;
+      const softAura = ctx.createRadialGradient(glowCX, glowCY, orbBaseR * 0.15, glowCX, glowCY, auraRadius);
+      softAura.addColorStop(0, rgbStr(currPal.mid, playing ? 0.34 : 0.22));
+      softAura.addColorStop(0.55, rgbStr(currPal.deep, playing ? 0.16 : 0.1));
+      softAura.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = softAura;
+      ctx.fillRect(0, 0, w, h);
 
       // Gentle luminous core mist when idle so page isn't totally lifeless yet zero clutter
       if (exp < 0.95) {
@@ -369,8 +373,16 @@ export function FluidWaveAura({ isPlaying, trackKey, coverUrl, pointerPos }: Flu
       }
     };
 
+    const handleVisibility = () => {
+      if (!document.hidden && !rafId && !prefersReducedMotion) {
+        render();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
     render();
     return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
       if (rafId) cancelAnimationFrame(rafId);
     };
   }, []);

@@ -1,26 +1,34 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   Check,
+  CreditCard,
   ExternalLink,
+  FlaskConical,
   Loader2,
+  QrCode,
   RefreshCw,
   ShieldCheck,
   Sparkles,
-  Star,
   X,
 } from 'lucide-react';
 import { ACCENT_THEMES, AccentPreset } from '../types';
 import { parseJsonSafe } from '../utils/api';
+import type { LegalTab } from './LegalModal';
 import { TrialCountdown } from './TrialCountdown';
 
+export const MONQ_PLUS_PRICE_RUB = 199;
 export const MONQ_PLUS_PRICE_STARS = 199;
 
-interface StarsInvoiceClient {
+export type PlategaMethod = 'sbp' | 'card';
+
+interface PlategaInvoiceClient {
   invoiceId: string;
-  invoiceUrl: string;
-  amountStars: number;
-  currency: 'XTR';
-  status: 'pending' | 'paid' | 'expired';
+  paymentUrl: string;
+  amountRub: number;
+  currency: 'RUB';
+  method: PlategaMethod;
+  mode: 'live' | 'test';
+  status: 'pending' | 'paid' | 'expired' | 'cancelled';
   expiresAt: number;
 }
 
@@ -39,6 +47,7 @@ interface GramModalProps {
   telegramId?: string;
   referredByUid?: string;
   onRequireAuth: () => void;
+  onOpenLegal?: (tab: LegalTab) => void;
   onClose: () => void;
   onActivateSubscription: (txHash: string) => Promise<void>;
 }
@@ -58,15 +67,19 @@ export function GramModal({
   telegramId,
   referredByUid,
   onRequireAuth,
+  onOpenLegal,
   onClose,
   onActivateSubscription,
 }: GramModalProps) {
+  const [paymentMethod, setPaymentMethod] = useState<PlategaMethod>('sbp');
+  const [consentAccepted, setConsentAccepted] = useState(true);
   const [creatingInvoice, setCreatingInvoice] = useState(false);
+  const [testActionLoading, setTestActionLoading] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [checkingNow, setCheckingNow] = useState(false);
   const [checkHint, setCheckHint] = useState('');
   const [paymentConfirmed, setPaymentConfirmed] = useState(false);
-  const [invoice, setInvoice] = useState<StarsInvoiceClient | null>(null);
+  const [invoice, setInvoice] = useState<PlategaInvoiceClient | null>(null);
   const [error, setError] = useState('');
 
   const handleResetState = useCallback(() => {
@@ -75,6 +88,7 @@ export function GramModal({
     setCheckHint('');
     setPaymentConfirmed(false);
     setCreatingInvoice(false);
+    setTestActionLoading(false);
     setConfirming(false);
     setCheckingNow(false);
   }, []);
@@ -111,7 +125,7 @@ export function GramModal({
         setCheckHint('');
       }
       try {
-        const res = await fetch(`/api/payment/stars/check/${encodeURIComponent(invoiceId)}`);
+        const res = await fetch(`/api/payment/platega/check/${encodeURIComponent(invoiceId)}`);
         const parsed = await parseJsonSafe<{
           paid?: boolean;
           status?: string;
@@ -125,13 +139,17 @@ export function GramModal({
           await handleConfirmPaid(parsed.data.txHash);
           return true;
         }
-        if (parsed.data.status === 'expired') {
+        if (parsed.data.status === 'expired' || parsed.data.status === 'cancelled') {
           setInvoice(null);
-          setError('Срок действия счёта истёк. Создайте новый.');
+          setError(
+            parsed.data.status === 'cancelled'
+              ? 'Платёж отменён. Вы можете создать новый заказ.'
+              : 'Срок действия платежа истёк. Создайте новый.'
+          );
           return false;
         }
         if (manual) {
-          setCheckHint('Платёж ещё не завершён в Telegram. Завершите оплату и проверьте снова.');
+          setCheckHint('Платёж ещё ожидает подтверждения. Завершите оплату и нажмите «Проверить».');
         }
       } catch {
         if (manual) setCheckHint('Ошибка сети при проверке платежа.');
@@ -156,9 +174,13 @@ export function GramModal({
   if (!isOpen) return null;
   const accent = ACCENT_THEMES[accentPreset];
 
-  const handlePayWithStars = async () => {
+  const handleCreatePlategaPayment = async () => {
     if (!isAuthenticated || !userUid) {
       onRequireAuth();
+      return;
+    }
+    if (!consentAccepted) {
+      setError('Подтвердите согласие с условиями оферты и политикой обработки персональных данных.');
       return;
     }
 
@@ -166,7 +188,7 @@ export function GramModal({
     setCheckHint('');
     setCreatingInvoice(true);
     try {
-      const res = await fetch('/api/payment/stars/create-invoice', {
+      const res = await fetch('/api/payment/platega/create', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -174,69 +196,97 @@ export function GramModal({
           telegramHandle: telegramHandle || '@monq_user',
           ...(telegramId ? { telegramId } : {}),
           ...(referredByUid && referredByUid !== userUid ? { referredByUid } : {}),
+          method: paymentMethod,
         }),
       });
-      const parsed = await parseJsonSafe<StarsInvoiceClient & { error?: string }>(
+      const parsed = await parseJsonSafe<PlategaInvoiceClient & { error?: string }>(
         res,
-        'Не удалось создать счёт Telegram Stars'
+        'Не удалось создать платёж Platega'
       );
-      if (!parsed.ok || !parsed.data?.invoiceUrl) {
-        throw new Error(parsed.errorMessage || parsed.data?.error || 'Не удалось создать счёт Telegram Stars');
+      if (!parsed.ok || !parsed.data?.invoiceId || !parsed.data?.paymentUrl) {
+        throw new Error(parsed.errorMessage || parsed.data?.error || 'Не удалось создать платёж Platega');
       }
 
       const created = parsed.data;
       setInvoice(created);
 
-      const tgOpenInvoice = window.Telegram?.WebApp?.openInvoice;
-      if (typeof tgOpenInvoice === 'function') {
-        tgOpenInvoice(created.invoiceUrl, (status) => {
-          if (status === 'paid') {
-            void checkInvoiceNow(created.invoiceId, false).then((ok) => {
-              if (!ok) {
-                void handleConfirmPaid(`stars_${created.invoiceId}`);
-              }
-            });
-          } else if (status === 'failed') {
-            setError('Платёж не прошёл в Telegram. Попробуйте ещё раз.');
-          } else if (status === 'cancelled') {
-            setCheckHint('Оплата отменена — вы можете вернуться к счёту в любой момент.');
-          }
-        });
+      // In live mode immediately launch Platega payment page; in test mode show inline Platega Test terminal + external link
+      if (created.mode === 'live') {
+        const tgOpenLink = window.Telegram?.WebApp?.openLink;
+        if (typeof tgOpenLink === 'function') {
+          tgOpenLink(created.paymentUrl);
+        } else {
+          window.open(created.paymentUrl, '_blank', 'noopener,noreferrer');
+        }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Ошибка создания счёта Telegram Stars');
+      setError(err instanceof Error ? err.message : 'Ошибка создания платежа Platega');
     } finally {
       setCreatingInvoice(false);
     }
   };
 
-  const handleOpenExternalInvoice = (e: React.MouseEvent<HTMLAnchorElement>) => {
-    if (!invoice?.invoiceUrl) return;
-    const tgOpenInvoice = window.Telegram?.WebApp?.openInvoice;
-    if (typeof tgOpenInvoice === 'function') {
-      e.preventDefault();
-      tgOpenInvoice(invoice.invoiceUrl, (status) => {
-        if (status === 'paid') {
-          void checkInvoiceNow(invoice.invoiceId, false).then((ok) => {
-            if (!ok) {
-              void handleConfirmPaid(`stars_${invoice.invoiceId}`);
-            }
-          });
-        }
+  const handleTestComplete = async (action: 'paid' | 'cancelled') => {
+    if (!invoice?.invoiceId || testActionLoading) return;
+    setError('');
+    setCheckHint('');
+    setTestActionLoading(true);
+    try {
+      const res = await fetch('/api/payment/platega/test-complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          invoiceId: invoice.invoiceId,
+          action,
+        }),
       });
-      return;
-    }
-    const tgOpenTelegramLink = window.Telegram?.WebApp?.openTelegramLink;
-    if (typeof tgOpenTelegramLink === 'function') {
-      e.preventDefault();
-      tgOpenTelegramLink(invoice.invoiceUrl);
+      const parsed = await parseJsonSafe<{
+        ok?: boolean;
+        paid?: boolean;
+        status?: string;
+        txHash?: string;
+        error?: string;
+      }>(res, 'Не удалось завершить тестовый платёж');
+      if (!parsed.ok || !parsed.data?.ok) {
+        throw new Error(parsed.errorMessage || parsed.data?.error || 'Ошибка тестового шлюза');
+      }
+      if (action === 'paid' && parsed.data.paid && parsed.data.txHash) {
+        await handleConfirmPaid(parsed.data.txHash);
+      } else {
+        setInvoice(null);
+        setCheckHint('Тестовый платёж отменён.');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Ошибка Platega Test');
+    } finally {
+      setTestActionLoading(false);
     }
   };
 
+  const renderLegalLink = (tab: LegalTab, label: string, href: string) =>
+    onOpenLegal ? (
+      <button
+        type="button"
+        onClick={() => onOpenLegal(tab)}
+        className="text-zinc-200 hover:text-white underline underline-offset-2"
+      >
+        {label}
+      </button>
+    ) : (
+      <a
+        href={href}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="text-zinc-200 hover:text-white underline underline-offset-2"
+      >
+        {label}
+      </a>
+    );
+
   return (
     <div className="font-dela fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/85 backdrop-blur-sm p-0 sm:p-4">
-      <div className="w-full sm:max-w-md bg-black border border-white/10 rounded-t-3xl sm:rounded-2xl overflow-hidden max-h-[92vh] overflow-y-auto">
-        <div className="flex items-center justify-between px-6 py-4 border-b border-white/10 bg-black">
+      <div className="w-full sm:max-w-md bg-[#070709] border-t sm:border border-white/15 rounded-none sm:rounded-2xl overflow-hidden max-h-[92dvh] overflow-y-auto">
+        <div className="flex items-center justify-between px-5 sm:px-6 py-4 border-b border-white/10 bg-[#070709]">
           <h2 className="text-lg font-semibold text-zinc-100 flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-sky-400 shrink-0" />
             <span>Monq Plus</span>
@@ -245,33 +295,32 @@ export function GramModal({
             type="button"
             onClick={onClose}
             aria-label="Закрыть"
-            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-zinc-100"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-zinc-100"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="p-6 space-y-6 bg-black">
-          <div className="space-y-2.5">
+        <div className="p-5 sm:p-6 space-y-5 bg-[#070709]">
+          <div className="space-y-2">
             <div className="flex items-baseline justify-between gap-2">
               <div>
-                <span className="text-sm text-zinc-400 block">Подписка на 30 дней</span>
-                <span className="text-xs text-zinc-300">Оплата через Telegram Stars</span>
+                <span className="text-sm text-zinc-300 block">Подписка на 30 дней</span>
+                <span className="text-xs text-zinc-400">Оплата через Platega (СБП / Карта РФ)</span>
               </div>
-              <span className="font-mono-nums text-3xl font-bold text-white shrink-0 inline-flex items-center gap-1.5">
-                {MONQ_PLUS_PRICE_STARS}
-                <Star className="w-6 h-6 text-amber-400 fill-amber-400" />
+              <span className="font-mono-nums text-3xl font-bold text-white shrink-0">
+                {MONQ_PLUS_PRICE_RUB} ₽
               </span>
             </div>
             <p className="text-xs text-zinc-400 leading-relaxed">
-              Разовая оплата звёздами Telegram. Никаких автосписаний — доступ продлевается только вручную по вашему желанию.
+              Разовый платёж на 30 дней. Без привязки карты и скрытых автосписаний — продление только вручную.
             </p>
           </div>
 
           <div className="space-y-2.5 text-xs text-zinc-300">
             <div className="flex items-center gap-2">
               <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
-              Безлимитный доступ к музыке без цензуры после 7 дней бесплатного периода
+              Безлимитный доступ к музыке после 7 дней бесплатного периода
             </div>
             <div className="flex items-center gap-2">
               <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
@@ -284,7 +333,7 @@ export function GramModal({
             {!subscriptionActive && (
               <p className={`text-[11px] pt-1 ${isTrialExpired ? 'text-amber-400' : 'text-sky-300'}`}>
                 {isTrialExpired ? (
-                  `Пробный период (7 дней) завершён. Оформите Monq Plus за ${MONQ_PLUS_PRICE_STARS} ★.`
+                  `Пробный период (7 дней) завершён. Оформите Monq Plus за ${MONQ_PLUS_PRICE_RUB} ₽.`
                 ) : trialEndsAtMs > Date.now() ? (
                   <>
                     Бесплатный период активен: осталось{' '}
@@ -313,39 +362,137 @@ export function GramModal({
             <button
               type="button"
               onClick={onRequireAuth}
-              className={`w-full py-3 px-4 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 ${accent.button}`}
+              className={`w-full min-h-[48px] py-3 px-4 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 ${accent.button}`}
             >
-              Подключить профиль и оплатить {MONQ_PLUS_PRICE_STARS} ★
+              Подключить профиль и оплатить {MONQ_PLUS_PRICE_RUB} ₽
             </button>
           ) : !invoice ? (
-            <button
-              type="button"
-              disabled={creatingInvoice}
-              onClick={handlePayWithStars}
-              className={`w-full min-h-[48px] py-3 px-4 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60 ${accent.button}`}
-            >
-              {creatingInvoice ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Star className="w-4 h-4 fill-current" />
-              )}
-              <span>
-                {creatingInvoice
-                  ? 'Открываем оплату...'
-                  : `Оплатить ${MONQ_PLUS_PRICE_STARS} ★ в Telegram`}
-              </span>
-            </button>
+            <div className="space-y-4">
+              {/* Method selector */}
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setPaymentMethod('sbp')}
+                  className={`min-h-[48px] px-3 py-2.5 rounded-xl border text-xs font-medium flex items-center justify-center gap-2 transition-colors ${
+                    paymentMethod === 'sbp'
+                      ? 'bg-white/12 border-sky-400 text-white'
+                      : 'bg-white/[0.03] border-white/10 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <QrCode className="w-4 h-4 shrink-0" />
+                  <span>СБП · QR</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPaymentMethod('card')}
+                  className={`min-h-[48px] px-3 py-2.5 rounded-xl border text-xs font-medium flex items-center justify-center gap-2 transition-colors ${
+                    paymentMethod === 'card'
+                      ? 'bg-white/12 border-sky-400 text-white'
+                      : 'bg-white/[0.03] border-white/10 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <CreditCard className="w-4 h-4 shrink-0" />
+                  <span>Карта РФ</span>
+                </button>
+              </div>
+
+              {/* Consent */}
+              <label className="flex items-start gap-2.5 text-[11px] text-zinc-400 leading-relaxed cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={consentAccepted}
+                  onChange={(e) => {
+                    setConsentAccepted(e.target.checked);
+                    if (error) setError('');
+                  }}
+                  className="mt-0.5 w-4 h-4 rounded border-white/20 bg-black accent-sky-400 shrink-0"
+                />
+                <span>
+                  Согласен с условиями {renderLegalLink('offer', 'публичной оферты', '/offer')},{' '}
+                  {renderLegalLink('privacy', 'политики конфиденциальности', '/privacy')} и даю{' '}
+                  {renderLegalLink('consent', 'согласие на обработку ПДн', '/consent')}.
+                </span>
+              </label>
+
+              <button
+                type="button"
+                disabled={creatingInvoice}
+                onClick={handleCreatePlategaPayment}
+                className={`w-full min-h-[48px] py-3 px-4 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60 ${accent.button}`}
+              >
+                {creatingInvoice && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>
+                  {creatingInvoice
+                    ? 'Создаём счёт...'
+                    : `Оплатить ${MONQ_PLUS_PRICE_RUB} ₽`}
+                </span>
+              </button>
+            </div>
+          ) : invoice.mode === 'test' ? (
+            <div className="space-y-3.5 p-4 rounded-xl bg-white/[0.04] border border-sky-400/30">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-300">
+                  <FlaskConical className="w-4 h-4 shrink-0" />
+                  Platega Test · Тестовая оплата
+                </span>
+                <span className="font-mono-nums text-xs text-zinc-300">
+                  {invoice.method === 'sbp' ? 'СБП' : 'Карта РФ'} · {invoice.amountRub} ₽
+                </span>
+              </div>
+              <p className="text-[11px] text-zinc-400 leading-relaxed">
+                Счёт <span className="text-zinc-200 font-mono">{invoice.invoiceId}</span> готов. Подтвердите тестовую оплату прямо здесь или откройте страницу шлюза Platega Test.
+              </p>
+
+              <button
+                type="button"
+                disabled={testActionLoading}
+                onClick={() => void handleTestComplete('paid')}
+                className={`w-full min-h-[46px] py-3 px-4 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60 ${accent.button}`}
+              >
+                {testActionLoading ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Check className="w-4 h-4" />
+                )}
+                <span>Оплатить {invoice.amountRub} ₽ (Platega Test)</span>
+              </button>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+                <a
+                  href={invoice.paymentUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 text-sky-300 hover:text-sky-200 underline underline-offset-2 py-1"
+                >
+                  <span>Открыть страницу Platega Test</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+                <button
+                  type="button"
+                  disabled={testActionLoading}
+                  onClick={() => void handleTestComplete('cancelled')}
+                  className="text-zinc-400 hover:text-rose-300 py-1"
+                >
+                  Отменить
+                </button>
+              </div>
+            </div>
           ) : (
             <div className="space-y-3 pt-1">
               <a
-                href={invoice.invoiceUrl}
+                href={invoice.paymentUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                onClick={handleOpenExternalInvoice}
+                onClick={(e) => {
+                  const tgOpenLink = window.Telegram?.WebApp?.openLink;
+                  if (typeof tgOpenLink === 'function') {
+                    e.preventDefault();
+                    tgOpenLink(invoice.paymentUrl);
+                  }
+                }}
                 className={`w-full min-h-[48px] py-3.5 px-4 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 ${accent.button}`}
               >
-                <Star className="w-4 h-4 fill-current" />
-                <span>Открыть счёт на {invoice.amountStars} ★</span>
+                <span>Перейти к оплате {invoice.amountRub} ₽ (Platega)</span>
                 <ExternalLink className="w-4 h-4" />
               </a>
 

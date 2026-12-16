@@ -17,7 +17,7 @@ export default defineConfig(() => {
           id: '/',
           name: 'Monq — музыкальный стриминг',
           short_name: 'Monq',
-          description: 'Музыкальный стриминг в Telegram: плейлисты, персональная волна и подписка Monq Plus за 199 ★.',
+          description: 'Музыкальный стриминг в Telegram: плейлисты, персональная волна и подписка Monq Plus за 199 ₽.',
           theme_color: '#000000',
           background_color: '#000000',
           display: 'standalone',
@@ -47,13 +47,7 @@ export default defineConfig(() => {
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
-          navigateFallbackDenylist: [/^\/api\//],
-          runtimeCaching: [
-            {
-              urlPattern: ({ url }) => url.pathname.startsWith('/api/'),
-              handler: 'NetworkOnly',
-            },
-          ],
+          navigateFallbackDenylist: [/^\/api\//, /^\/privacy/, /^\/offer/, /^\/terms/, /^\/consent/, /^\/support/, /^\/platega-test/],
           cleanupOutdatedCaches: true,
           clientsClaim: true,
           skipWaiting: true,

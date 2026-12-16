@@ -54,8 +54,9 @@ import { CustomizationModal } from './components/CustomizationModal';
 import { DuoWaveModal } from './components/DuoWaveModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FluidWaveAura } from './components/FluidWaveAura';
-import { GramModal, MONQ_PLUS_PRICE_STARS } from './components/GramModal';
+import { GramModal, MONQ_PLUS_PRICE_RUB } from './components/GramModal';
 import { HomeShortcutButton } from './components/HomeShortcutButton';
+import { LegalModal, LegalTab } from './components/LegalModal';
 import { PlaylistModal } from './components/PlaylistModal';
 import { ShareCardModal } from './components/ShareCardModal';
 import { SplashLoader } from './components/SplashLoader';
@@ -207,6 +208,13 @@ function MonqWorkspace() {
   const isRemoteRoomSyncRef = useRef(false);
   const [pendingSharedTrack, setPendingSharedTrack] = useState<Track | null>(null);
   const audioErrorStreakRef = useRef(0);
+  const errorFallbackTrackIdRef = useRef<string>('');
+  const stallStateRef = useRef<{
+    trackId: string;
+    lastTime: number;
+    stuckMs: number;
+    fallbackAttempted: boolean;
+  }>({ trackId: '', lastTime: -1, stuckMs: 0, fallbackAttempted: false });
 
   // Dual-Deck Audio Player & Native Crossfade State
   const deck0Ref = useRef<HTMLAudioElement | null>(null);
@@ -340,6 +348,39 @@ function MonqWorkspace() {
     return new URL(rawAudioUrl, window.location.origin).href;
   };
 
+  const getDirectFallbackUrl = (rawAudioUrl?: string): string => {
+    if (!rawAudioUrl) return '';
+    const m = rawAudioUrl.match(/^\/api\/stream-sc\/(\d{3,20})/);
+    if (m?.[1]) {
+      return new URL(`/api/stream-sc/${m[1]}?r=1`, window.location.origin).href;
+    }
+    const base = new URL(rawAudioUrl, window.location.origin);
+    base.searchParams.set('r', '1');
+    return base.href;
+  };
+
+  const isSameTrackPlaybackUrl = (activeSrc: string, rawAudioUrl?: string): boolean => {
+    if (!activeSrc || !rawAudioUrl) return false;
+    const resolved = getPlayableAudioUrl(rawAudioUrl);
+    if (activeSrc === resolved) return true;
+    const cachedBlob = preloadedBlobMapRef.current.get(rawAudioUrl)?.blobUrl;
+    if (cachedBlob && activeSrc === cachedBlob) return true;
+    try {
+      const directHref = new URL(rawAudioUrl, window.location.origin).href;
+      if (activeSrc === directHref) return true;
+      const directFallbackHref = getDirectFallbackUrl(rawAudioUrl);
+      if (activeSrc === directFallbackHref) return true;
+      const scMatch = rawAudioUrl.match(/^\/api\/stream-sc\/(\d{3,20})$/);
+      if (scMatch?.[1]) {
+        const hlsHref = new URL(`/api/stream-sc-hls/${scMatch[1]}.m3u8`, window.location.origin).href;
+        if (activeSrc === hlsHref) return true;
+      }
+    } catch {
+      // ignore invalid url
+    }
+    return false;
+  };
+
   const prefetchNextTrackAudio = (audioUrl?: string, signal?: AbortSignal) => {
     if (!audioUrl || !audioUrl.startsWith('/api/stream-')) return;
     if (supportsNativeHls) {
@@ -350,6 +391,7 @@ function MonqWorkspace() {
           .then(() => {
             fetch(`/api/sc-hls-seg/${m[1]}/0`, { signal, priority: 'low' } as RequestInit).catch(() => {});
             fetch(`/api/sc-hls-seg/${m[1]}/1`, { signal, priority: 'low' } as RequestInit).catch(() => {});
+            fetch(`/api/sc-hls-seg/${m[1]}/2`, { signal, priority: 'low' } as RequestInit).catch(() => {});
           })
           .catch(() => {});
         return;
@@ -377,12 +419,15 @@ function MonqWorkspace() {
         const cache = preloadedBlobMapRef.current;
         cache.delete(audioUrl);
         cache.set(audioUrl, { blobUrl, at: Date.now() });
-        while (cache.size > 4) {
+        while (cache.size > 6) {
           const oldestKey = cache.keys().next().value;
           if (!oldestKey) break;
           const evicted = cache.get(oldestKey);
           cache.delete(oldestKey);
-          if (evicted?.blobUrl) {
+          const inUse =
+            evicted?.blobUrl &&
+            (deck0Ref.current?.src === evicted.blobUrl || deck1Ref.current?.src === evicted.blobUrl);
+          if (evicted?.blobUrl && !inUse) {
             try {
               URL.revokeObjectURL(evicted.blobUrl);
             } catch {
@@ -433,6 +478,8 @@ function MonqWorkspace() {
   const [playlistModalOpen, setPlaylistModalOpen] = useState(false);
   const [editingPlaylist, setEditingPlaylist] = useState<Playlist | null>(null);
   const [plusModalOpen, setPlusModalOpen] = useState(false);
+  const [legalModalOpen, setLegalModalOpen] = useState(false);
+  const [legalTab, setLegalTab] = useState<LegalTab>('offer');
   const [customizationOpen, setCustomizationOpen] = useState(false);
   const [telegramModalOpen, setTelegramModalOpen] = useState(false);
   const [addToPlaylistTrack, setAddToPlaylistTrack] = useState<Track | null>(null);
@@ -804,6 +851,7 @@ function MonqWorkspace() {
         subscriptionActive: false,
         lifetimePlus: false,
         paidPlusUntil: 0,
+        subscriptionPlanRub: 199,
         subscriptionPlanStars: 199,
         customWallpaperUrl: guestWallpaper || '',
         savedWallpapers: guestSavedWallpapers,
@@ -1512,7 +1560,11 @@ function MonqWorkspace() {
     }
 
     const preloaded = crossfadePreloadedRef.current;
-    if (preloaded && preloaded.deckIdx === activeIdx && preloaded.url === resolvedUrl) {
+    if (
+      preloaded &&
+      preloaded.deckIdx === activeIdx &&
+      (preloaded.url === resolvedUrl || isSameTrackPlaybackUrl(preloaded.url, currentTrack.audioUrl))
+    ) {
       crossfadePreloadedRef.current = null;
       return;
     }
@@ -1539,7 +1591,7 @@ function MonqWorkspace() {
       });
     };
 
-    if (activeAudio.src !== resolvedUrl) {
+    if (!isSameTrackPlaybackUrl(activeAudio.src, currentTrack.audioUrl)) {
       activeAudio.src = resolvedUrl;
       activeAudio.preload = 'auto';
       setCurrentTime(0);
@@ -1548,6 +1600,72 @@ function MonqWorkspace() {
 
     safePlayAudio(activeAudio, currentTrack.title);
   }, [currentTrack, isPlaying, hasListeningAccess]);
+
+  // Active playback stall watchdog: recovers if mobile audio freezes (e.g. ~19s HLS boundary stall)
+  useEffect(() => {
+    if (!isPlaying || !hasListeningAccess || !currentTrack) {
+      stallStateRef.current = { trackId: '', lastTime: -1, stuckMs: 0, fallbackAttempted: false };
+      return;
+    }
+
+    const switchToFallbackStream = (activeAudio: HTMLAudioElement, track: Track) => {
+      const fallbackUrl = getDirectFallbackUrl(track.audioUrl);
+      if (!fallbackUrl || activeAudio.src === fallbackUrl) return false;
+      const resumePos = Number.isFinite(activeAudio.currentTime) ? activeAudio.currentTime : 0;
+      const onLoaded = () => {
+        if (resumePos > 1.5 && Number.isFinite(activeAudio.duration) && resumePos < activeAudio.duration - 2) {
+          try {
+            activeAudio.currentTime = resumePos;
+          } catch {
+            // ignore seek failure
+          }
+        }
+        activeAudio.play().catch(() => {});
+      };
+      activeAudio.addEventListener('loadedmetadata', onLoaded, { once: true });
+      activeAudio.src = fallbackUrl;
+      activeAudio.preload = 'auto';
+      activeAudio.play().catch(() => {});
+      return true;
+    };
+
+    const timer = window.setInterval(() => {
+      const activeAudio = getActiveAudio();
+      const cur = currentTrackRef.current;
+      if (!activeAudio || !cur || !isPlayingRef.current || !hasListeningAccessRef.current) return;
+      if (activeAudio.ended) return;
+
+      const curPos = Number.isFinite(activeAudio.currentTime) ? activeAudio.currentTime : 0;
+      const st = stallStateRef.current;
+      if (st.trackId !== cur.id) {
+        stallStateRef.current = { trackId: cur.id, lastTime: curPos, stuckMs: 0, fallbackAttempted: false };
+        return;
+      }
+
+      if (Math.abs(curPos - st.lastTime) >= 0.25) {
+        st.lastTime = curPos;
+        st.stuckMs = 0;
+        return;
+      }
+
+      st.stuckMs += 1200;
+      if (st.stuckMs >= 4800 && st.stuckMs < 6200) {
+        if (activeAudio.paused) {
+          activeAudio.play().catch(() => {});
+        }
+        warmAudioUrl(cur.audioUrl);
+      } else if (st.stuckMs >= 8400 && !st.fallbackAttempted) {
+        st.fallbackAttempted = true;
+        errorFallbackTrackIdRef.current = cur.id;
+        switchToFallbackStream(activeAudio, cur);
+      } else if (st.stuckMs >= 15600) {
+        st.stuckMs = 0;
+        handleDeckError(activeDeckRef.current);
+      }
+    }, 1200);
+
+    return () => window.clearInterval(timer);
+  }, [isPlaying, hasListeningAccess, currentTrack?.id]);
 
   // Continuous pre-loader: warms & pre-downloads upcoming tracks into browser RAM / HLS cache while current track plays
   const nextWarmTrackId = afterTracks[0]?.id;
@@ -1832,7 +1950,7 @@ function MonqWorkspace() {
     if (hasListeningAccess) return true;
     setIsPlaying(false);
     setPlusModalOpen(true);
-    showToast('7 дней бесплатного доступа завершились — подключите Monq Plus (199 ★)');
+    showToast('7 дней бесплатного доступа завершились — подключите Monq Plus (199 ₽)');
     return false;
   };
 
@@ -1855,11 +1973,14 @@ function MonqWorkspace() {
     const activeAudio = getActiveAudio();
     if (activeAudio) {
       const resolvedUrl = getPlayableAudioUrl(currentTrack.audioUrl);
-      if (activeAudio.src !== resolvedUrl) {
+      if (!isSameTrackPlaybackUrl(activeAudio.src, currentTrack.audioUrl)) {
         activeAudio.src = resolvedUrl;
         activeAudio.preload = 'auto';
       }
-      crossfadePreloadedRef.current = { deckIdx: activeDeckRef.current, url: resolvedUrl };
+      crossfadePreloadedRef.current = {
+        deckIdx: activeDeckRef.current,
+        url: activeAudio.src || resolvedUrl,
+      };
       setDeckFadeGains(activeDeckRef.current === 0 ? 1 : 0, activeDeckRef.current === 1 ? 1 : 0);
       activeAudio.play().catch(() => {});
     }
@@ -2187,9 +2308,8 @@ function MonqWorkspace() {
       waveNeedsRefreshRef.current = false;
       setQueue(merged);
 
-      // Warm first track fully + pre-fetch next track so Play & track 2 switch are instant
+      // Warm first track cleanly + pre-fetch track 2 so track 1 cold start never competes with itself
       warmAudioUrl(merged[0]?.audioUrl);
-      prefetchNextTrackAudio(merged[0]?.audioUrl);
       prefetchNextTrackAudio(merged[1]?.audioUrl);
 
       if (shouldAutoPlay) {
@@ -2445,15 +2565,64 @@ function MonqWorkspace() {
   const handleDeckPlaying = (deckIdx: 0 | 1) => {
     if (deckIdx === activeDeckRef.current) {
       audioErrorStreakRef.current = 0;
+      const cur = currentTrackRef.current;
+      const deck = getDeckAudio(deckIdx);
+      if (cur && deck) {
+        stallStateRef.current = {
+          trackId: cur.id,
+          lastTime: Number.isFinite(deck.currentTime) ? deck.currentTime : 0,
+          stuckMs: 0,
+          fallbackAttempted: stallStateRef.current.trackId === cur.id ? stallStateRef.current.fallbackAttempted : false,
+        };
+      }
+    }
+  };
+
+  const handleDeckWaitingOrStalled = (deckIdx: 0 | 1) => {
+    if (deckIdx !== activeDeckRef.current || !isPlayingRef.current || !hasListeningAccessRef.current) {
+      return;
+    }
+    const cur = currentTrackRef.current;
+    if (cur?.audioUrl) {
+      warmAudioUrl(cur.audioUrl);
     }
   };
 
   const handleDeckError = (deckIdx: 0 | 1) => {
     const cur = currentTrackRef.current;
+    const deck = getDeckAudio(deckIdx);
     if (deckIdx !== activeDeckRef.current || !isPlayingRef.current || !cur) return;
+
+    // First try fallback stream on the exact same track (e.g. .m3u8/blob -> direct /api/stream-sc/:id?r=1)
+    if (deck && errorFallbackTrackIdRef.current !== cur.id && cur.audioUrl) {
+      const fallbackUrl = getDirectFallbackUrl(cur.audioUrl);
+      if (fallbackUrl && deck.src !== fallbackUrl) {
+        errorFallbackTrackIdRef.current = cur.id;
+        const resumePos = Number.isFinite(deck.currentTime) ? deck.currentTime : 0;
+        const onLoaded = () => {
+          if (resumePos > 1.5 && Number.isFinite(deck.duration) && resumePos < deck.duration - 2) {
+            try {
+              deck.currentTime = resumePos;
+            } catch {
+              // ignore
+            }
+          }
+          deck.play().catch(() => {});
+        };
+        deck.addEventListener('loadedmetadata', onLoaded, { once: true });
+        deck.src = fallbackUrl;
+        deck.preload = 'auto';
+        deck.play().catch(() => {});
+        return;
+      }
+    }
+
     audioErrorStreakRef.current += 1;
     const pool = queueRef.current.length > 0 ? queueRef.current : waveRecommendations;
-    if (audioErrorStreakRef.current <= 4 && pool.length > 1) {
+    if (waveModeActiveRef.current && pool.length <= 4) {
+      void fetchWaveQueueBatch(waveSettings, { append: true, autoPlay: false });
+    }
+    if (audioErrorStreakRef.current <= 6 && pool.length > 1) {
       showToast(`Источник недоступен — переключаю после «${cur.title}»`);
       handleNext(true);
       return;
@@ -2487,11 +2656,14 @@ function MonqWorkspace() {
       const activeAudio = getActiveAudio();
       if (activeAudio) {
         const resolvedUrl = getPlayableAudioUrl(cur.audioUrl);
-        if (activeAudio.src !== resolvedUrl) {
+        if (!isSameTrackPlaybackUrl(activeAudio.src, cur.audioUrl)) {
           activeAudio.src = resolvedUrl;
           activeAudio.preload = 'auto';
         }
-        crossfadePreloadedRef.current = { deckIdx: activeDeckRef.current, url: resolvedUrl };
+        crossfadePreloadedRef.current = {
+          deckIdx: activeDeckRef.current,
+          url: activeAudio.src || resolvedUrl,
+        };
         setDeckFadeGains(activeDeckRef.current === 0 ? 1 : 0, activeDeckRef.current === 1 ? 1 : 0);
         activeAudio.play().catch(() => {});
       }
@@ -2876,6 +3048,7 @@ function MonqWorkspace() {
         ...profile,
         subscriptionActive: true,
         ...(isPromoTx ? { lifetimePlus: true } : { paidPlusUntil: nextPaidUntil }),
+        subscriptionPlanRub: 199,
         subscriptionPlanStars: 199,
         updatedAt: now,
       };
@@ -2892,20 +3065,20 @@ function MonqWorkspace() {
       setDoc(doc(db, 'subscriptions', authUser.uid), {
         userId: authUser.uid,
         telegramHandle: profile.telegramHandle,
-        amountStars: 199,
-        currency: 'XTR',
+        amountRub: 199,
+        currency: 'RUB',
         txHash: cleanTx,
         status: 'active',
         purchasedAt: serverTimestamp(),
       }).catch(() => {});
       updateDoc(doc(db, 'users', authUser.uid), {
         subscriptionActive: true,
-        subscriptionPlanStars: 199,
+        subscriptionPlanRub: 199,
         updatedAt: serverTimestamp(),
       }).catch(() => {});
     }
     if (!isPromoTx) {
-      showToast('Подписка Monq Plus (199 ★) активирована на 30 дней!');
+      showToast('Подписка Monq Plus (199 ₽) активирована на 30 дней!');
     }
   };
 
@@ -3331,6 +3504,8 @@ function MonqWorkspace() {
         onLoadedMetadata={() => handleDeckLoadedMetadata(0)}
         onCanPlay={() => handleDeckCanPlay(0)}
         onPlaying={() => handleDeckPlaying(0)}
+        onWaiting={() => handleDeckWaitingOrStalled(0)}
+        onStalled={() => handleDeckWaitingOrStalled(0)}
         onError={() => handleDeckError(0)}
         onEnded={() => handleDeckEnded(0)}
       />
@@ -3342,6 +3517,8 @@ function MonqWorkspace() {
         onLoadedMetadata={() => handleDeckLoadedMetadata(1)}
         onCanPlay={() => handleDeckCanPlay(1)}
         onPlaying={() => handleDeckPlaying(1)}
+        onWaiting={() => handleDeckWaitingOrStalled(1)}
+        onStalled={() => handleDeckWaitingOrStalled(1)}
         onError={() => handleDeckError(1)}
         onEnded={() => handleDeckEnded(1)}
       />
@@ -3575,7 +3752,7 @@ function MonqWorkspace() {
                   </span>
                 </>
               ) : (
-                `Monq Plus · ${MONQ_PLUS_PRICE_STARS} ★`
+                `Monq Plus · ${MONQ_PLUS_PRICE_RUB} ₽`
               )}
             </button>
           </div>
@@ -4122,9 +4299,9 @@ function MonqWorkspace() {
                         <Sparkles className={`w-5 h-5 ${accent.text}`} />
                       </div>
                       <div className="min-w-0">
-                        <p className="text-sm font-semibold text-white">Monq Plus · {MONQ_PLUS_PRICE_STARS} ★</p>
+                        <p className="text-sm font-semibold text-white">Monq Plus · {MONQ_PLUS_PRICE_RUB} ₽</p>
                         <p className="text-xs text-zinc-400">
-                          30 дней через Telegram Stars
+                          30 дней · Platega (СБП / Карта РФ)
                         </p>
                       </div>
                     </button>
@@ -4461,7 +4638,7 @@ function MonqWorkspace() {
 
                     <div className="p-4 rounded-xl bg-black/30 flex items-center justify-between gap-4">
                       <div>
-                        <p className="text-sm font-semibold text-white">Monq Plus · {MONQ_PLUS_PRICE_STARS} ★</p>
+                        <p className="text-sm font-semibold text-white">Monq Plus · {MONQ_PLUS_PRICE_RUB} ₽</p>
                         <p className="text-xs text-zinc-400 mt-0.5">
                           {isLifetimeSubscription ? (
                             'Пожизненный доступ Monq Plus активен (промокод)'
@@ -4477,7 +4654,7 @@ function MonqWorkspace() {
                               </span>
                             </span>
                           ) : (
-                            `Бесплатные 7 дней истекли · оформите за ${MONQ_PLUS_PRICE_STARS} ★ в месяц`
+                            `Бесплатные 7 дней истекли · оформите за ${MONQ_PLUS_PRICE_RUB} ₽ на 30 дней`
                           )}
                         </p>
                       </div>
@@ -4486,7 +4663,7 @@ function MonqWorkspace() {
                         onClick={() => setPlusModalOpen(true)}
                         className={`px-3.5 py-2 rounded-full text-xs font-semibold shrink-0 ${accent.button}`}
                       >
-                        {hasPlusAccess ? 'Активна' : `${MONQ_PLUS_PRICE_STARS} ★`}
+                        {hasPlusAccess ? 'Активна' : `${MONQ_PLUS_PRICE_RUB} ₽`}
                       </button>
                     </div>
                   </div>
@@ -4733,6 +4910,51 @@ function MonqWorkspace() {
                     </div>
                   </div>
                 </div>
+
+                {/* Legal Documents Footer in Settings */}
+                <div className="pt-4 border-t border-white/10 flex flex-wrap items-center justify-between gap-3 text-xs text-zinc-400">
+                  <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLegalTab('offer');
+                        setLegalModalOpen(true);
+                      }}
+                      className="min-h-[36px] hover:text-white underline underline-offset-4"
+                    >
+                      Публичная оферта
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLegalTab('privacy');
+                        setLegalModalOpen(true);
+                      }}
+                      className="min-h-[36px] hover:text-white underline underline-offset-4"
+                    >
+                      Политика конфиденциальности
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLegalTab('consent');
+                        setLegalModalOpen(true);
+                      }}
+                      className="min-h-[36px] hover:text-white underline underline-offset-4"
+                    >
+                      Согласие на обработку ПДн
+                    </button>
+                    <a
+                      href="/support"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="min-h-[36px] inline-flex items-center hover:text-white underline underline-offset-4"
+                    >
+                      Поддержка
+                    </a>
+                  </div>
+                  <span className="text-[11px] text-zinc-500">Monq · 16.12.2026</span>
+                </div>
               </motion.div>
             )}
           </AnimatePresence>
@@ -4804,6 +5026,10 @@ function MonqWorkspace() {
         onRequireAuth={() => {
           setPlusModalOpen(false);
           setTelegramModalOpen(true);
+        }}
+        onOpenLegal={(tab) => {
+          setLegalTab(tab);
+          setLegalModalOpen(true);
         }}
         onClose={() => setPlusModalOpen(false)}
         onActivateSubscription={handleActivateSubscription}
@@ -4891,6 +5117,16 @@ function MonqWorkspace() {
           dismissTrialDisclaimer();
           setPlusModalOpen(true);
         }}
+        onOpenLegal={(tab) => {
+          setLegalTab(tab);
+          setLegalModalOpen(true);
+        }}
+      />
+
+      <LegalModal
+        isOpen={legalModalOpen}
+        initialTab={legalTab}
+        onClose={() => setLegalModalOpen(false)}
       />
 
       <AnimatePresence>
