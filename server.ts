@@ -1765,9 +1765,9 @@ app.post('/api/search-tracks', async (req, res) => {
         if (oldest) searchResultsCache.delete(oldest);
       }
       searchResultsCache.set(cacheKey, { items, cachedAt: Date.now() });
-      for (const top of items.slice(0, 3)) {
+      for (const top of items.slice(0, 4)) {
         if (top.id.startsWith('sc_')) {
-          void warmScTrackId(top.id.slice(3));
+          void warmScTrackId(top.id.slice(3), true);
         }
       }
     }
@@ -1966,7 +1966,7 @@ app.post('/api/wave', async (req, res) => {
         clearTimeout(hardTimer);
         resolve();
       };
-      const hardTimer = setTimeout(finish, 2600);
+      const hardTimer = setTimeout(finish, 1800);
 
       if (tasks.length === 0) {
         finish();
@@ -1983,9 +1983,9 @@ app.post('/api/wave', async (req, res) => {
             resolvedCount++;
             if (resolvedCount >= tasks.length) {
               finish();
-            } else if (!settleGraceTimer && gatheredItemsCount >= 30 && resolvedCount >= Math.min(4, tasks.length)) {
+            } else if (!settleGraceTimer && gatheredItemsCount >= 20 && resolvedCount >= Math.min(3, tasks.length)) {
               const elapsed = Date.now() - startedAt;
-              settleGraceTimer = setTimeout(finish, elapsed >= 550 ? 140 : 550 - elapsed);
+              settleGraceTimer = setTimeout(finish, elapsed >= 380 ? 100 : 380 - elapsed);
             }
           });
       }
@@ -2126,11 +2126,11 @@ app.post('/api/wave', async (req, res) => {
       }
     }
 
-    for (const top of waveItems.slice(0, 4)) {
+    waveItems.slice(0, 5).forEach((top, idx) => {
       if (top.id.startsWith('sc_')) {
-        void warmScTrackId(top.id.slice(3));
+        void warmScTrackId(top.id.slice(3), idx > 0);
       }
-    }
+    });
 
     res.json({ items: waveItems });
   } catch {
@@ -2949,8 +2949,9 @@ const audiusBufferCache = new Map<string, { buf: Buffer; mime: string; cachedAt:
 const scProgressiveUrlCache = new Map<string, { cdnUrl: string; cachedAt: number }>();
 const scHlsMetaCache = new Map<
   string,
-  { segmentUrls: string[]; hasMap: boolean; mime: string; cachedAt: number }
+  { segmentUrls: string[]; hasMap: boolean; mime: string; rewrittenM3u8: string; cachedAt: number }
 >();
+const scHlsSegCache = new Map<string, { buf: Buffer; mime: string; cachedAt: number }>();
 const scAltRedirectCache = new Map<string, { url: string; cachedAt: number }>();
 const scProgressiveWarmInFlight = new Map<string, Promise<void>>();
 const ytFallbackCache = new Map<string, { audioUrl: string; cachedAt: number }>();
@@ -3027,6 +3028,7 @@ function sendBufferWithRange(
   res.setHeader('Content-Type', mime);
   res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.setHeader('X-Accel-Buffering', 'no');
 
   const maxChunkOnVercel = isVercel ? 3_400_000 : total;
   const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : '';
@@ -3072,6 +3074,7 @@ type ScPlaybackDescriptor =
   | { kind: 'cached'; buf: Buffer; mime: string }
   | { kind: 'redirect'; redirectUrl: string }
   | { kind: 'progressive'; cdnUrl: string }
+  | { kind: 'hls_meta'; meta: { segmentUrls: string[]; hasMap: boolean; mime: string; rewrittenM3u8: string } }
   | { kind: 'hls_job'; job: ScInFlightStreamJob }
   | { kind: 'error'; status: number; error: string };
 
@@ -3134,7 +3137,7 @@ function createScHlsJob(
     }
 
     let nextIdx = priorityCount;
-    const workerCount = Math.min(16, Math.max(0, segmentUrls.length - priorityCount));
+    const workerCount = Math.min(8, Math.max(0, segmentUrls.length - priorityCount));
     const runWorker = async () => {
       while (true) {
         const idx = nextIdx++;
@@ -3169,7 +3172,38 @@ function createScHlsJob(
   return job;
 }
 
-async function resolveScPlaybackDescriptor(scId: string): Promise<ScPlaybackDescriptor> {
+function buildRewrittenScM3u8(scId: string, m3u8Text: string, hasMap: boolean): string {
+  let segIdx = hasMap ? 1 : 0;
+  const lines = m3u8Text.split(/\r?\n/).map((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return line;
+    if (trimmed.startsWith('#EXT-X-MAP:URI="')) {
+      return trimmed.replace(/URI="[^"]+"/, `URI="/api/sc-hls-seg/${scId}/0"`);
+    }
+    if (!trimmed.startsWith('#') && /^https?:\/\//i.test(trimmed)) {
+      const idx = segIdx++;
+      return `/api/sc-hls-seg/${scId}/${idx}`;
+    }
+    return line;
+  });
+  return lines.join('\n');
+}
+
+function setBoundedHlsSegCache(key: string, buf: Buffer, mime: string) {
+  if (buf.length === 0 || buf.length > 2 * 1024 * 1024) return;
+  scHlsSegCache.delete(key);
+  scHlsSegCache.set(key, { buf, mime, cachedAt: Date.now() });
+  while (scHlsSegCache.size > 120) {
+    const oldest = scHlsSegCache.keys().next().value;
+    if (!oldest) break;
+    scHlsSegCache.delete(oldest);
+  }
+}
+
+async function resolveScPlaybackDescriptor(
+  scId: string,
+  startJob = true
+): Promise<ScPlaybackDescriptor> {
   const cachedBuf = getBoundedAudioCache(scAudioBufferCache, scId, 20 * 60 * 1000);
   if (cachedBuf) {
     return { kind: 'cached', buf: cachedBuf.buf, mime: cachedBuf.mime };
@@ -3187,6 +3221,9 @@ async function resolveScPlaybackDescriptor(scId: string): Promise<ScPlaybackDesc
 
   const cachedHls = scHlsMetaCache.get(scId);
   if (cachedHls && Date.now() - cachedHls.cachedAt < 10 * 60 * 1000) {
+    if (!startJob) {
+      return { kind: 'hls_meta', meta: cachedHls };
+    }
     const job = createScHlsJob(scId, cachedHls.segmentUrls, cachedHls.hasMap, cachedHls.mime);
     return { kind: 'hls_job', job };
   }
@@ -3268,9 +3305,8 @@ async function resolveScPlaybackDescriptor(scId: string): Promise<ScPlaybackDesc
     (t) => t.format?.protocol === 'hls' && t.preset !== 'abr_sq'
   );
   const hlsTranscoding =
-    (isVercel
-      ? nonAbrHls.find((t) => t.preset === 'aac_96k')
-      : nonAbrHls.find((t) => t.preset === 'aac_160k')) ||
+    nonAbrHls.find((t) => t.preset === 'aac_96k') ||
+    nonAbrHls.find((t) => t.preset === 'aac_160k') ||
     nonAbrHls.find((t) => t.format?.mime_type?.includes('mp4')) ||
     nonAbrHls[0] ||
     plainTranscodings.find((t) => t.format?.protocol === 'hls');
@@ -3324,23 +3360,47 @@ async function resolveScPlaybackDescriptor(scId: string): Promise<ScPlaybackDesc
         ? 'audio/mpeg'
         : 'audio/aac';
 
+  const rewrittenM3u8 = buildRewrittenScM3u8(scId, m3u8Text, hasMap);
+  const meta = { segmentUrls, hasMap, mime, rewrittenM3u8, cachedAt: Date.now() };
+
   if (scHlsMetaCache.size >= 300) {
     const oldest = scHlsMetaCache.keys().next().value;
     if (oldest) scHlsMetaCache.delete(oldest);
   }
-  scHlsMetaCache.set(scId, { segmentUrls, hasMap, mime, cachedAt: Date.now() });
+  scHlsMetaCache.set(scId, meta);
 
+  if (!startJob) {
+    return { kind: 'hls_meta', meta };
+  }
   const job = createScHlsJob(scId, segmentUrls, hasMap, mime);
   return { kind: 'hls_job', job };
 }
 
-async function warmScTrackId(scId: string): Promise<void> {
+async function warmScTrackId(scId: string, headOnly = false): Promise<void> {
   if (!/^\d{3,20}$/.test(scId)) return;
   if (getBoundedAudioCache(scAudioBufferCache, scId, 20 * 60 * 1000)) return;
   if (scInFlightJobs.has(scId) || scProgressiveWarmInFlight.has(scId)) return;
 
   try {
-    const desc = await resolveScPlaybackDescriptor(scId);
+    const desc = await resolveScPlaybackDescriptor(scId, !headOnly);
+    if (headOnly) {
+      if (desc.kind === 'hls_meta') {
+        const headIndices = desc.meta.segmentUrls.slice(0, 2);
+        await Promise.all(
+          headIndices.map(async (segUrl, idx) => {
+            const key = `${scId}:${idx}`;
+            if (scHlsSegCache.has(key)) return;
+            const segResp = await fetch(segUrl, { signal: AbortSignal.timeout(2500) }).catch(() => null);
+            if (!segResp?.ok) return;
+            const arr = await segResp.arrayBuffer().catch(() => null);
+            if (arr && arr.byteLength > 0) {
+              setBoundedHlsSegCache(key, Buffer.from(arr), desc.meta.mime);
+            }
+          })
+        );
+      }
+      return;
+    }
     if (desc.kind === 'progressive') {
       if (scProgressiveWarmInFlight.has(scId)) return;
       const p = (async () => {
@@ -3416,6 +3476,7 @@ function streamScHlsJobLive(
       res.setHeader('Content-Type', job.mime);
       res.setHeader('Accept-Ranges', 'none');
       res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('X-Accel-Buffering', 'no');
     }
 
     while (nextToWrite < job.segmentCount) {
@@ -3519,6 +3580,7 @@ app.get('/api/stream-sc/:scId', async (req, res) => {
       res.setHeader('Content-Type', contentType);
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('X-Accel-Buffering', 'no');
       if (cl) res.setHeader('Content-Length', cl);
       if (cr) res.setHeader('Content-Range', cr);
 
@@ -3570,6 +3632,11 @@ app.get('/api/stream-sc/:scId', async (req, res) => {
       return;
     }
 
+    if (desc.kind !== 'hls_job') {
+      res.status(502).json({ error: 'Поток трека недоступен' });
+      return;
+    }
+
     const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
     const isInitialFullStream = !rangeHeader || /^bytes=0-$/i.test(rangeHeader);
     if (isInitialFullStream) {
@@ -3593,6 +3660,148 @@ app.get('/api/stream-sc/:scId', async (req, res) => {
       res.end();
     }
   }
+});
+
+// Native Apple HLS playlist proxy for iOS Safari / Telegram iOS WebView (sub-400ms cold start)
+app.get('/api/stream-sc-hls/:scId.m3u8', async (req, res) => {
+  const scId = String(req.params.scId || '').trim();
+  if (!/^\d{3,20}$/.test(scId)) {
+    res.status(400).json({ error: 'Invalid track ID' });
+    return;
+  }
+
+  try {
+    const desc = await resolveScPlaybackDescriptor(scId, false);
+    if (desc.kind === 'cached' || desc.kind === 'progressive') {
+      res.redirect(307, `/api/stream-sc/${scId}`);
+      return;
+    }
+    if (desc.kind === 'redirect') {
+      res.redirect(307, desc.redirectUrl);
+      return;
+    }
+    if (desc.kind === 'error') {
+      res.status(desc.status).json({ error: desc.error });
+      return;
+    }
+
+    const meta =
+      desc.kind === 'hls_meta'
+        ? desc.meta
+        : scHlsMetaCache.get(scId);
+    if (!meta) {
+      res.redirect(307, `/api/stream-sc/${scId}`);
+      return;
+    }
+
+    // Warm segments 0 & 1 immediately in background while client parses m3u8
+    void Promise.all(
+      meta.segmentUrls.slice(0, 2).map(async (segUrl, idx) => {
+        const key = `${scId}:${idx}`;
+        if (scHlsSegCache.has(key) || scInFlightJobs.get(scId)?.partBuffers[idx]) return;
+        const r = await fetch(segUrl, { signal: AbortSignal.timeout(2500) }).catch(() => null);
+        if (!r?.ok) return;
+        const arr = await r.arrayBuffer().catch(() => null);
+        if (arr && arr.byteLength > 0) {
+          setBoundedHlsSegCache(key, Buffer.from(arr), meta.mime);
+        }
+      })
+    ).catch(() => {});
+
+    res.status(200);
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.send(meta.rewrittenM3u8);
+  } catch {
+    if (!res.headersSent) {
+      res.status(502).json({ error: 'Ошибка загрузки HLS плейлиста' });
+    }
+  }
+});
+
+app.get('/api/sc-hls-seg/:scId/:segIdx', async (req, res) => {
+  const scId = String(req.params.scId || '').trim();
+  const segIdx = Number.parseInt(String(req.params.segIdx || ''), 10);
+  if (!/^\d{3,20}$/.test(scId) || !Number.isFinite(segIdx) || segIdx < 0 || segIdx > 2000) {
+    res.status(400).json({ error: 'Invalid segment request' });
+    return;
+  }
+
+  try {
+    let meta = scHlsMetaCache.get(scId);
+    if (!meta || Date.now() - meta.cachedAt >= 10 * 60 * 1000) {
+      await resolveScPlaybackDescriptor(scId, false);
+      meta = scHlsMetaCache.get(scId);
+    }
+    if (!meta || !meta.segmentUrls[segIdx]) {
+      res.status(404).json({ error: 'Segment not found' });
+      return;
+    }
+
+    const key = `${scId}:${segIdx}`;
+    const segMime = meta.mime === 'audio/mp4' ? 'audio/mp4' : meta.mime;
+    const inMem = scHlsSegCache.get(key);
+    if (inMem) {
+      sendBufferWithRange(req, res, inMem.buf, segMime);
+      return;
+    }
+    const jobBuf = scInFlightJobs.get(scId)?.partBuffers[segIdx];
+    if (jobBuf) {
+      sendBufferWithRange(req, res, jobBuf, segMime);
+      return;
+    }
+
+    // Speculatively warm the very next segment in background so playback never stalls
+    if (segIdx + 1 < meta.segmentUrls.length) {
+      const nextKey = `${scId}:${segIdx + 1}`;
+      const nextUrl = meta.segmentUrls[segIdx + 1];
+      if (!scHlsSegCache.has(nextKey)) {
+        void fetch(nextUrl, { signal: AbortSignal.timeout(2500) })
+          .then(async (r) => {
+            if (!r?.ok) return;
+            const arr = await r.arrayBuffer().catch(() => null);
+            if (arr && arr.byteLength > 0) setBoundedHlsSegCache(nextKey, Buffer.from(arr), segMime);
+          })
+          .catch(() => {});
+      }
+    }
+
+    const segResp = await fetch(meta.segmentUrls[segIdx], {
+      signal: AbortSignal.timeout(3500),
+    }).catch(() => null);
+    if (!segResp?.ok) {
+      res.status(502).json({ error: 'Segment fetch failed' });
+      return;
+    }
+    const arr = await segResp.arrayBuffer().catch(() => null);
+    if (!arr || arr.byteLength === 0) {
+      res.status(502).json({ error: 'Empty segment' });
+      return;
+    }
+    const buf = Buffer.from(arr);
+    setBoundedHlsSegCache(key, buf, segMime);
+    sendBufferWithRange(req, res, buf, segMime);
+  } catch {
+    if (!res.headersSent) {
+      res.status(502).json({ error: 'Segment proxy error' });
+    }
+  }
+});
+
+app.post('/api/warm-tracks', (req, res) => {
+  const ids: string[] = Array.isArray(req.body?.ids)
+    ? req.body.ids
+        .filter((s: unknown): s is string => typeof s === 'string')
+        .slice(0, 6)
+    : [];
+  ids.forEach((raw, idx) => {
+    const m = raw.match(/^(?:sc_)?(\d{3,20})$/);
+    if (m?.[1]) {
+      void warmScTrackId(m[1], idx > 0);
+    }
+  });
+  res.status(202).json({ ok: true, count: ids.length });
 });
 
 app.get('/api/stream-audius/:trackId', async (req, res) => {

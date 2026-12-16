@@ -227,9 +227,27 @@ function MonqWorkspace() {
   const [crossfadeSec, setCrossfadeSec] = useState<CrossfadeSec>(() => loadCrossfadeSec());
   const volumeRef = useRef(volume);
   const crossfadeSecRef = useRef(crossfadeSec);
+  const isPlayingRef = useRef(isPlaying);
+  const hasListeningAccessRef = useRef(false);
+  const queueRef = useRef<Track[]>(queue);
+  const currentTrackRef = useRef<Track | null>(currentTrack);
+  const waveModeActiveRef = useRef(false);
 
   volumeRef.current = volume;
   crossfadeSecRef.current = crossfadeSec;
+  isPlayingRef.current = isPlaying;
+  queueRef.current = queue;
+  currentTrackRef.current = currentTrack;
+
+  const supportsNativeHls = useMemo(() => {
+    if (typeof document === 'undefined') return false;
+    try {
+      const a = document.createElement('audio');
+      return Boolean(a.canPlayType('application/vnd.apple.mpegurl'));
+    } catch {
+      return false;
+    }
+  }, []);
 
   const getDeckAudio = (idx: 0 | 1): HTMLAudioElement | null =>
     idx === 0 ? deck0Ref.current : deck1Ref.current;
@@ -244,10 +262,13 @@ function MonqWorkspace() {
     genreFocus: 'Все',
   });
   const [waveModeActive, setWaveModeActive] = useState(false);
+  waveModeActiveRef.current = waveModeActive;
   const [waveLoading, setWaveLoading] = useState(false);
   const [skippedWaveVersion, setSkippedWaveVersion] = useState(0);
   const skippedWaveIdsRef = useRef<Set<string>>(new Set());
   const waveFetchAbortRef = useRef<AbortController | null>(null);
+  const waveInFlightSigRef = useRef<string>('');
+  const pendingWaveAutoPlayRef = useRef(false);
   const waveReplenishingRef = useRef(false);
   const waveNeedsRefreshRef = useRef(false);
   const wavePrewarmTriggeredRef = useRef('');
@@ -263,6 +284,118 @@ function MonqWorkspace() {
   };
 
   const warmedUrlsAtRef = useRef<Map<string, number>>(new Map());
+  const preloadedBlobMapRef = useRef<Map<string, { blobUrl: string; at: number }>>(new Map());
+  const preloadingBlobInFlightRef = useRef<Set<string>>(new Set());
+  const keepAliveCtxRef = useRef<AudioContext | null>(null);
+
+  const ensureKeepAliveAudio = () => {
+    if (typeof window === 'undefined') return;
+    try {
+      const Ctx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!Ctx) return;
+      if (!keepAliveCtxRef.current) {
+        const ctx = new Ctx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = 1;
+        gain.gain.value = 0.00001;
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        keepAliveCtxRef.current = ctx;
+      }
+      if (keepAliveCtxRef.current.state === 'suspended') {
+        void keepAliveCtxRef.current.resume().catch(() => {});
+      }
+    } catch {
+      // Non-fatal on restricted browsers
+    }
+  };
+
+  const suspendKeepAliveAudio = () => {
+    try {
+      if (keepAliveCtxRef.current && keepAliveCtxRef.current.state === 'running') {
+        void keepAliveCtxRef.current.suspend().catch(() => {});
+      }
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  const getPlayableAudioUrl = (rawAudioUrl?: string): string => {
+    if (!rawAudioUrl) return '';
+    const cachedBlob = preloadedBlobMapRef.current.get(rawAudioUrl);
+    if (cachedBlob?.blobUrl) {
+      return cachedBlob.blobUrl;
+    }
+    if (supportsNativeHls) {
+      const m = rawAudioUrl.match(/^\/api\/stream-sc\/(\d{3,20})$/);
+      if (m?.[1]) {
+        return new URL(`/api/stream-sc-hls/${m[1]}.m3u8`, window.location.origin).href;
+      }
+    }
+    return new URL(rawAudioUrl, window.location.origin).href;
+  };
+
+  const prefetchNextTrackAudio = (audioUrl?: string, signal?: AbortSignal) => {
+    if (!audioUrl || !audioUrl.startsWith('/api/stream-')) return;
+    if (supportsNativeHls) {
+      const m = audioUrl.match(/^\/api\/stream-sc\/(\d{3,20})$/);
+      if (m?.[1]) {
+        // Warm iOS HLS playlist + initial segments in both VPS RAM & browser HTTP cache
+        fetch(`/api/stream-sc-hls/${m[1]}.m3u8`, { signal, priority: 'low' } as RequestInit)
+          .then(() => {
+            fetch(`/api/sc-hls-seg/${m[1]}/0`, { signal, priority: 'low' } as RequestInit).catch(() => {});
+            fetch(`/api/sc-hls-seg/${m[1]}/1`, { signal, priority: 'low' } as RequestInit).catch(() => {});
+          })
+          .catch(() => {});
+        return;
+      }
+    }
+    if (
+      preloadedBlobMapRef.current.has(audioUrl) ||
+      preloadingBlobInFlightRef.current.has(audioUrl)
+    ) {
+      return;
+    }
+    preloadingBlobInFlightRef.current.add(audioUrl);
+    fetch(audioUrl, { signal, priority: 'low' } as RequestInit)
+      .then(async (resp) => {
+        if (!resp.ok) return null;
+        const ct = resp.headers.get('content-type') || '';
+        if (ct.includes('mpegurl') || ct.includes('json') || ct.includes('text/')) return null;
+        const blob = await resp.blob();
+        if (!blob || blob.size < 8192 || blob.size > 24 * 1024 * 1024) return null;
+        return blob;
+      })
+      .then((blob) => {
+        if (!blob) return;
+        const blobUrl = URL.createObjectURL(blob);
+        const cache = preloadedBlobMapRef.current;
+        cache.delete(audioUrl);
+        cache.set(audioUrl, { blobUrl, at: Date.now() });
+        while (cache.size > 4) {
+          const oldestKey = cache.keys().next().value;
+          if (!oldestKey) break;
+          const evicted = cache.get(oldestKey);
+          cache.delete(oldestKey);
+          if (evicted?.blobUrl) {
+            try {
+              URL.revokeObjectURL(evicted.blobUrl);
+            } catch {
+              // Ignore
+            }
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        preloadingBlobInFlightRef.current.delete(audioUrl);
+      });
+  };
 
   const warmAudioUrl = (audioUrl?: string, signal?: AbortSignal) => {
     if (!audioUrl || !audioUrl.startsWith('/api/stream-')) return;
@@ -1321,6 +1454,15 @@ function MonqWorkspace() {
   const isTrialExpired = !hasPlusAccess && !isTrialActive;
   const trialDaysLeft = Math.max(0, Math.floor(trialMsLeft / (24 * 60 * 60 * 1000)));
   const hasListeningAccess = hasPlusAccess || isTrialActive;
+  hasListeningAccessRef.current = hasListeningAccess;
+
+  useEffect(() => {
+    if (isPlaying && hasListeningAccess) {
+      ensureKeepAliveAudio();
+    } else {
+      suspendKeepAliveAudio();
+    }
+  }, [isPlaying, hasListeningAccess]);
 
   useEffect(() => {
     if (isTrialExpired && isPlaying) {
@@ -1355,7 +1497,7 @@ function MonqWorkspace() {
     const standbyAudio = getDeckAudio(standbyIdx);
     if (!activeAudio) return;
 
-    const resolvedUrl = new URL(currentTrack.audioUrl, window.location.origin).href;
+    const resolvedUrl = getPlayableAudioUrl(currentTrack.audioUrl);
 
     if (!isPlaying || !hasListeningAccess) {
       if (crossfadeRafRef.current) {
@@ -1381,7 +1523,7 @@ function MonqWorkspace() {
     }
     isAutoCrossfadingRef.current = false;
     standbyAudio?.pause();
-    if (standbyAudio) standbyAudio.currentTime = 0;
+    if (standbyAudio && standbyAudio.currentTime > 0) standbyAudio.currentTime = 0;
     setDeckFadeGains(activeIdx === 0 ? 1 : 0, activeIdx === 1 ? 1 : 0);
 
     const safePlayAudio = (audio: HTMLAudioElement, trackTitle?: string) => {
@@ -1400,7 +1542,6 @@ function MonqWorkspace() {
     if (activeAudio.src !== resolvedUrl) {
       activeAudio.src = resolvedUrl;
       activeAudio.preload = 'auto';
-      activeAudio.load();
       setCurrentTime(0);
       setDuration(currentTrack.durationSec || 28);
     }
@@ -1408,7 +1549,7 @@ function MonqWorkspace() {
     safePlayAudio(activeAudio, currentTrack.title);
   }, [currentTrack, isPlaying, hasListeningAccess]);
 
-  // Continuous dual-deck pre-loader: warms Track 1 when idle & buffers Track 2 into standby <audio> while Track 1 plays
+  // Continuous pre-loader: warms & pre-downloads upcoming tracks into browser RAM / HLS cache while current track plays
   const nextWarmTrackId = afterTracks[0]?.id;
   const nextWarmAudioUrl = afterTracks[0]?.audioUrl;
   const afterNextWarmAudioUrl = afterTracks[1]?.audioUrl;
@@ -1419,12 +1560,11 @@ function MonqWorkspace() {
     if (!isPlaying && currentTrack.audioUrl) {
       warmAudioUrl(currentTrack.audioUrl);
       const activeAudio = getActiveAudio();
-      const curResolved = new URL(currentTrack.audioUrl, window.location.origin).href;
+      const curResolved = getPlayableAudioUrl(currentTrack.audioUrl);
       if (activeAudio && activeAudio.src !== curResolved) {
         activeAudio.pause();
         activeAudio.src = curResolved;
         activeAudio.preload = 'auto';
-        activeAudio.load();
       }
     }
 
@@ -1433,11 +1573,14 @@ function MonqWorkspace() {
     }
 
     const controller = new AbortController();
-    const resolvedNextUrl = new URL(nextWarmAudioUrl, window.location.origin).href;
+    const resolvedNextUrl = getPlayableAudioUrl(nextWarmAudioUrl);
     const isPageHidden = typeof document !== 'undefined' && document.hidden;
 
     const standbyTimer = window.setTimeout(() => {
       warmAudioUrl(nextWarmAudioUrl, controller.signal);
+      if (isPlaying) {
+        prefetchNextTrackAudio(nextWarmAudioUrl, controller.signal);
+      }
 
       // Only pre-load the standby <audio> deck when foregrounded AND crossfade is enabled;
       // keeping single-deck playback when crossfade is off preserves mobile background unlock.
@@ -1454,17 +1597,19 @@ function MonqWorkspace() {
           standbyAudio.volume = 0;
           standbyAudio.src = resolvedNextUrl;
           standbyAudio.preload = 'auto';
-          standbyAudio.load();
         }
         standbyPreloadedRef.current = { deckIdx: standbyIdx, url: resolvedNextUrl };
       }
-    }, isPlaying ? 80 : 150);
+    }, isPlaying ? 350 : 180);
 
     const track3Timer = window.setTimeout(() => {
       if (afterNextWarmAudioUrl && afterNextWarmAudioUrl !== nextWarmAudioUrl) {
         warmAudioUrl(afterNextWarmAudioUrl, controller.signal);
+        if (isPlaying) {
+          prefetchNextTrackAudio(afterNextWarmAudioUrl, controller.signal);
+        }
       }
-    }, 600);
+    }, isPlaying ? 1600 : 700);
 
     return () => {
       window.clearTimeout(standbyTimer);
@@ -1535,7 +1680,7 @@ function MonqWorkspace() {
     const newIdx: 0 | 1 = oldIdx === 0 ? 1 : 0;
     const outgoing = getDeckAudio(oldIdx);
     const incoming = getDeckAudio(newIdx);
-    const resolvedUrl = new URL(nextTrack.audioUrl, window.location.origin).href;
+    const resolvedUrl = getPlayableAudioUrl(nextTrack.audioUrl);
     const isPageHidden = typeof document !== 'undefined' && document.hidden;
     const isStandbyReady =
       !options?.keepSameDeck &&
@@ -1545,6 +1690,7 @@ function MonqWorkspace() {
       standbyPreloadedRef.current?.url === resolvedUrl &&
       incoming!.src === resolvedUrl;
 
+    ensureKeepAliveAudio();
     // Update OS Lock Screen / MediaSession synchronously before switching src
     syncMediaSessionMetadataSync(nextTrack);
 
@@ -1567,7 +1713,6 @@ function MonqWorkspace() {
       if (!isStandbyReady) {
         incoming.src = resolvedUrl;
         incoming.preload = 'auto';
-        incoming.load();
       }
       incoming.currentTime = 0;
       standbyPreloadedRef.current = null;
@@ -1653,24 +1798,24 @@ function MonqWorkspace() {
         });
       }
     } else {
-      // Keep playback strictly on the SAME user-unlocked audio element for reliable mobile background auto-advance
+      // Keep playback strictly on the SAME user-unlocked audio element for reliable mobile background auto-advance.
+      // Never call .load() or mutate currentTime before metadata on fresh src during background ended->play!
       if (incoming) {
         incoming.pause();
-        incoming.currentTime = 0;
       }
       standbyPreloadedRef.current = null;
       setDeckFadeGains(oldIdx === 0 ? 1 : 0, oldIdx === 1 ? 1 : 0);
 
-      if (outgoing && hasListeningAccess) {
+      if (outgoing && hasListeningAccessRef.current) {
         if (outgoing.src !== resolvedUrl) {
           outgoing.src = resolvedUrl;
           outgoing.preload = 'auto';
-          outgoing.load();
+        } else {
+          outgoing.currentTime = 0;
         }
-        outgoing.currentTime = 0;
         crossfadePreloadedRef.current = { deckIdx: oldIdx, url: resolvedUrl };
         outgoing.play().catch((err: unknown) => {
-          if ((err as { name?: string })?.name === 'NotAllowedError') {
+          if ((err as { name?: string })?.name === 'NotAllowedError' && !options?.keepSameDeck) {
             setIsPlaying(false);
           }
         });
@@ -1705,14 +1850,14 @@ function MonqWorkspace() {
     }
     if (!guardListeningAccess()) return;
     if (!currentTrack) return;
+    ensureKeepAliveAudio();
     audioErrorStreakRef.current = 0;
     const activeAudio = getActiveAudio();
     if (activeAudio) {
-      const resolvedUrl = new URL(currentTrack.audioUrl, window.location.origin).href;
+      const resolvedUrl = getPlayableAudioUrl(currentTrack.audioUrl);
       if (activeAudio.src !== resolvedUrl) {
         activeAudio.src = resolvedUrl;
         activeAudio.preload = 'auto';
-        activeAudio.currentTime = 0;
       }
       crossfadePreloadedRef.current = { deckIdx: activeDeckRef.current, url: resolvedUrl };
       setDeckFadeGains(activeDeckRef.current === 0 ? 1 : 0, activeDeckRef.current === 1 ? 1 : 0);
@@ -1807,14 +1952,28 @@ function MonqWorkspace() {
     } = options;
     const effectiveLikes = likesOverride ?? likes;
     const isBackgroundUpdate = append || nudgeAfterLike;
+    const reqSig = `${settingsToUse.mood}|${settingsToUse.genreFocus}|${settingsToUse.discovery}`;
 
     if (append) {
       if (waveReplenishingRef.current) return;
       waveReplenishingRef.current = true;
     } else if (!nudgeAfterLike) {
+      if (
+        !forceFresh &&
+        waveFetchAbortRef.current &&
+        waveInFlightSigRef.current === reqSig
+      ) {
+        if (autoPlay) {
+          pendingWaveAutoPlayRef.current = true;
+          setWaveLoading(true);
+        }
+        return;
+      }
       if (waveFetchAbortRef.current) {
         waveFetchAbortRef.current.abort();
       }
+      pendingWaveAutoPlayRef.current = autoPlay;
+      waveInFlightSigRef.current = reqSig;
       if (autoPlay) {
         setWaveLoading(true);
       }
@@ -2014,8 +2173,11 @@ function MonqWorkspace() {
         localFallback.forEach((t) => pushUnique(t, true));
       }
 
+      const shouldAutoPlay = autoPlay || pendingWaveAutoPlayRef.current;
+      pendingWaveAutoPlayRef.current = false;
+
       if (merged.length === 0) {
-        if (autoPlay) {
+        if (shouldAutoPlay) {
           showToast('Не удалось подобрать треки — попробуйте другой поиск');
         }
         return;
@@ -2025,12 +2187,12 @@ function MonqWorkspace() {
       waveNeedsRefreshRef.current = false;
       setQueue(merged);
 
-      // Immediately pre-warm first three Wave tracks on server RAM
+      // Warm first track fully + pre-fetch next track so Play & track 2 switch are instant
       warmAudioUrl(merged[0]?.audioUrl);
-      warmAudioUrl(merged[1]?.audioUrl);
-      warmAudioUrl(merged[2]?.audioUrl);
+      prefetchNextTrackAudio(merged[0]?.audioUrl);
+      prefetchNextTrackAudio(merged[1]?.audioUrl);
 
-      if (autoPlay) {
+      if (shouldAutoPlay) {
         transitionToTrack(merged[0], 0);
         showToast(
           settingsToUse.discovery === 'discovery'
@@ -2039,22 +2201,23 @@ function MonqWorkspace() {
               ? 'Волна · Знакомое'
               : 'Персональная волна запущена'
         );
-      } else if (!isPlaying) {
+      } else if (!isPlayingRef.current) {
         setCurrentTrack(merged[0]);
         setDuration(merged[0].durationSec || 180);
         const activeAudio = getActiveAudio();
         if (activeAudio && merged[0].audioUrl) {
-          const resolvedUrl = new URL(merged[0].audioUrl, window.location.origin).href;
+          const resolvedUrl = getPlayableAudioUrl(merged[0].audioUrl);
           if (activeAudio.src !== resolvedUrl) {
             activeAudio.pause();
             activeAudio.src = resolvedUrl;
             activeAudio.preload = 'auto';
-            activeAudio.load();
           }
         }
       }
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError' || ctrl.signal.aborted) return;
+      const shouldAutoPlayOnErr = autoPlay || pendingWaveAutoPlayRef.current;
+      pendingWaveAutoPlayRef.current = false;
       if (!isBackgroundUpdate) {
         const localFallback = buildPersonalWaveQueue(
           allTracks,
@@ -2067,7 +2230,7 @@ function MonqWorkspace() {
         if (localFallback.length > 0) {
           setWaveModeActive(true);
           setQueue(localFallback);
-          if (autoPlay) {
+          if (shouldAutoPlayOnErr) {
             transitionToTrack(localFallback[0], 0);
           }
         } else {
@@ -2079,14 +2242,16 @@ function MonqWorkspace() {
         waveReplenishingRef.current = false;
       } else if (!nudgeAfterLike && waveFetchAbortRef.current === ctrl) {
         waveFetchAbortRef.current = null;
+        waveInFlightSigRef.current = '';
+        pendingWaveAutoPlayRef.current = false;
         setWaveLoading(false);
       }
     }
   };
 
   const maybeReplenishWave = (pool: Track[], nextIdx: number) => {
-    if (!waveModeActive || waveReplenishingRef.current) return;
-    if (pool.length - 1 - nextIdx <= 3) {
+    if (!waveModeActiveRef.current || waveReplenishingRef.current) return;
+    if (pool.length - 1 - nextIdx <= 5) {
       void fetchWaveQueueBatch(waveSettings, { append: true, autoPlay: false });
     }
   };
@@ -2097,6 +2262,7 @@ function MonqWorkspace() {
       return;
     }
     if (!guardListeningAccess()) return;
+    ensureKeepAliveAudio();
     if (likes.length < WAVE_REQUIRED_LIKES) {
       const remaining = WAVE_REQUIRED_LIKES - likes.length;
       showToast(
@@ -2144,6 +2310,7 @@ function MonqWorkspace() {
 
   const handleRefreshWave = () => {
     if (!guardListeningAccess()) return;
+    ensureKeepAliveAudio();
     if (likes.length < WAVE_REQUIRED_LIKES) {
       const remaining = WAVE_REQUIRED_LIKES - likes.length;
       showToast(`Сначала лайкните ещё ${remaining} трек(ов) через поиск`);
@@ -2155,19 +2322,23 @@ function MonqWorkspace() {
   };
 
   const handleNext = (fromEnded = false) => {
-    if (!guardListeningAccess()) return;
-    const pool = queue.length > 0 ? queue : waveRecommendations;
+    if (!hasListeningAccessRef.current) {
+      guardListeningAccess();
+      return;
+    }
+    const pool = queueRef.current.length > 0 ? queueRef.current : waveRecommendations;
+    const cur = currentTrackRef.current;
     if (pool.length === 0) {
-      if (waveModeActive) {
+      if (waveModeActiveRef.current) {
         void fetchWaveQueueBatch(waveSettings, { append: false, autoPlay: true, forceFresh: true });
       }
       return;
     }
-    if (!fromEnded && waveModeActive && currentTrack && currentTime < 15 && duration > 20) {
-      skippedWaveIdsRef.current.add(currentTrack.id);
+    if (!fromEnded && waveModeActiveRef.current && cur && currentTime < 15 && duration > 20) {
+      skippedWaveIdsRef.current.add(cur.id);
       setSkippedWaveVersion((v) => v + 1);
     }
-    const idx = pool.findIndex((t) => t.id === currentTrack?.id);
+    const idx = pool.findIndex((t) => t.id === cur?.id);
     const nextIdx = idx >= 0 && idx + 1 < pool.length ? idx + 1 : 0;
     transitionToTrack(pool[nextIdx], 0, { keepSameDeck: fromEnded });
     maybeReplenishWave(pool, nextIdx);
@@ -2175,9 +2346,10 @@ function MonqWorkspace() {
 
   const handlePrev = () => {
     if (!guardListeningAccess()) return;
-    const pool = queue.length > 0 ? queue : waveRecommendations;
+    const pool = queueRef.current.length > 0 ? queueRef.current : waveRecommendations;
+    const cur = currentTrackRef.current;
     if (pool.length === 0) return;
-    const idx = pool.findIndex((t) => t.id === currentTrack?.id);
+    const idx = pool.findIndex((t) => t.id === cur?.id);
     const prevIdx = idx > 0 ? idx - 1 : pool.length - 1;
     transitionToTrack(pool[prevIdx], 0);
   };
@@ -2261,6 +2433,15 @@ function MonqWorkspace() {
     handleNext(true);
   };
 
+  const handleDeckCanPlay = (deckIdx: 0 | 1) => {
+    if (deckIdx !== activeDeckRef.current) return;
+    if (!isPlayingRef.current || !hasListeningAccessRef.current) return;
+    const deck = getDeckAudio(deckIdx);
+    if (deck && deck.paused && !deck.ended) {
+      deck.play().catch(() => {});
+    }
+  };
+
   const handleDeckPlaying = (deckIdx: 0 | 1) => {
     if (deckIdx === activeDeckRef.current) {
       audioErrorStreakRef.current = 0;
@@ -2268,11 +2449,12 @@ function MonqWorkspace() {
   };
 
   const handleDeckError = (deckIdx: 0 | 1) => {
-    if (deckIdx !== activeDeckRef.current || !isPlaying || !currentTrack) return;
+    const cur = currentTrackRef.current;
+    if (deckIdx !== activeDeckRef.current || !isPlayingRef.current || !cur) return;
     audioErrorStreakRef.current += 1;
-    const pool = queue.length > 0 ? queue : waveRecommendations;
+    const pool = queueRef.current.length > 0 ? queueRef.current : waveRecommendations;
     if (audioErrorStreakRef.current <= 4 && pool.length > 1) {
-      showToast(`Источник недоступен — переключаю после «${currentTrack.title}»`);
+      showToast(`Источник недоступен — переключаю после «${cur.title}»`);
       handleNext(true);
       return;
     }
@@ -2299,13 +2481,15 @@ function MonqWorkspace() {
 
   mediaActionsRef.current = {
     play: () => {
-      if (!guardListeningAccess() || !currentTrack) return;
+      const cur = currentTrackRef.current;
+      if (!guardListeningAccess() || !cur) return;
+      ensureKeepAliveAudio();
       const activeAudio = getActiveAudio();
       if (activeAudio) {
-        const resolvedUrl = new URL(currentTrack.audioUrl, window.location.origin).href;
+        const resolvedUrl = getPlayableAudioUrl(cur.audioUrl);
         if (activeAudio.src !== resolvedUrl) {
           activeAudio.src = resolvedUrl;
-          activeAudio.currentTime = 0;
+          activeAudio.preload = 'auto';
         }
         crossfadePreloadedRef.current = { deckIdx: activeDeckRef.current, url: resolvedUrl };
         setDeckFadeGains(activeDeckRef.current === 0 ? 1 : 0, activeDeckRef.current === 1 ? 1 : 0);
@@ -3094,7 +3278,7 @@ function MonqWorkspace() {
     wavePrewarmTriggeredRef.current = sig;
     const timer = window.setTimeout(() => {
       void fetchWaveQueueBatch(waveSettings, { append: false, autoPlay: false });
-    }, 250);
+    }, 50);
     return () => window.clearTimeout(timer);
   }, [
     likes,
@@ -3107,6 +3291,20 @@ function MonqWorkspace() {
     waveSettings.genreFocus,
     waveSettings.discovery,
   ]);
+
+  useEffect(() => {
+    if (!selectedPlaylist || selectedPlaylistTracks.length === 0) return;
+    const ids = selectedPlaylistTracks
+      .slice(0, 5)
+      .map((t) => t.id)
+      .filter((id) => id.startsWith('sc_'));
+    if (ids.length === 0) return;
+    fetch('/api/warm-tracks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    }).catch(() => {});
+  }, [selectedPlaylist?.id]);
 
   const handleRootPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isWaveScreen) return;
@@ -3131,6 +3329,7 @@ function MonqWorkspace() {
         playsInline
         onTimeUpdate={() => handleDeckTimeUpdate(0)}
         onLoadedMetadata={() => handleDeckLoadedMetadata(0)}
+        onCanPlay={() => handleDeckCanPlay(0)}
         onPlaying={() => handleDeckPlaying(0)}
         onError={() => handleDeckError(0)}
         onEnded={() => handleDeckEnded(0)}
@@ -3141,6 +3340,7 @@ function MonqWorkspace() {
         playsInline
         onTimeUpdate={() => handleDeckTimeUpdate(1)}
         onLoadedMetadata={() => handleDeckLoadedMetadata(1)}
+        onCanPlay={() => handleDeckCanPlay(1)}
         onPlaying={() => handleDeckPlaying(1)}
         onError={() => handleDeckError(1)}
         onEnded={() => handleDeckEnded(1)}
