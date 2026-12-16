@@ -41,12 +41,12 @@ export function TrialDisclaimerModal({
           </p>
           <p>
             По окончании 7 дней доступ продолжается по подписке{' '}
-            <strong className="text-white">Monq Plus (199 ₽ / 30 дней)</strong>.
+            <strong className="text-white">Monq Plus (199 ★ / 30 дней)</strong>.
           </p>
           <div className="p-3.5 rounded-2xl bg-white/[0.04] border border-white/10 text-zinc-200">
             Мы <strong className="text-white">ничего не снимаем автоматически</strong> — нет
             скрытых списаний и привязок карт. Вы сами в любой момент оплачиваете подписку
-            в рублях (СБП или крипто) вручную.
+            звёздами Telegram вручную.
           </div>
         </div>
 
@@ -63,7 +63,7 @@ export function TrialDisclaimerModal({
             onClick={onOpenPlus}
             className="w-full min-h-[40px] py-2 px-4 rounded-2xl text-[11px] text-zinc-400 hover:text-white transition-colors"
           >
-            Посмотреть условия Monq Plus (199 ₽)
+            Посмотреть условия Monq Plus (199 ★)
           </button>
         </div>
       </motion.div>

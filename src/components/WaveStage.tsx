@@ -23,9 +23,10 @@ import {
   Volume1,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { GENRES, ListeningRoom, MOODS, Track, TrackComment, WaveSettings } from '../types';
+import { ListeningRoom, Track, TrackComment, WaveSettings } from '../types';
 import { CrossfadeSec } from '../utils/audioFx';
 import { checkCommentAntiSpam } from '../utils/antiSpam';
 import { formatTime } from '../utils/waveEngine';
@@ -69,112 +70,152 @@ interface WaveStageProps {
 
 const QUICK_REACTIONS = ['🔥', '⚡', '💜', '🎧'] as const;
 
-const DISCOVERY_OPTIONS: Array<{ id: WaveSettings['discovery']; label: string }> = [
-  { id: 'familiar', label: 'Знакомое' },
-  { id: 'balanced', label: 'Баланс' },
-  { id: 'discovery', label: 'Открытия' },
+const DISCOVERY_OPTIONS: Array<{
+  id: WaveSettings['discovery'];
+  label: string;
+  hint: string;
+  bars: 1 | 2 | 3;
+}> = [
+  { id: 'familiar', label: 'Знакомое', hint: 'Любимые исполнители и треки', bars: 1 },
+  { id: 'balanced', label: 'Баланс', hint: 'Ваш вкус и похожие авторы', bars: 2 },
+  { id: 'discovery', label: 'Новое', hint: 'Свежие треки других авторов', bars: 3 },
 ];
+
+function WaveLevelBars({ bars, active }: { bars: 1 | 2 | 3; active: boolean }) {
+  const heights = ['h-1.5', 'h-2.5', 'h-3.5'];
+  return (
+    <div className="flex items-end gap-[3px] shrink-0" aria-hidden="true">
+      {[1, 2, 3].map((step, idx) => {
+        const lit = step <= bars;
+        return (
+          <span
+            key={step}
+            className={`w-[3px] rounded-full transition-colors ${heights[idx]} ${
+              lit
+                ? active
+                  ? 'bg-sky-400'
+                  : 'bg-zinc-400 group-hover:bg-zinc-200'
+                : 'bg-white/[0.12]'
+            }`}
+          />
+        );
+      })}
+    </div>
+  );
+}
 
 function WaveTunePanel({
   waveSettings,
   onUpdateWaveSettings,
   onRefreshWave,
   waveLoading,
+  onClose,
 }: {
   waveSettings: WaveSettings;
   onUpdateWaveSettings?: (next: WaveSettings) => void;
   onRefreshWave?: () => void;
   waveLoading?: boolean;
+  onClose?: () => void;
 }) {
   if (!onUpdateWaveSettings) return null;
-  const moodOptions: Array<WaveSettings['mood']> = ['Все', ...MOODS];
-  const genreOptions: string[] = ['Все', ...GENRES];
+  const isCustomized = waveSettings.discovery !== 'balanced';
 
   return (
-    <div className="space-y-3 text-left">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-semibold text-white">Настройка волны</span>
-        {onRefreshWave && (
+    <div className="font-sans text-left select-none">
+      {/* Header */}
+      <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-white/[0.08]">
+        <span className="text-[13px] font-semibold tracking-tight text-white">
+          Уровни волны
+        </span>
+        <div className="flex items-center gap-2 shrink-0">
+          {isCustomized && (
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateWaveSettings({
+                  mood: 'Все',
+                  discovery: 'balanced',
+                  genreFocus: 'Все',
+                })
+              }
+              className="text-[12px] text-zinc-400 hover:text-white transition-colors px-1.5 py-0.5"
+            >
+              Сброс
+            </button>
+          )}
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Закрыть настройку волны"
+              className="w-7 h-7 rounded-full text-zinc-400 hover:text-white hover:bg-white/[0.08] flex items-center justify-center transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Hairline-divided Wave Levels */}
+      <div className="divide-y divide-white/[0.07]">
+        {DISCOVERY_OPTIONS.map((opt) => {
+          const active = waveSettings.discovery === opt.id;
+          return (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => {
+                onUpdateWaveSettings({
+                  mood: 'Все',
+                  genreFocus: 'Все',
+                  discovery: opt.id,
+                });
+                if (onClose) onClose();
+              }}
+              className={`group w-full min-h-[54px] px-4 py-3 flex items-center justify-between gap-4 text-left transition-colors ${
+                active
+                  ? 'bg-white/[0.06]'
+                  : 'hover:bg-white/[0.03] active:bg-white/[0.05]'
+              }`}
+            >
+              <div className="min-w-0">
+                <div
+                  className={`text-[13.5px] leading-snug transition-colors ${
+                    active ? 'font-semibold text-white' : 'font-medium text-zinc-200 group-hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </div>
+                <div className="text-[11.5px] leading-snug text-zinc-400 mt-0.5 truncate">
+                  {opt.hint}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-3 shrink-0">
+                <WaveLevelBars bars={opt.bars} active={active} />
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Footer Refresh Action */}
+      {onRefreshWave && (
+        <div className="border-t border-white/[0.08]">
           <button
             type="button"
             disabled={waveLoading}
-            onClick={onRefreshWave}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.08] hover:bg-white/[0.15] text-[10px] text-zinc-200 transition-colors disabled:opacity-50"
+            onClick={() => {
+              onRefreshWave();
+              if (onClose) onClose();
+            }}
+            className="w-full min-h-[46px] px-4 py-2.5 text-[12.5px] font-medium text-zinc-200 hover:text-white hover:bg-white/[0.04] flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
           >
-            <RefreshCw className={`w-3 h-3 ${waveLoading ? 'animate-spin' : ''}`} />
-            <span>Обновить микс</span>
+            <RefreshCw className={`w-3.5 h-3.5 text-sky-400 ${waveLoading ? 'animate-spin' : ''}`} />
+            <span>Обновить поток</span>
           </button>
-        )}
-      </div>
-
-      <div className="space-y-1.5">
-        <p className="text-[10px] uppercase tracking-wider text-zinc-400">Настроение</p>
-        <div className="flex flex-wrap gap-1.5">
-          {moodOptions.map((mood) => {
-            const active = waveSettings.mood === mood;
-            return (
-              <button
-                key={mood}
-                type="button"
-                onClick={() => onUpdateWaveSettings({ ...waveSettings, mood })}
-                className={`px-2.5 py-1 rounded-lg text-[11px] transition-colors ${
-                  active
-                    ? 'bg-white text-zinc-950 font-medium'
-                    : 'bg-white/[0.07] text-zinc-300 hover:bg-white/[0.14]'
-                }`}
-              >
-                {mood}
-              </button>
-            );
-          })}
         </div>
-      </div>
-
-      <div className="space-y-1.5">
-        <p className="text-[10px] uppercase tracking-wider text-zinc-400">Характер</p>
-        <div className="grid grid-cols-3 gap-1.5">
-          {DISCOVERY_OPTIONS.map((opt) => {
-            const active = waveSettings.discovery === opt.id;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => onUpdateWaveSettings({ ...waveSettings, discovery: opt.id })}
-                className={`px-2 py-1.5 rounded-lg text-[11px] text-center transition-colors ${
-                  active
-                    ? 'bg-sky-400 text-zinc-950 font-medium'
-                    : 'bg-white/[0.07] text-zinc-300 hover:bg-white/[0.14]'
-                }`}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      <div className="space-y-1.5">
-        <p className="text-[10px] uppercase tracking-wider text-zinc-400">Жанр</p>
-        <div className="flex flex-wrap gap-1.5">
-          {genreOptions.map((genre) => {
-            const active = waveSettings.genreFocus === genre;
-            return (
-              <button
-                key={genre}
-                type="button"
-                onClick={() => onUpdateWaveSettings({ ...waveSettings, genreFocus: genre })}
-                className={`px-2.5 py-1 rounded-lg text-[11px] transition-colors ${
-                  active
-                    ? 'bg-white text-zinc-950 font-medium'
-                    : 'bg-white/[0.07] text-zinc-300 hover:bg-white/[0.14]'
-                }`}
-              >
-                {genre}
-              </button>
-            );
-          })}
-        </div>
-      </div>
+      )}
     </div>
   );
 }
@@ -312,23 +353,17 @@ export function WaveStage({
     };
   }, [volumeOpen, fxOpen, tuneOpen]);
 
-  const isWaveCustomized =
-    waveSettings.mood !== 'Все' ||
-    waveSettings.genreFocus !== 'Все' ||
-    waveSettings.discovery !== 'balanced';
+  const isWaveCustomized = waveSettings.discovery !== 'balanced';
 
   const waveCalibrated = likesCount >= requiredLikes;
   const remainingLikes = Math.max(0, requiredLikes - likesCount);
   const calibrationPct = Math.min(100, Math.round((likesCount / Math.max(1, requiredLikes)) * 100));
 
   const waveSubtitle = useMemo(() => {
-    const parts: string[] = [];
-    if (waveSettings.mood !== 'Все') parts.push(waveSettings.mood);
-    if (waveSettings.genreFocus !== 'Все') parts.push(waveSettings.genreFocus);
-    if (waveSettings.discovery === 'discovery') parts.push('Открытия');
-    if (waveSettings.discovery === 'familiar') parts.push('Знакомое');
-    return parts.join(' · ');
-  }, [waveSettings]);
+    if (waveSettings.discovery === 'discovery') return 'Новое';
+    if (waveSettings.discovery === 'familiar') return 'Знакомое';
+    return '';
+  }, [waveSettings.discovery]);
 
   const stepVolume = (delta: number) => {
     const next = Math.max(0, Math.min(1, Number((volume + delta).toFixed(2))));
@@ -747,25 +782,6 @@ export function WaveStage({
                   </div>
                 )}
 
-                <AnimatePresence>
-                  {mobileTuneOpen && (
-                    <motion.div
-                      initial={{ opacity: 0, height: 0 }}
-                      animate={{ opacity: 1, height: 'auto' }}
-                      exit={{ opacity: 0, height: 0 }}
-                      className="w-full max-w-sm overflow-hidden"
-                    >
-                      <div className="p-3.5 rounded-2xl bg-black/85 backdrop-blur-md border border-white/15">
-                        <WaveTunePanel
-                          waveSettings={waveSettings}
-                          onUpdateWaveSettings={onUpdateWaveSettings}
-                          onRefreshWave={onRefreshWave}
-                          waveLoading={waveLoading}
-                        />
-                      </div>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
               </div>
 
               <div className="pt-2 pb-1 shrink-0 flex flex-col items-center gap-2">
@@ -967,26 +983,6 @@ export function WaveStage({
                     <span>Кроссфейд</span>
                   </button>
                 </div>
-
-                <AnimatePresence>
-                  {mobileTuneOpen && (
-                    <motion.div
-                      initial={{ opacity: 0, height: 0 }}
-                      animate={{ opacity: 1, height: 'auto' }}
-                      exit={{ opacity: 0, height: 0 }}
-                      className="overflow-hidden"
-                    >
-                      <div className="p-3.5 rounded-2xl bg-black/85 backdrop-blur-md border border-white/15">
-                        <WaveTunePanel
-                          waveSettings={waveSettings}
-                          onUpdateWaveSettings={onUpdateWaveSettings}
-                          onRefreshWave={onRefreshWave}
-                          waveLoading={waveLoading}
-                        />
-                      </div>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
 
                 <AnimatePresence>
                   {mobileFxOpen && (
@@ -1472,17 +1468,18 @@ export function WaveStage({
                 <AnimatePresence>
                   {tuneOpen && (
                     <motion.div
-                      initial={{ opacity: 0, y: 8, scale: 0.96 }}
+                      initial={{ opacity: 0, y: 10, scale: 0.97 }}
                       animate={{ opacity: 1, y: 0, scale: 1 }}
-                      exit={{ opacity: 0, y: 6, scale: 0.96 }}
+                      exit={{ opacity: 0, y: 8, scale: 0.97 }}
                       transition={{ duration: 0.16 }}
-                      className="font-dela absolute bottom-full right-0 mb-3 z-30 w-80 p-4 rounded-2xl bg-black/95 border border-white/15 backdrop-blur-xl shadow-2xl"
+                      className="font-sans absolute bottom-full right-0 mb-3 z-30 w-[320px] overflow-hidden rounded-2xl bg-[#0a0a0d]/95 border border-white/10 backdrop-blur-2xl shadow-2xl"
                     >
                       <WaveTunePanel
                         waveSettings={waveSettings}
                         onUpdateWaveSettings={onUpdateWaveSettings}
                         onRefreshWave={onRefreshWave}
                         waveLoading={waveLoading}
+                        onClose={() => setTuneOpen(false)}
                       />
                     </motion.div>
                   )}
@@ -1513,6 +1510,37 @@ export function WaveStage({
           </div>
         </div>
       </div>
+
+      {/* Mobile Bottom Sheet Drawer for Wave Settings */}
+      <AnimatePresence>
+        {mobileTuneOpen && (
+          <div className="lg:hidden fixed inset-0 z-50 flex items-end justify-center">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setMobileTuneOpen(false)}
+              className="fixed inset-0 bg-black/75 backdrop-blur-sm"
+            />
+            <motion.div
+              initial={{ y: '100%' }}
+              animate={{ y: 0 }}
+              exit={{ y: '100%' }}
+              transition={{ type: 'spring', damping: 30, stiffness: 310 }}
+              className="font-sans relative z-10 w-full max-w-md rounded-t-2xl bg-[#0a0a0d] border-t border-white/10 pt-2.5 pb-6 shadow-2xl overflow-hidden"
+            >
+              <div className="w-9 h-1 rounded-full bg-white/20 mx-auto mb-1" />
+              <WaveTunePanel
+                waveSettings={waveSettings}
+                onUpdateWaveSettings={onUpdateWaveSettings}
+                onRefreshWave={onRefreshWave}
+                waveLoading={waveLoading}
+                onClose={() => setMobileTuneOpen(false)}
+              />
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

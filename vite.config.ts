@@ -17,7 +17,7 @@ export default defineConfig(() => {
           id: '/',
           name: 'Monq — музыкальный стриминг',
           short_name: 'Monq',
-          description: 'Музыкальный стриминг в Telegram: плейлисты, персональная волна и подписка Monq Plus за 199 ₽.',
+          description: 'Музыкальный стриминг в Telegram: плейлисты, персональная волна и подписка Monq Plus за 199 ★.',
           theme_color: '#000000',
           background_color: '#000000',
           display: 'standalone',

@@ -67,12 +67,10 @@ fi
 echo "Caddy: $(caddy version)"
 
 echo ""
-echo "[3/6] Настройка .env (домен, бот, промокод и Platega)..."
+echo "[3/6] Настройка .env (домен, бот и промокод)..."
 DOMAIN="$DEFAULT_DOMAIN"
 BOT_TOKEN_VAL=""
 PROMO_VAL=""
-PLATEGA_MERCHANT_VAL=""
-PLATEGA_SECRET_VAL=""
 
 if [ -f "$APP_DIR/.env" ]; then
   EXISTING_URL="$(grep -E '^BOT_SITE_URL=' "$APP_DIR/.env" | head -n1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" || true)"
@@ -83,8 +81,6 @@ if [ -f "$APP_DIR/.env" ]; then
   fi
   BOT_TOKEN_VAL="$(grep -E '^bottoken=' "$APP_DIR/.env" | head -n1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" || true)"
   PROMO_VAL="$(grep -E '^promo=' "$APP_DIR/.env" | head -n1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" || true)"
-  PLATEGA_MERCHANT_VAL="$(grep -E '^PLATEGA_MERCHANT_ID=' "$APP_DIR/.env" | head -n1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" || true)"
-  PLATEGA_SECRET_VAL="$(grep -E '^PLATEGA_SECRET=' "$APP_DIR/.env" | head -n1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" || true)"
 fi
 
 if [ -t 0 ] || [ -e /dev/tty ]; then
@@ -108,20 +104,6 @@ if [ -t 0 ] || [ -e /dev/tty ]; then
   else
     echo "Промокод уже найден в .env, оставляем его."
   fi
-
-  if [ -z "$PLATEGA_MERCHANT_VAL" ]; then
-    read -r -p "ID мерчанта Platega (X-MerchantId, или Enter чтобы пропустить): " INPUT_MERCHANT </dev/tty || true
-    PLATEGA_MERCHANT_VAL="${INPUT_MERCHANT:-}"
-  else
-    echo "PLATEGA_MERCHANT_ID уже найден в .env, оставляем его."
-  fi
-
-  if [ -z "$PLATEGA_SECRET_VAL" ]; then
-    read -r -p "Секретный ключ Platega (X-Secret, или Enter чтобы пропустить): " INPUT_SECRET </dev/tty || true
-    PLATEGA_SECRET_VAL="${INPUT_SECRET:-}"
-  else
-    echo "PLATEGA_SECRET уже найден в .env, оставляем его."
-  fi
 fi
 
 cat > "$APP_DIR/.env" <<EOF
@@ -131,8 +113,6 @@ BOT_SITE_URL=https://$DOMAIN
 APP_URL=https://$DOMAIN
 bottoken=$BOT_TOKEN_VAL
 promo=$PROMO_VAL
-PLATEGA_MERCHANT_ID=$PLATEGA_MERCHANT_VAL
-PLATEGA_SECRET=$PLATEGA_SECRET_VAL
 EOF
 chmod 600 "$APP_DIR/.env"
 echo "Файл $APP_DIR/.env сохранён."
@@ -173,7 +153,6 @@ if curl -sf http://127.0.0.1:3000/api/telegram/config >/dev/null; then
   echo "=============================================="
   echo "  ГОТОВО! Monq запущен и работает!"
   echo "  Адрес:   https://$DOMAIN"
-  echo "  Webhook: https://$DOMAIN/api/payment/platega/webhook"
   echo "  Полезные команды:"
   echo "    pm2 logs monq     - смотреть логи сервера"
   echo "    pm2 restart monq  - перезапустить сервер"

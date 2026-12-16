@@ -280,7 +280,7 @@ export function DuoWaveModal({
                   className="w-full min-h-[44px] py-3 px-4 rounded-xl bg-white/[0.07] hover:bg-white/[0.13] border border-white/15 text-xs sm:text-sm text-zinc-100 flex items-center justify-center gap-2 text-center transition-colors"
                 >
                   <Lock className="w-4 h-4 text-sky-400 shrink-0" />
-                  <span>Приглашения — с Monq Plus (199 ₽)</span>
+                  <span>Приглашения — с Monq Plus (199 ★)</span>
                 </button>
               )}
 

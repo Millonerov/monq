@@ -41,16 +41,7 @@ function getEnvCaseInsensitive(...candidates: string[]): string {
 
 const BOT_TOKEN = getEnvCaseInsensitive('bottoken', 'bot_token', 'BotToken', 'BOTTOKEN');
 const PROMO_SECRET = getEnvCaseInsensitive('promo', 'PROMO', 'promo_code', 'PROMO_CODE');
-const MONQ_PLUS_PRICE_RUB = 199;
-const MONQ_MAX_TX_RUB = 10000;
-const MONQ_SUPPORT_CONTACT = '@MonqHelper';
-const PLATEGA_TEST_CODE = 'Platega test';
-const PLATEGA_MERCHANT_ID = getEnvCaseInsensitive('PLATEGA_MERCHANT_ID', 'PLATEGA_MERCHANT');
-const PLATEGA_SECRET = getEnvCaseInsensitive('PLATEGA_SECRET', 'PLATEGA_API_KEY');
-const PLATEGA_API_BASE =
-  getEnvCaseInsensitive('PLATEGA_API_URL') || 'https://app.platega.io';
-const PLATEGA_CRYPTO_METHOD_ID =
-  Number(getEnvCaseInsensitive('PLATEGA_CRYPTO_METHOD_ID')) || 13;
+const MONQ_PLUS_PRICE_STARS = 199;
 
 function resolvePublicAppUrl(): string {
   const explicit = getEnvCaseInsensitive('BOT_SITE_URL', 'PUBLIC_SITE_URL', 'RENDER_EXTERNAL_URL');
@@ -1774,7 +1765,7 @@ app.post('/api/search-tracks', async (req, res) => {
         if (oldest) searchResultsCache.delete(oldest);
       }
       searchResultsCache.set(cacheKey, { items, cachedAt: Date.now() });
-      for (const top of items.slice(0, 2)) {
+      for (const top of items.slice(0, 3)) {
         if (top.id.startsWith('sc_')) {
           void warmScTrackId(top.id.slice(3));
         }
@@ -1788,35 +1779,65 @@ app.post('/api/search-tracks', async (req, res) => {
 });
 
 const WAVE_MOOD_QUERIES: Record<string, string[]> = {
-  'Ночной драйв': ['night drive synthwave', 'dark phonk', 'midnight trap'],
-  Фокус: ['lofi chill beats', 'ambient electronic', 'instrumental study'],
-  Энергия: ['phonk drift', 'hyperpop rage', 'electronic bass'],
-  Меланхолия: ['sad indie', 'cloud rap melancholy', 'post punk'],
-  Все: ['russian rap', 'electronic chill', 'phonk', 'indie'],
+  'Ночной драйв': ['night drive synthwave', 'dark phonk', 'midnight trap', 'witch house', 'darkwave electronic'],
+  Фокус: ['lofi chill beats', 'ambient electronic', 'instrumental study', 'chillstep', 'minimal ambient'],
+  Энергия: ['phonk drift', 'hyperpop rage', 'electronic bass', 'brazilian phonk', 'bass house'],
+  Меланхолия: ['sad indie', 'cloud rap melancholy', 'post punk', 'russian post punk', 'emotional rap'],
+  Все: ['russian rap', 'electronic chill', 'phonk', 'indie', 'synthwave', 'cloud rap', 'deep house'],
 };
 
 const WAVE_GENRE_QUERIES: Record<string, string[]> = {
-  Phonk: ['phonk', 'memphis phonk', 'drift phonk'],
-  'Hip-Hop': ['russian rap', 'underground hip hop', 'cloud rap'],
-  Electronic: ['electronic', 'wave electronic', 'idm'],
-  Synthwave: ['synthwave', 'retrowave', 'outrun'],
-  'Deep House': ['deep house', 'melodic house'],
-  'Lo-Fi': ['lofi hip hop', 'chillhop'],
-  Ambient: ['ambient', 'chillwave'],
-  Indie: ['indie', 'post punk', 'alt rock'],
+  Phonk: ['phonk', 'memphis phonk', 'drift phonk', 'russian phonk', 'dark phonk'],
+  'Hip-Hop': ['russian rap', 'underground hip hop', 'cloud rap', 'new wave rap', 'melodic trap'],
+  Electronic: ['electronic', 'wave electronic', 'idm', 'witch house', 'melodic techno'],
+  Synthwave: ['synthwave', 'retrowave', 'outrun', 'darksynth', 'nightcall synth'],
+  'Deep House': ['deep house', 'melodic house', 'vocal deep house', 'organic house'],
+  'Lo-Fi': ['lofi hip hop', 'chillhop', 'lofi beats', 'jazzy lofi'],
+  Ambient: ['ambient', 'chillwave', 'dark ambient', 'downtempo'],
+  Indie: ['indie', 'post punk', 'alt rock', 'russian indie', 'dream pop'],
 };
+
+function normalizeArtistBase(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/\b(feat\.?|ft\.?|featuring|with|prod\.?)\b.*$/i, '')
+    .split(/\s*(?:,|&|\/|\bx\b|\+)\s*/i)[0]
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeTitleBase(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/\([^)]*(slowed|sped\s*up|reverb|remix|edit|vip|live|acoustic|instrumental|clean|explicit|official|audio|prod\.?)[^)]*\)/gi, '')
+    .replace(/\[[^\]]*\]/g, '')
+    .replace(/\b(feat\.?|ft\.?|prod\.?)\b.*$/i, '')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function pickRandomSubset<T>(arr: T[], count: number): T[] {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy.slice(0, count);
+}
 
 async function fetchSoundCloudRelatedTracks(
   scTrackId: string,
-  limitCount = 24
+  limitCount = 30
 ): Promise<ResolvedTrackCandidate[]> {
   if (!/^\d{3,20}$/.test(scTrackId)) return [];
   const cid = await ensureSoundCloudClientId();
   if (!cid) return [];
   try {
     const resp = await fetch(
-      `https://api-v2.soundcloud.com/tracks/${encodeURIComponent(scTrackId)}/related?client_id=${encodeURIComponent(cid)}&limit=${Math.min(40, limitCount)}`,
-      { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(3200) }
+      `https://api-v2.soundcloud.com/tracks/${encodeURIComponent(scTrackId)}/related?client_id=${encodeURIComponent(cid)}&limit=${Math.min(50, limitCount)}`,
+      { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(3400) }
     );
     if (!resp.ok) return [];
     const data = (await resp.json()) as { collection?: ScApiTrackItem[] };
@@ -1834,7 +1855,7 @@ app.post('/api/wave', async (req, res) => {
       ? body.seedArtists
           .filter((s: unknown): s is string => typeof s === 'string' && s.trim().length >= 2)
           .map((s: string) => s.trim().slice(0, 80))
-          .slice(0, 6)
+          .slice(0, 8)
       : [];
     const seedGenres: string[] = Array.isArray(body.seedGenres)
       ? body.seedGenres
@@ -1846,7 +1867,13 @@ app.post('/api/wave', async (req, res) => {
       ? body.seedScIds
           .filter((s: unknown): s is string => typeof s === 'string' && /^\d{3,20}$/.test(s.trim()))
           .map((s: string) => s.trim())
-          .slice(0, 3)
+          .slice(0, 5)
+      : [];
+    const excludeArtistsInput: string[] = Array.isArray(body.excludeArtists)
+      ? body.excludeArtists
+          .filter((s: unknown): s is string => typeof s === 'string' && s.trim().length >= 2)
+          .map((s: string) => s.trim().slice(0, 80))
+          .slice(0, 40)
       : [];
     const genreFocus = typeof body.genreFocus === 'string' ? body.genreFocus.trim() : 'Все';
     const mood = typeof body.mood === 'string' ? body.mood.trim() : 'Все';
@@ -1869,43 +1896,58 @@ app.post('/api/wave', async (req, res) => {
     );
 
     const searchQueries: string[] = [];
-    for (const artist of seedArtists.slice(0, 4)) {
-      if (genreFocus !== 'Все') {
-        searchQueries.push(`${artist} ${genreFocus}`);
-      } else {
-        searchQueries.push(artist);
+
+    // 1. Familiar mode explicitly blends liked artists; discovery NEVER searches raw seed artists
+    if (discovery === 'familiar') {
+      for (const artist of pickRandomSubset(seedArtists, 2)) {
+        searchQueries.push(genreFocus !== 'Все' ? `${artist} ${genreFocus}` : artist);
       }
     }
+
+    // 2. Genre & Mood queries (rotated randomly so every mix refresh uncovers fresh scenes & authors)
     if (genreFocus !== 'Все') {
       const gq = WAVE_GENRE_QUERIES[genreFocus] || [genreFocus];
-      searchQueries.push(gq[0]);
-      if (mood !== 'Все') searchQueries.push(`${genreFocus} ${mood}`);
-    }
-    if (mood !== 'Все') {
-      const mq = WAVE_MOOD_QUERIES[mood] || [mood];
-      searchQueries.push(mq[0]);
-    }
-    if (searchQueries.length === 0) {
-      const topGenre = seedGenres[0];
-      if (topGenre && WAVE_GENRE_QUERIES[topGenre]) {
-        searchQueries.push(...WAVE_GENRE_QUERIES[topGenre].slice(0, 2));
-      } else {
-        const pool = WAVE_MOOD_QUERIES.Все;
-        searchQueries.push(pool[0], pool[1]);
+      searchQueries.push(...pickRandomSubset(gq, 2));
+      if (mood !== 'Все') {
+        const mq = WAVE_MOOD_QUERIES[mood] || [mood];
+        searchQueries.push(`${genreFocus} ${mq[0].split(' ')[0]}`);
+      }
+    } else if (seedGenres.length > 0) {
+      for (const g of pickRandomSubset(seedGenres, 2)) {
+        const gq = WAVE_GENRE_QUERIES[g];
+        if (gq && gq.length > 0) {
+          searchQueries.push(...pickRandomSubset(gq, 1));
+        }
       }
     }
 
-    const uniqueQueries = Array.from(new Set(searchQueries)).slice(0, 4);
+    if (mood !== 'Все') {
+      const mq = WAVE_MOOD_QUERIES[mood] || [mood];
+      searchQueries.push(...pickRandomSubset(mq, 2));
+    }
+
+    if (searchQueries.length < 3) {
+      const topGenre = seedGenres[0];
+      const fallbackPool =
+        topGenre && WAVE_GENRE_QUERIES[topGenre]
+          ? WAVE_GENRE_QUERIES[topGenre]
+          : WAVE_MOOD_QUERIES.Все;
+      searchQueries.push(...pickRandomSubset(fallbackPool, 3));
+    }
+
+    const uniqueQueries = Array.from(new Set(searchQueries)).slice(0, discovery === 'discovery' ? 4 : 4);
     const tasks: Array<Promise<{ source: 'related' | 'search'; items: ResolvedTrackCandidate[] }>> = [];
 
-    for (const scId of seedScIds.slice(0, 4)) {
+    // Related tracks from SoundCloud collaborative graph give similar vibe with OTHER artists
+    const relatedLimit = discovery === 'discovery' ? 5 : 4;
+    for (const scId of pickRandomSubset(seedScIds, relatedLimit)) {
       tasks.push(
-        fetchSoundCloudRelatedTracks(scId, 28).then((items) => ({ source: 'related', items }))
+        fetchSoundCloudRelatedTracks(scId, 35).then((items) => ({ source: 'related', items }))
       );
     }
     for (const q of uniqueQueries) {
       tasks.push(
-        searchSoundCloudTracks(q, 24).then((items) => ({ source: 'search', items }))
+        searchSoundCloudTracks(q, 28).then((items) => ({ source: 'search', items }))
       );
     }
 
@@ -1924,7 +1966,7 @@ app.post('/api/wave', async (req, res) => {
         clearTimeout(hardTimer);
         resolve();
       };
-      const hardTimer = setTimeout(finish, 2200);
+      const hardTimer = setTimeout(finish, 2600);
 
       if (tasks.length === 0) {
         finish();
@@ -1941,19 +1983,30 @@ app.post('/api/wave', async (req, res) => {
             resolvedCount++;
             if (resolvedCount >= tasks.length) {
               finish();
-            } else if (!settleGraceTimer && gatheredItemsCount >= 18 && resolvedCount >= Math.min(3, tasks.length)) {
+            } else if (!settleGraceTimer && gatheredItemsCount >= 30 && resolvedCount >= Math.min(4, tasks.length)) {
               const elapsed = Date.now() - startedAt;
-              settleGraceTimer = setTimeout(finish, elapsed >= 450 ? 120 : 450 - elapsed);
+              settleGraceTimer = setTimeout(finish, elapsed >= 550 ? 140 : 550 - elapsed);
             }
           });
       }
     });
 
-    const lowerSeedArtists = new Set(seedArtists.map((a) => a.toLowerCase()));
+    const seedArtistBases = new Set(
+      seedArtists.map((a) => normalizeArtistBase(a)).filter((a) => a.length >= 2)
+    );
+    const excludeArtistBases = new Set(
+      excludeArtistsInput.map((a) => normalizeArtistBase(a)).filter((a) => a.length >= 2)
+    );
+    if (discovery === 'discovery') {
+      seedArtistBases.forEach((a) => excludeArtistBases.add(a));
+    }
+
     const lowerSeedGenres = new Set(seedGenres.map((g) => g.toLowerCase()));
     const seenIds = new Set<string>();
     const seenKeys = new Set<string>();
-    const scored: Array<{ score: number; item: SearchTrackResponseItem }> = [];
+    const seenTitleBases = new Set<string>();
+    const scoredPrimary: Array<{ score: number; baseArtist: string; item: SearchTrackResponseItem }> = [];
+    const scoredFallback: Array<{ score: number; baseArtist: string; item: SearchTrackResponseItem }> = [];
 
     for (const entryValue of completedResults) {
       const isRelated = entryValue.source === 'related';
@@ -1967,26 +2020,45 @@ app.post('/api/wave', async (req, res) => {
         const dedupeKey = `${normArtist}::${normTitle}`;
         if (excludeKeySet.has(dedupeKey) || seenKeys.has(dedupeKey)) continue;
 
+        const baseArtist = normalizeArtistBase(cand.artist) || normArtist;
+        const baseTitle = normalizeTitleBase(cand.title) || normTitle;
+        const basePairKey = `${baseArtist}::${baseTitle}`;
+        if (seenTitleBases.has(basePairKey)) continue;
+
         seenIds.add(cand.id);
         seenKeys.add(dedupeKey);
+        seenTitleBases.add(basePairKey);
 
         const inferred = inferGenreFromTitle(`${cand.artist} ${cand.title}`);
         let score = 15;
 
-        const isKnownArtist =
-          lowerSeedArtists.has(normArtist) ||
-          seedArtists.some((a) => normArtist.includes(a.toLowerCase()) || normTitle.includes(a.toLowerCase()));
+        const isSeedArtist =
+          seedArtistBases.has(baseArtist) ||
+          Array.from(seedArtistBases).some(
+            (a) => a.length >= 3 && (baseArtist.includes(a) || normTitle.startsWith(`${a} `) || normTitle.includes(` ${a}`))
+          );
+        const isExcludedArtist =
+          excludeArtistBases.has(baseArtist) ||
+          Array.from(excludeArtistBases).some(
+            (a) => a.length >= 3 && (baseArtist.includes(a) || a.includes(baseArtist))
+          );
 
         if (discovery === 'familiar') {
-          score += isKnownArtist ? 75 : isRelated ? 32 : -5;
+          score += isSeedArtist ? 65 : isRelated ? 34 : 0;
         } else if (discovery === 'discovery') {
-          score += isKnownArtist ? -15 : isRelated ? 75 : 22;
+          if (isExcludedArtist || isSeedArtist) {
+            score -= 100;
+          } else {
+            score += isRelated ? 80 : 32;
+          }
         } else {
-          score += isRelated ? 65 : isKnownArtist ? 45 : 10;
+          // Balanced mode: favor related tracks by other artists, don't let known artists hijack queue
+          score += isRelated ? 72 : isSeedArtist ? -10 : 20;
+          if (isExcludedArtist) score -= 45;
         }
 
         if (genreFocus !== 'Все' && inferred.genre.toLowerCase() === genreFocus.toLowerCase()) {
-          score += 35;
+          score += 36;
         } else if (lowerSeedGenres.has(inferred.genre.toLowerCase())) {
           score += 24;
         }
@@ -1994,51 +2066,67 @@ app.post('/api/wave', async (req, res) => {
         if (mood !== 'Все' && inferred.mood === mood) {
           score += 28;
         }
-        if (cand.durationSec >= 60 && cand.durationSec <= 270) {
-          score += 20;
+        if (cand.durationSec >= 65 && cand.durationSec <= 275) {
+          score += 18;
         }
         if (cand.coverUrl) {
-          score += 10;
+          score += 8;
         }
-        // Subtle variety jitter so each wave refresh feels alive
-        score += Math.random() * 10;
+        score += Math.random() * 14;
 
-        scored.push({
-          score,
-          item: {
-            ...cand,
-            genre: inferred.genre,
-            mood: inferred.mood,
-            bpm: inferred.bpm,
-          },
-        });
+        const mappedItem: SearchTrackResponseItem = {
+          ...cand,
+          genre: inferred.genre,
+          mood: inferred.mood,
+          bpm: inferred.bpm,
+        };
+
+        if (discovery === 'discovery' && (isExcludedArtist || isSeedArtist)) {
+          scoredFallback.push({ score, baseArtist, item: mappedItem });
+        } else {
+          scoredPrimary.push({ score, baseArtist, item: mappedItem });
+        }
       }
     }
 
-    scored.sort((a, b) => b.score - a.score);
+    scoredPrimary.sort((a, b) => b.score - a.score);
+    scoredFallback.sort((a, b) => b.score - a.score);
 
-    // Interleave artists so no single artist plays more than twice per 10 tracks
+    const maxPerArtist = discovery === 'familiar' ? 2 : 1;
     const artistCount = new Map<string, number>();
     const waveItems: SearchTrackResponseItem[] = [];
-    const overflow: SearchTrackResponseItem[] = [];
+    const overflow: Array<{ baseArtist: string; item: SearchTrackResponseItem }> = [];
 
-    for (const { item } of scored) {
-      const aKey = item.artist.toLowerCase().trim();
-      const count = artistCount.get(aKey) || 0;
-      if (count < 2) {
-        artistCount.set(aKey, count + 1);
-        waveItems.push(item);
+    for (const entry of scoredPrimary) {
+      const count = artistCount.get(entry.baseArtist) || 0;
+      if (count < maxPerArtist) {
+        artistCount.set(entry.baseArtist, count + 1);
+        waveItems.push(entry.item);
       } else {
-        overflow.push(item);
+        overflow.push({ baseArtist: entry.baseArtist, item: entry.item });
       }
       if (waveItems.length >= 40) break;
     }
-    for (const item of overflow) {
-      if (waveItems.length >= 40) break;
-      waveItems.push(item);
+
+    // In discovery mode only supplement with overflow/fallback if pool is very thin (< 10)
+    if (waveItems.length < (discovery === 'discovery' ? 10 : 25)) {
+      for (const entry of overflow) {
+        if (waveItems.length >= 40) break;
+        const count = artistCount.get(entry.baseArtist) || 0;
+        if (count < 2) {
+          artistCount.set(entry.baseArtist, count + 1);
+          waveItems.push(entry.item);
+        }
+      }
+    }
+    if (waveItems.length < 6) {
+      for (const entry of scoredFallback) {
+        if (waveItems.length >= 20) break;
+        waveItems.push(entry.item);
+      }
     }
 
-    for (const top of waveItems.slice(0, 2)) {
+    for (const top of waveItems.slice(0, 4)) {
       if (top.id.startsWith('sc_')) {
         void warmScTrackId(top.id.slice(3));
       }
@@ -3014,36 +3102,50 @@ function createScHlsJob(
   };
 
   job.donePromise = (async (): Promise<{ buf: Buffer; mime: string } | null> => {
-    let nextIdx = 0;
-    const workerCount = Math.min(20, segmentUrls.length);
+    const fetchSegment = async (idx: number) => {
+      const segUrl = segmentUrls[idx];
+      let segBuf: Buffer | null = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const segResp = await fetch(segUrl, {
+          signal: AbortSignal.timeout(attempt === 0 ? 2500 : 3800),
+        }).catch(() => null);
+        if (segResp?.ok) {
+          const arr = await segResp.arrayBuffer().catch(() => null);
+          if (arr && arr.byteLength > 0) {
+            segBuf = Buffer.from(arr);
+            break;
+          }
+        }
+      }
+      if (segBuf) {
+        job.partBuffers[idx] = segBuf;
+      } else {
+        job.failedSegments.add(idx);
+      }
+      notifyListeners();
+    };
+
+    // Priority-fetch head segments first so playback starts immediately without competing with tail segments
+    const priorityCount = Math.min(segmentUrls.length, 2);
+    if (priorityCount > 0) {
+      await Promise.all(
+        Array.from({ length: priorityCount }, (_, i) => fetchSegment(i))
+      );
+    }
+
+    let nextIdx = priorityCount;
+    const workerCount = Math.min(16, Math.max(0, segmentUrls.length - priorityCount));
     const runWorker = async () => {
       while (true) {
         const idx = nextIdx++;
         if (idx >= segmentUrls.length) break;
-        const segUrl = segmentUrls[idx];
-        let segBuf: Buffer | null = null;
-        for (let attempt = 0; attempt < 2; attempt++) {
-          const segResp = await fetch(segUrl, {
-            signal: AbortSignal.timeout(attempt === 0 ? 4500 : 6000),
-          }).catch(() => null);
-          if (segResp?.ok) {
-            const arr = await segResp.arrayBuffer().catch(() => null);
-            if (arr && arr.byteLength > 0) {
-              segBuf = Buffer.from(arr);
-              break;
-            }
-          }
-        }
-        if (segBuf) {
-          job.partBuffers[idx] = segBuf;
-        } else {
-          job.failedSegments.add(idx);
-        }
-        notifyListeners();
+        await fetchSegment(idx);
       }
     };
 
-    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    if (workerCount > 0) {
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    }
     job.finished = true;
     notifyListeners();
 
@@ -3055,8 +3157,8 @@ function createScHlsJob(
       scId,
       fullBuf,
       mime,
-      24,
-      100 * 1024 * 1024
+      isVercel ? 24 : 36,
+      isVercel ? 100 * 1024 * 1024 : 150 * 1024 * 1024
     );
     return { buf: fullBuf, mime };
   })().finally(() => {
@@ -3084,13 +3186,13 @@ async function resolveScPlaybackDescriptor(scId: string): Promise<ScPlaybackDesc
   }
 
   const cachedHls = scHlsMetaCache.get(scId);
-  if (cachedHls && Date.now() - cachedHls.cachedAt < 3 * 60 * 1000) {
+  if (cachedHls && Date.now() - cachedHls.cachedAt < 10 * 60 * 1000) {
     const job = createScHlsJob(scId, cachedHls.segmentUrls, cachedHls.hasMap, cachedHls.mime);
     return { kind: 'hls_job', job };
   }
 
   const cachedProg = scProgressiveUrlCache.get(scId);
-  if (cachedProg && Date.now() - cachedProg.cachedAt < 3 * 60 * 1000) {
+  if (cachedProg && Date.now() - cachedProg.cachedAt < 10 * 60 * 1000) {
     return { kind: 'progressive', cdnUrl: cachedProg.cdnUrl };
   }
 
@@ -3249,7 +3351,14 @@ async function warmScTrackId(scId: string): Promise<void> {
           if (!up.ok) return;
           const buf = Buffer.from(await up.arrayBuffer());
           const mime = up.headers.get('content-type') || 'audio/mpeg';
-          setBoundedAudioCache(scAudioBufferCache, scId, buf, mime, 24, 100 * 1024 * 1024);
+          setBoundedAudioCache(
+            scAudioBufferCache,
+            scId,
+            buf,
+            mime,
+            isVercel ? 24 : 36,
+            isVercel ? 100 * 1024 * 1024 : 150 * 1024 * 1024
+          );
         } catch {
           clearConnectTimer();
         }
@@ -3419,6 +3528,9 @@ app.get('/api/stream-sc/:scId', async (req, res) => {
       }
 
       const shouldCache = !rangeHeader || /^bytes=0-$/i.test(rangeHeader);
+      if (!shouldCache && !getBoundedAudioCache(scAudioBufferCache, scId, 20 * 60 * 1000)) {
+        void warmScTrackId(scId);
+      }
       const chunks: Buffer[] = [];
       let totalCollected = 0;
       const reader = upResp.body.getReader();
@@ -3451,8 +3563,8 @@ app.get('/api/stream-sc/:scId', async (req, res) => {
           scId,
           Buffer.concat(chunks),
           contentType,
-          24,
-          100 * 1024 * 1024
+          isVercel ? 24 : 36,
+          isVercel ? 100 * 1024 * 1024 : 150 * 1024 * 1024
         );
       }
       return;
@@ -3755,39 +3867,35 @@ app.get('/api/stream-youtube/:videoId', async (req, res) => {
   }
 });
 
-// --- Platega RUB (СБП НСПК / Криптоплатежи) Invoices & Subscription Ledger ---
-type RubPaymentMethod = 'sbp' | 'crypto';
-
-interface RubInvoice {
+// --- Telegram Stars (199 XTR) Invoices & Subscription Ledger ---
+interface StarsInvoice {
   invoiceId: string;
   uid: string;
   telegramHandle: string;
   telegramId?: string;
   referredByUid?: string;
-  method: RubPaymentMethod;
-  amountRub: number;
-  currency: 'RUB';
-  paymentUrl?: string;
-  providerTxId?: string;
+  amountStars: number;
+  currency: 'XTR';
+  invoiceUrl: string;
   status: 'pending' | 'paid' | 'expired';
   txHash?: string;
   createdAt: number;
   expiresAt: number;
 }
 
-const rubInvoicesStorePath = path.resolve(uploadsDir, 'monq_rub_invoices.json');
-const rubInvoices = new Map<string, RubInvoice>();
+const starsInvoicesStorePath = path.resolve(uploadsDir, 'monq_stars_invoices.json');
+const starsInvoices = new Map<string, StarsInvoice>();
 const claimedTxHashes = new Set<string>();
 const tgUserChatIds = new Map<string, number>();
 
-function loadRubInvoicesStore() {
+function loadStarsInvoicesStore() {
   try {
     if (
-      rubInvoicesStorePath.startsWith(uploadsDir + path.sep) &&
-      fs.existsSync(rubInvoicesStorePath)
+      starsInvoicesStorePath.startsWith(uploadsDir + path.sep) &&
+      fs.existsSync(starsInvoicesStorePath)
     ) {
-      const parsed = JSON.parse(fs.readFileSync(rubInvoicesStorePath, 'utf-8')) as {
-        invoices?: RubInvoice[];
+      const parsed = JSON.parse(fs.readFileSync(starsInvoicesStorePath, 'utf-8')) as {
+        invoices?: StarsInvoice[];
         claimedTxHashes?: string[];
       };
       const cutoff = Date.now() - 72 * 60 * 60 * 1000;
@@ -3799,7 +3907,7 @@ function loadRubInvoicesStore() {
             typeof inv.uid === 'string' &&
             (inv.status === 'paid' || Number(inv.createdAt || 0) >= cutoff)
           ) {
-            rubInvoices.set(inv.invoiceId, inv);
+            starsInvoices.set(inv.invoiceId, inv);
             if (inv.txHash) claimedTxHashes.add(inv.txHash);
           }
         }
@@ -3817,12 +3925,12 @@ function loadRubInvoicesStore() {
   }
 }
 
-function saveRubInvoicesStore() {
+function saveStarsInvoicesStore() {
   try {
-    if (!rubInvoicesStorePath.startsWith(uploadsDir + path.sep)) return;
+    if (!starsInvoicesStorePath.startsWith(uploadsDir + path.sep)) return;
     const cutoff = Date.now() - 72 * 60 * 60 * 1000;
-    const invoicesToSave: RubInvoice[] = [];
-    for (const inv of rubInvoices.values()) {
+    const invoicesToSave: StarsInvoice[] = [];
+    for (const inv of starsInvoices.values()) {
       if (inv.status === 'paid' || inv.createdAt >= cutoff) {
         invoicesToSave.push(inv);
       }
@@ -3831,13 +3939,13 @@ function saveRubInvoicesStore() {
       invoices: invoicesToSave.slice(-500),
       claimedTxHashes: Array.from(claimedTxHashes).slice(-1000),
     };
-    fs.writeFileSync(rubInvoicesStorePath, JSON.stringify(payload), 'utf-8');
+    fs.writeFileSync(starsInvoicesStorePath, JSON.stringify(payload), 'utf-8');
   } catch {
     // Non-fatal
   }
 }
 
-loadRubInvoicesStore();
+loadStarsInvoicesStore();
 
 // --- Referral Bonus Ledger (+3 Days Monq Plus per Paid Invite) ---
 interface ReferralAccountRecord {
@@ -4367,14 +4475,14 @@ async function tgApiRequest<T = unknown>(
   }
 }
 
-async function notifyTelegramRubPaymentSuccess(invoice: RubInvoice) {
+async function notifyTelegramStarsPaymentSuccess(invoice: StarsInvoice) {
   if (!BOT_TOKEN || !invoice.telegramId) return;
   const senderChatId = tgUserChatIds.get(invoice.telegramId) || Number(invoice.telegramId);
   if (!Number.isFinite(senderChatId) || senderChatId <= 0) return;
 
   await tgApiRequest('sendMessage', {
     chat_id: senderChatId,
-    text: `Оплата ${invoice.amountRub} ₽ подтверждена!\n\nПодписка Monq Plus активирована для ${invoice.telegramHandle} на 30 дней.`,
+    text: `Оплата ${invoice.amountStars} ★ подтверждена!\n\nПодписка Monq Plus активирована для ${invoice.telegramHandle} на 30 дней.`,
     ...(PUBLIC_APP_URL.startsWith('https://')
       ? {
           reply_markup: {
@@ -4468,12 +4576,12 @@ async function grantReferralBonusDays(
   return existing;
 }
 
-async function markRubInvoicePaid(invoice: RubInvoice, txHash: string) {
+async function markStarsInvoicePaid(invoice: StarsInvoice, txHash: string) {
   if (claimedTxHashes.has(txHash) || invoice.status === 'paid') return;
   invoice.status = 'paid';
   invoice.txHash = txHash;
   claimedTxHashes.add(txHash);
-  saveRubInvoicesStore();
+  saveStarsInvoicesStore();
 
   const now = Date.now();
   const existingAcc = invoice.telegramId ? tgAccountsMap.get(String(invoice.telegramId)) : undefined;
@@ -4505,15 +4613,29 @@ async function markRubInvoicePaid(invoice: RubInvoice, txHash: string) {
   if (invoice.referredByUid) {
     await grantReferralBonusDays(invoice.referredByUid, invoice.uid, 3);
   }
-  await notifyTelegramRubPaymentSuccess(invoice);
+  await notifyTelegramStarsPaymentSuccess(invoice);
 }
 
 async function handleBotUpdate(update: {
+  pre_checkout_query?: {
+    id: string;
+    from: { id: number; username?: string; first_name?: string };
+    currency: string;
+    total_amount: number;
+    invoice_payload: string;
+  };
   message?: {
     message_id: number;
     from?: { id: number; username?: string; first_name?: string };
     chat: { id: number; type: string };
     text?: string;
+    successful_payment?: {
+      currency: string;
+      total_amount: number;
+      invoice_payload: string;
+      telegram_payment_charge_id?: string;
+      provider_payment_charge_id?: string;
+    };
   };
   inline_query?: {
     id: string;
@@ -4522,6 +4644,17 @@ async function handleBotUpdate(update: {
     offset?: string;
   };
 }) {
+  if (update.pre_checkout_query) {
+    const pcq = update.pre_checkout_query;
+    const validStars = pcq.currency === 'XTR' && Number(pcq.total_amount) >= MONQ_PLUS_PRICE_STARS;
+    await tgApiRequest('answerPreCheckoutQuery', {
+      pre_checkout_query_id: pcq.id,
+      ok: validStars,
+      ...(validStars ? {} : { error_message: 'Некорректная сумма или валюта счёта' }),
+    });
+    return;
+  }
+
   if (update.inline_query) {
     const iq = update.inline_query;
     const rawQ = (iq.query || '').trim();
@@ -4597,7 +4730,7 @@ async function handleBotUpdate(update: {
           thumbnail_url: serviceCover,
           title: 'Monq — музыка без цензуры в Telegram',
           description: '7 дней бесплатно, персональная волна и плейлисты',
-          caption: `🎧 <b>Monq Music</b> — слушай любимые треки прямо в Telegram!\nПервые 7 дней бесплатно, далее Monq Plus за ${MONQ_PLUS_PRICE_RUB} ₽ (СБП НСПК / крипто).`,
+          caption: `🎧 <b>Monq Music</b> — слушай любимые треки прямо в Telegram!\nПервые 7 дней бесплатно, далее Monq Plus за ${MONQ_PLUS_PRICE_STARS} ★ (Telegram Stars).`,
           parse_mode: 'HTML',
           reply_markup: {
             inline_keyboard: [[{ text: '🎧 Открыть Monq', url: serviceLink }]],
@@ -4620,6 +4753,38 @@ async function handleBotUpdate(update: {
     });
   }
 
+  if (msg.successful_payment) {
+    const sp = msg.successful_payment;
+    if (sp.currency === 'XTR' && Number(sp.total_amount) >= MONQ_PLUS_PRICE_STARS) {
+      const payloadId = String(sp.invoice_payload || '').trim();
+      const chargeId = String(sp.telegram_payment_charge_id || `stars_${Date.now()}`).trim();
+      const txHash = `stars_${chargeId.slice(0, 96)}`;
+      let invoice = payloadId ? starsInvoices.get(payloadId) : undefined;
+      if (!invoice && msg.from?.id) {
+        const tgUid = `tg_${msg.from.id}`;
+        const acc = tgAccountsMap.get(String(msg.from.id));
+        const synthId = payloadId || `inv_${Date.now().toString(36)}`;
+        invoice = {
+          invoiceId: synthId,
+          uid: acc?.linkedUid || tgUid,
+          telegramHandle: msg.from.username ? `@${msg.from.username}` : `@tg_${msg.from.id}`,
+          telegramId: String(msg.from.id),
+          amountStars: MONQ_PLUS_PRICE_STARS,
+          currency: 'XTR',
+          invoiceUrl: '',
+          status: 'pending',
+          createdAt: Date.now(),
+          expiresAt: Date.now() + 60 * 60 * 1000,
+        };
+        starsInvoices.set(synthId, invoice);
+      }
+      if (invoice) {
+        await markStarsInvoicePaid(invoice, txHash);
+      }
+    }
+    return;
+  }
+
   const text = (msg.text || '').trim();
   if (!text) return;
 
@@ -4627,17 +4792,7 @@ async function handleBotUpdate(update: {
   const openAppButtons = PUBLIC_APP_URL.startsWith('https://')
     ? [
         [{ text: '🎧 Открыть Monq', web_app: { url: PUBLIC_APP_URL } }],
-        [
-          { text: `Monq Plus · ${MONQ_PLUS_PRICE_RUB} ₽`, web_app: { url: `${PUBLIC_APP_URL}/?plus=1` } },
-        ],
-        [
-          { text: '💳 Тарифы', web_app: { url: `${PUBLIC_APP_URL}/tariffs` } },
-          { text: '🛟 Поддержка', web_app: { url: `${PUBLIC_APP_URL}/support` } },
-        ],
-        [
-          { text: '📄 Соглашение', web_app: { url: `${PUBLIC_APP_URL}/terms` } },
-          { text: '🔒 Конфиденциальность', web_app: { url: `${PUBLIC_APP_URL}/privacy` } },
-        ],
+        [{ text: `Monq Plus · ${MONQ_PLUS_PRICE_STARS} ★`, web_app: { url: `${PUBLIC_APP_URL}/?plus=1` } }],
       ]
     : [];
 
@@ -4697,7 +4852,7 @@ async function handleBotUpdate(update: {
           chat_id: msg.chat.id,
           text:
             `Привет, ${firstName}! Вас пригласили в Monq — слушайте музыку без цензуры!\n\n` +
-            `Первые 7 дней со дня входа — бесплатно, далее Monq Plus за ${MONQ_PLUS_PRICE_RUB} ₽. При оплате подписки ваш друг получит +3 дня бонуса.`,
+            `Первые 7 дней со дня входа — бесплатно, далее Monq Plus за ${MONQ_PLUS_PRICE_STARS} ★ (Telegram Stars). При оплате подписки ваш друг получит +3 дня бонуса.`,
           reply_markup: {
             inline_keyboard: [
               [{ text: 'Открыть Monq', web_app: { url: `${PUBLIC_APP_URL}/?ref=${encodeURIComponent(refUid)}` } }],
@@ -4739,76 +4894,47 @@ async function handleBotUpdate(update: {
       text:
         `Привет, ${firstName}! Добро пожаловать в Monq — слушай свои любимые треки без цензуры!\n\n` +
         `• Пробный период: 7 дней бесплатно (без автосписаний)\n` +
-        `• Подписка Monq Plus (30 дней): ${MONQ_PLUS_PRICE_RUB} ₽ (СБП НСПК / криптоплатежи)\n` +
-        `• Поддержка: ${MONQ_SUPPORT_CONTACT} (и тикеты на сайте)\n` +
-        `Код проверки: ${PLATEGA_TEST_CODE}`,
+        `• Подписка Monq Plus (30 дней): ${MONQ_PLUS_PRICE_STARS} ★ (Telegram Stars)`,
       ...(openAppButtons.length > 0 ? { reply_markup: { inline_keyboard: openAppButtons } } : {}),
     });
     return;
   }
 
   if (cmd === '/plus' || cmd === '/pay') {
-    await tgApiRequest('sendMessage', {
+    const invId = `inv_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    if (msg.from?.id) {
+      const acc = tgAccountsMap.get(String(msg.from.id));
+      starsInvoices.set(invId, {
+        invoiceId: invId,
+        uid: acc?.linkedUid || `tg_${msg.from.id}`,
+        telegramHandle: msg.from.username ? `@${msg.from.username}` : `@tg_${msg.from.id}`,
+        telegramId: String(msg.from.id),
+        amountStars: MONQ_PLUS_PRICE_STARS,
+        currency: 'XTR',
+        invoiceUrl: '',
+        status: 'pending',
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 60 * 60 * 1000,
+      });
+      saveStarsInvoicesStore();
+    }
+    const sentInv = await tgApiRequest('sendInvoice', {
       chat_id: msg.chat.id,
-      text:
-        `Подписка Monq Plus — ${MONQ_PLUS_PRICE_RUB} ₽ за 30 дней.\n\n` +
-        `Доступна прямая оплата в рублях через СБП НСПК или криптоплатёж без автосписаний.\n` +
-        `Откройте приложение кнопкой «Monq Plus · ${MONQ_PLUS_PRICE_RUB} ₽» ниже, чтобы перейти к оплате.`,
-      ...(openAppButtons.length > 0 ? { reply_markup: { inline_keyboard: openAppButtons } } : {}),
+      title: 'Monq Plus · 30 дней',
+      description: 'Безлимитный доступ к музыке, «Слушать вдвоём» и синхронизации плейлистов на 30 дней',
+      payload: invId,
+      provider_token: '',
+      currency: 'XTR',
+      prices: [{ label: 'Monq Plus (30 дней)', amount: MONQ_PLUS_PRICE_STARS }],
     });
+    if (!sentInv) {
+      await tgApiRequest('sendMessage', {
+        chat_id: msg.chat.id,
+        text: `Подписка Monq Plus — ${MONQ_PLUS_PRICE_STARS} ★ (Telegram Stars) за 30 дней без автосписаний.\n\nОткройте приложение ниже, чтобы оплатить.`,
+        ...(openAppButtons.length > 0 ? { reply_markup: { inline_keyboard: openAppButtons } } : {}),
+      });
+    }
     return;
-  }
-
-  if (cmd === '/tariffs') {
-    await tgApiRequest('sendMessage', {
-      chat_id: msg.chat.id,
-      text:
-        `Тарифы Monq (${PLATEGA_TEST_CODE}):\n\n` +
-        `• Пробный доступ: 0 ₽ (7 дней)\n` +
-        `• Подписка Monq Plus (30 дней): ${MONQ_PLUS_PRICE_RUB} ₽ (СБП НСПК / криптоплатежи)`,
-      ...(openAppButtons.length > 0 ? { reply_markup: { inline_keyboard: openAppButtons } } : {}),
-    });
-    return;
-  }
-
-  if (cmd === '/privacy') {
-    await tgApiRequest('sendMessage', {
-      chat_id: msg.chat.id,
-      text:
-        `Политика конфиденциальности Monq (редакция от 14.12.2026):\n\n` +
-        `1. Какие данные собираем: Telegram ID, @username, имя, аватар, избранные треки, плейлисты и обращения в поддержку, а также ID, сумму и статус платежей.\n` +
-        `2. Платёжные данные: реквизиты СБП, карт и криптокошельков обрабатываются только на стороне платёжного шлюза и не хранятся на серверах Monq.\n` +
-        `3. Передача и права: данные не продаются третьим лицам и используются только для работы сервиса и оплаты. Запросить удаление или уточнение данных: ${MONQ_SUPPORT_CONTACT}.\n\n` +
-        `Полный текст документа: ${PUBLIC_APP_URL}/privacy (${PLATEGA_TEST_CODE})`,
-      ...(openAppButtons.length > 0 ? { reply_markup: { inline_keyboard: openAppButtons } } : {}),
-    });
-    return;
-  }
-
-  if (cmd === '/terms') {
-    await tgApiRequest('sendMessage', {
-      chat_id: msg.chat.id,
-      text:
-        `Пользовательское соглашение Monq (редакция от 14.12.2026):\n\n` +
-        `• Сервис предоставляет доступ к стримингу музыки и плейлистам (7 дней бесплатно, далее Monq Plus — ${MONQ_PLUS_PRICE_RUB} ₽ / 30 дней без автосписаний).\n` +
-        `• Оплата в рублях через СБП НСПК или криптоплатежи.\n` +
-        `• Возврат при ошибке и поддержка: ${MONQ_SUPPORT_CONTACT} (${PLATEGA_TEST_CODE}).\n\n` +
-        `Полный текст: ${PUBLIC_APP_URL}/terms`,
-      ...(openAppButtons.length > 0 ? { reply_markup: { inline_keyboard: openAppButtons } } : {}),
-    });
-    return;
-  }
-
-  if (cmd === '/support') {
-    await tgApiRequest('sendMessage', {
-      chat_id: msg.chat.id,
-      text:
-        `Поддержка Monq (${PLATEGA_TEST_CODE}):\n\n` +
-        `• Telegram поддержки: ${MONQ_SUPPORT_CONTACT}\n` +
-        `• Тикет-система на сайте: ${PUBLIC_APP_URL}/support\n\n` +
-        `Отвечаем напрямую в Telegram или по контакту из тикета в течение 24 часов.`,
-      ...(openAppButtons.length > 0 ? { reply_markup: { inline_keyboard: openAppButtons } } : {}),
-    });
   }
 }
 
@@ -4831,11 +4957,7 @@ async function initTelegramBot() {
     await tgApiRequest('setMyCommands', {
       commands: [
         { command: 'start', description: 'Открыть музыкальный плеер Monq' },
-        { command: 'tariffs', description: 'Актуальные тарифы и цены' },
-        { command: 'support', description: 'Служба поддержки и тикеты' },
-        { command: 'terms', description: 'Пользовательское соглашение' },
-        { command: 'privacy', description: 'Политика конфиденциальности' },
-        { command: 'plus', description: `Оформить Monq Plus (${MONQ_PLUS_PRICE_RUB} ₽)` },
+        { command: 'plus', description: `Оформить Monq Plus (${MONQ_PLUS_PRICE_STARS} ★)` },
       ],
     });
 
@@ -4859,7 +4981,7 @@ async function initTelegramBot() {
       const webhookSet = await tgApiRequest<boolean>('setWebhook', {
         url: webhookUrl,
         secret_token: TELEGRAM_WEBHOOK_SECRET,
-        allowed_updates: ['message', 'inline_query'],
+        allowed_updates: ['message', 'inline_query', 'pre_checkout_query'],
         drop_pending_updates: false,
       });
       if (webhookSet) {
@@ -4877,7 +4999,7 @@ async function initTelegramBot() {
         try {
           const updates = await tgApiRequest<Array<{ update_id: number } & Record<string, unknown>>>(
             'getUpdates',
-            { offset, timeout: 25, allowed_updates: ['message', 'inline_query'] }
+            { offset, timeout: 25, allowed_updates: ['message', 'inline_query', 'pre_checkout_query'] }
           );
           if (Array.isArray(updates)) {
             for (const upd of updates) {
@@ -4974,8 +5096,8 @@ app.get('/api/telegram/config', async (_req, res) => {
     supportsInline: botSupportsInline,
     miniAppUrl: `https://t.me/${effectiveBotUsername}?startapp=monq`,
     siteUrl: PUBLIC_APP_URL,
-    currency: 'RUB',
-    subscriptionPriceRub: MONQ_PLUS_PRICE_RUB,
+    currency: 'XTR',
+    subscriptionPriceStars: MONQ_PLUS_PRICE_STARS,
   });
 });
 
@@ -5093,7 +5215,7 @@ app.post('/api/share/send-card', async (req, res) => {
   const sent = await tgApiRequest('sendPhoto', {
     chat_id: chatId,
     photo,
-    caption: `🎧 <b>Monq Music</b> — музыка без цензуры прямо в Telegram!\nПервые 7 дней бесплатно, дальше Monq Plus за ${MONQ_PLUS_PRICE_RUB} ₽.`,
+    caption: `🎧 <b>Monq Music</b> — музыка без цензуры прямо в Telegram!\nПервые 7 дней бесплатно, дальше Monq Plus за ${MONQ_PLUS_PRICE_STARS} ★ (Telegram Stars).`,
     parse_mode: 'HTML',
     reply_markup: {
       inline_keyboard: [[{ text: '🎧 Открыть Monq', url: deepLink }]],
@@ -5343,27 +5465,7 @@ app.post('/api/promo/verify-receipt', (req, res) => {
   res.json({ valid: true, lifetime: true });
 });
 
-function verifyPlategaSecretHeader(req: express.Request): boolean {
-  if (!PLATEGA_MERCHANT_ID || !PLATEGA_SECRET) return false;
-  const incomingMerchant = String(
-    req.headers['x-merchantid'] || req.headers['x-merchant-id'] || ''
-  ).trim();
-  const incomingSecret = String(req.headers['x-secret'] || '').trim();
-  if (!incomingMerchant || !incomingSecret) return false;
-
-  const merchantA = Buffer.from(incomingMerchant);
-  const merchantB = Buffer.from(PLATEGA_MERCHANT_ID);
-  const secretA = Buffer.from(incomingSecret);
-  const secretB = Buffer.from(PLATEGA_SECRET);
-  return (
-    merchantA.length === merchantB.length &&
-    crypto.timingSafeEqual(merchantA, merchantB) &&
-    secretA.length === secretB.length &&
-    crypto.timingSafeEqual(secretA, secretB)
-  );
-}
-
-app.post('/api/payment/rub/create', async (req, res) => {
+app.post('/api/payment/stars/create-invoice', async (req, res) => {
   const uid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
   const telegramHandle =
     typeof req.body?.telegramHandle === 'string'
@@ -5371,10 +5473,6 @@ app.post('/api/payment/rub/create', async (req, res) => {
       : '@monq_user';
   const telegramId =
     typeof req.body?.telegramId === 'string' ? req.body.telegramId.trim().slice(0, 64) : undefined;
-  const method: RubPaymentMethod = req.body?.method === 'crypto' ? 'crypto' : 'sbp';
-  const rawAmount =
-    req.body?.amountRub !== undefined ? Number(req.body.amountRub) : MONQ_PLUS_PRICE_RUB;
-  const amountRub = Math.round(rawAmount);
   const rawReferredBy =
     typeof req.body?.referredByUid === 'string' ? req.body.referredByUid.trim() : '';
   const referredByUid =
@@ -5388,38 +5486,31 @@ app.post('/api/payment/rub/create', async (req, res) => {
     res.status(400).json({ error: 'Сначала авторизуйтесь в аккаунте Monq' });
     return;
   }
-  if (!Number.isFinite(amountRub) || amountRub < 10 || amountRub > MONQ_MAX_TX_RUB) {
-    res.status(400).json({ error: 'Указана недопустимая сумма платежа в рублях' });
-    return;
-  }
 
-  if (!PLATEGA_MERCHANT_ID || !PLATEGA_SECRET) {
+  if (!BOT_TOKEN) {
     res.status(503).json({
-      error: `Онлайн-оплата в рублях подключается после проверки кассы Platega (${PLATEGA_TEST_CODE}). По вопросам доступа напишите в поддержку ${MONQ_SUPPORT_CONTACT}.`,
+      error: 'Telegram бот не настроен на сервере (отсутствует bottoken)',
     });
     return;
   }
 
   const now = Date.now();
-  for (const existing of rubInvoices.values()) {
+  for (const existing of starsInvoices.values()) {
     if (
       existing.uid === uid &&
-      existing.method === method &&
-      existing.amountRub === amountRub &&
       existing.status === 'pending' &&
-      existing.paymentUrl &&
+      existing.invoiceUrl &&
       existing.expiresAt > now + 60_000
     ) {
       if (referredByUid && !existing.referredByUid) {
         existing.referredByUid = referredByUid;
-        saveRubInvoicesStore();
+        saveStarsInvoicesStore();
       }
       res.json({
         invoiceId: existing.invoiceId,
-        paymentUrl: existing.paymentUrl,
-        amountRub: existing.amountRub,
-        currency: 'RUB',
-        method: existing.method,
+        invoiceUrl: existing.invoiceUrl,
+        amountStars: existing.amountStars,
+        currency: 'XTR',
         status: existing.status,
         expiresAt: existing.expiresAt,
       });
@@ -5428,182 +5519,66 @@ app.post('/api/payment/rub/create', async (req, res) => {
   }
 
   const rand = crypto.randomBytes(3).toString('hex');
-  const invoiceId = `rub_${now.toString(36)}_${rand}`;
-  const paymentMethodCode = method === 'crypto' ? PLATEGA_CRYPTO_METHOD_ID : 2;
-  const baseApi = PLATEGA_API_BASE.replace(/\/+$/, '');
+  const invoiceId = `inv_${now.toString(36)}_${rand}`;
 
-  let paymentUrl = '';
-  let providerTxId = '';
-  try {
-    const resp = await fetch(`${baseApi}/transaction/process`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-MerchantId': PLATEGA_MERCHANT_ID,
-        'X-Secret': PLATEGA_SECRET,
-      },
-      body: JSON.stringify({
-        paymentMethod: paymentMethodCode,
-        paymentDetails: {
-          amount: amountRub,
-          currency: 'RUB',
-        },
-        description: `Подписка Monq Plus · 30 дней (${invoiceId})`,
-        return: `${PUBLIC_APP_URL}/?plus=1`,
-        failedUrl: `${PUBLIC_APP_URL}/?plus=1`,
-        payload: invoiceId,
-      }),
-      signal: AbortSignal.timeout(12_000),
-    });
-    const data = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
-    if (!resp.ok || !data) {
-      res.status(502).json({
-        error: `Платёжный шлюз временно недоступен. Попробуйте позже или напишите в ${MONQ_SUPPORT_CONTACT}.`,
-      });
-      return;
-    }
-    paymentUrl = String(data.redirect || data.url || data.paymentUrl || '');
-    providerTxId = String(data.transactionId || data.id || '');
-    if (!paymentUrl.startsWith('http')) {
-      res.status(502).json({
-        error: `Провайдер не вернул ссылку на оплату. Обратитесь в поддержку ${MONQ_SUPPORT_CONTACT}.`,
-      });
-      return;
-    }
-  } catch {
+  const invoiceUrl = await tgApiRequest<string>('createInvoiceLink', {
+    title: 'Monq Plus · 30 дней',
+    description: 'Безлимитный доступ к музыке, «Слушать вдвоём» и синхронизации плейлистов на 30 дней',
+    payload: invoiceId,
+    provider_token: '',
+    currency: 'XTR',
+    prices: [{ label: 'Monq Plus (30 дней)', amount: MONQ_PLUS_PRICE_STARS }],
+  });
+
+  if (!invoiceUrl || !invoiceUrl.startsWith('http')) {
     res.status(502).json({
-      error: `Не удалось связаться с платёжным провайдером. Попробуйте снова или напишите в ${MONQ_SUPPORT_CONTACT}.`,
+      error: 'Не удалось создать счёт Telegram Stars. Попробуйте ещё раз.',
     });
     return;
   }
 
-  if (rubInvoices.size > 500) {
-    const oldest = rubInvoices.keys().next().value;
-    if (oldest) rubInvoices.delete(oldest);
+  if (starsInvoices.size > 500) {
+    const oldest = starsInvoices.keys().next().value;
+    if (oldest) starsInvoices.delete(oldest);
   }
 
-  const invoice: RubInvoice = {
+  const invoice: StarsInvoice = {
     invoiceId,
     uid,
     telegramHandle: telegramHandle || '@monq_user',
     ...(telegramId ? { telegramId } : {}),
     ...(referredByUid ? { referredByUid } : {}),
-    method,
-    amountRub,
-    currency: 'RUB',
-    paymentUrl,
-    ...(providerTxId ? { providerTxId } : {}),
+    amountStars: MONQ_PLUS_PRICE_STARS,
+    currency: 'XTR',
+    invoiceUrl,
     status: 'pending',
     createdAt: now,
-    expiresAt: now + 30 * 60 * 1000,
+    expiresAt: now + 60 * 60 * 1000,
   };
-  rubInvoices.set(invoice.invoiceId, invoice);
-  saveRubInvoicesStore();
+  starsInvoices.set(invoice.invoiceId, invoice);
+  saveStarsInvoicesStore();
 
   res.json({
     invoiceId: invoice.invoiceId,
-    paymentUrl: invoice.paymentUrl,
-    amountRub: invoice.amountRub,
-    currency: 'RUB',
-    method: invoice.method,
+    invoiceUrl: invoice.invoiceUrl,
+    amountStars: invoice.amountStars,
+    currency: 'XTR',
     status: invoice.status,
     expiresAt: invoice.expiresAt,
   });
 });
 
-app.post('/api/payment/platega/webhook', async (req, res) => {
-  const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
-  const status = String(body.status || '').toUpperCase();
-  const payloadId = String(body.payload || '').trim();
-  const providerId = String(body.id || body.transactionId || '').trim();
-
-  let authorized = verifyPlategaSecretHeader(req);
-  let verifiedStatus = status;
-
-  if (!authorized && providerId && PLATEGA_MERCHANT_ID && PLATEGA_SECRET) {
-    try {
-      const baseApi = PLATEGA_API_BASE.replace(/\/+$/, '');
-      const checkResp = await fetch(`${baseApi}/transaction/${encodeURIComponent(providerId)}`, {
-        headers: {
-          'X-MerchantId': PLATEGA_MERCHANT_ID,
-          'X-Secret': PLATEGA_SECRET,
-        },
-        signal: AbortSignal.timeout(5000),
-      });
-      if (checkResp.ok) {
-        const checkJson = (await checkResp.json().catch(() => null)) as Record<string, unknown> | null;
-        const remoteStatus = String(checkJson?.status || '').toUpperCase();
-        if (remoteStatus === 'CONFIRMED' || remoteStatus === 'PAID' || remoteStatus === 'SUCCEEDED') {
-          authorized = true;
-          verifiedStatus = remoteStatus;
-        }
-      }
-    } catch {
-      // Ignore transient network errors
-    }
-  }
-
-  if (!authorized) {
-    res.status(401).json({ ok: false });
-    return;
-  }
-
-  let invoice = payloadId ? rubInvoices.get(payloadId) : undefined;
-  if (!invoice && providerId) {
-    for (const candidate of rubInvoices.values()) {
-      if (candidate.providerTxId === providerId) {
-        invoice = candidate;
-        break;
-      }
-    }
-  }
-
-  if (invoice && (verifiedStatus === 'CONFIRMED' || verifiedStatus === 'PAID' || verifiedStatus === 'SUCCEEDED')) {
-    const txHash = `platega_${providerId || invoice.invoiceId}`;
-    await markRubInvoicePaid(invoice, txHash);
-  }
-
-  res.json({ ok: true });
-});
-
-app.get('/api/payment/rub/check/:invoiceId', async (req, res) => {
+app.get('/api/payment/stars/check/:invoiceId', (req, res) => {
   const invoiceId = String(req.params.invoiceId || '');
-  if (!/^(rub|inv)_[a-zA-Z0-9_]{6,48}$/.test(invoiceId)) {
+  if (!/^inv_[a-zA-Z0-9_]{6,48}$/.test(invoiceId)) {
     res.status(400).json({ error: 'Некорректный ID счёта' });
     return;
   }
 
-  const invoice = rubInvoices.get(invoiceId);
+  const invoice = starsInvoices.get(invoiceId);
   if (!invoice) {
     res.status(404).json({ error: 'Счёт не найден или устарел' });
     return;
-  }
-
-  if (
-    invoice.status === 'pending' &&
-    invoice.providerTxId &&
-    PLATEGA_MERCHANT_ID &&
-    PLATEGA_SECRET
-  ) {
-    try {
-      const baseApi = PLATEGA_API_BASE.replace(/\/+$/, '');
-      const statusResp = await fetch(`${baseApi}/transaction/${encodeURIComponent(invoice.providerTxId)}`, {
-        headers: {
-          'X-MerchantId': PLATEGA_MERCHANT_ID,
-          'X-Secret': PLATEGA_SECRET,
-        },
-        signal: AbortSignal.timeout(5000),
-      });
-      if (statusResp.ok) {
-        const statusJson = (await statusResp.json().catch(() => null)) as Record<string, unknown> | null;
-        const remoteStatus = String(statusJson?.status || '').toUpperCase();
-        if (remoteStatus === 'CONFIRMED' || remoteStatus === 'PAID' || remoteStatus === 'SUCCEEDED') {
-          await markRubInvoicePaid(invoice, `platega_${invoice.providerTxId}`);
-        }
-      }
-    } catch {
-      // Non-fatal; webhook or next poll handles it
-    }
   }
 
   if (invoice.status === 'paid' && invoice.txHash) {
@@ -5617,8 +5592,8 @@ app.get('/api/payment/rub/check/:invoiceId', async (req, res) => {
       paid: true,
       txHash: invoice.txHash,
       signature,
-      amountRub: invoice.amountRub,
-      currency: 'RUB',
+      amountStars: invoice.amountStars,
+      currency: 'XTR',
     });
     return;
   }
@@ -5626,7 +5601,7 @@ app.get('/api/payment/rub/check/:invoiceId', async (req, res) => {
   if (Date.now() > invoice.expiresAt) {
     if (invoice.status !== 'expired') {
       invoice.status = 'expired';
-      saveRubInvoicesStore();
+      saveStarsInvoicesStore();
     }
     res.json({ invoiceId: invoice.invoiceId, status: 'expired', paid: false });
     return;
@@ -5636,92 +5611,10 @@ app.get('/api/payment/rub/check/:invoiceId', async (req, res) => {
     invoiceId: invoice.invoiceId,
     status: invoice.status,
     paid: false,
-    amountRub: invoice.amountRub,
-    currency: 'RUB',
+    amountStars: invoice.amountStars,
+    currency: 'XTR',
     expiresAt: invoice.expiresAt,
   });
-});
-
-interface SupportTicketRecord {
-  id: string;
-  uid: string;
-  contact: string;
-  subject: string;
-  message: string;
-  status: 'open' | 'answered' | 'closed';
-  createdAt: number;
-}
-
-const supportTicketsFilePath = path.join(uploadsDir, 'monq_support_tickets.json');
-function loadSupportTickets(): SupportTicketRecord[] {
-  try {
-    if (fs.existsSync(supportTicketsFilePath)) {
-      const parsed = JSON.parse(fs.readFileSync(supportTicketsFilePath, 'utf8'));
-      if (Array.isArray(parsed)) return parsed;
-    }
-  } catch {
-    // ignore corrupted read
-  }
-  return [];
-}
-const supportTicketsList: SupportTicketRecord[] = loadSupportTickets();
-function saveSupportTickets() {
-  try {
-    fs.writeFileSync(supportTicketsFilePath, JSON.stringify(supportTicketsList.slice(0, 500), null, 2), 'utf8');
-  } catch {
-    // non-fatal
-  }
-}
-
-app.get('/api/payment/limits', (_req, res) => {
-  res.json({
-    plusPriceRub: MONQ_PLUS_PRICE_RUB,
-    maxSingleTxRub: MONQ_MAX_TX_RUB,
-    minSingleTxRub: 10,
-    currency: 'RUB',
-    supportContact: MONQ_SUPPORT_CONTACT,
-    verificationCode: PLATEGA_TEST_CODE,
-  });
-});
-
-app.get('/api/support/tickets', (req, res) => {
-  const uid = typeof req.query.uid === 'string' ? req.query.uid.trim() : '';
-  if (!uid || !/^[a-zA-Z0-9_-]{3,128}$/.test(uid)) {
-    res.json({ tickets: [] });
-    return;
-  }
-  const filtered = supportTicketsList.filter((t) => t.uid === uid).slice(0, 20);
-  res.json({ tickets: filtered });
-});
-
-app.post('/api/support/tickets', (req, res) => {
-  const uid = typeof req.body?.uid === 'string' && /^[a-zA-Z0-9_-]{3,128}$/.test(req.body.uid.trim())
-    ? req.body.uid.trim()
-    : 'guest';
-  const contact = typeof req.body?.contact === 'string' ? req.body.contact.trim().slice(0, 120) : '';
-  const subject = typeof req.body?.subject === 'string' ? req.body.subject.trim().slice(0, 140) : 'Обращение в поддержку';
-  const message = typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 1000) : '';
-
-  if (contact.length < 3 || message.length < 5) {
-    res.status(400).json({ error: 'Укажите контакт и текст обращения (минимум 5 символов)' });
-    return;
-  }
-
-  const ticket: SupportTicketRecord = {
-    id: `MQ-${Date.now().toString().slice(-5)}${crypto.randomBytes(1).toString('hex').toUpperCase()}`,
-    uid,
-    contact,
-    subject: subject || 'Обращение в поддержку',
-    message,
-    status: 'open',
-    createdAt: Date.now(),
-  };
-
-  supportTicketsList.unshift(ticket);
-  if (supportTicketsList.length > 500) supportTicketsList.length = 500;
-  saveSupportTickets();
-
-  res.json({ ok: true, ticket });
 });
 
 app.get('/api/referral/status', (req, res) => {
@@ -6009,315 +5902,6 @@ app.post('/api/rooms/:roomId/sync', (req, res) => {
   const next = { ...room, ...patch, id: roomId, updatedAt: Date.now() };
   duoRoomsMap.set(roomId, next);
   res.json({ ok: true, room: next });
-});
-
-type ServerLegalTab = 'tariffs' | 'terms' | 'privacy' | 'support';
-
-function renderLegalHtmlPage(tab: ServerLegalTab): string {
-  const titles: Record<ServerLegalTab, string> = {
-    tariffs: `Тарифы Monq — ${MONQ_PLUS_PRICE_RUB} ₽`,
-    terms: 'Пользовательское соглашение Monq',
-    privacy: 'Политика конфиденциальности Monq',
-    support: 'Служба поддержки Monq',
-  };
-
-  const navLink = (key: ServerLegalTab, label: string) => {
-    const active = tab === key;
-    return `<a href="/${key}" class="nav-link${active ? ' active' : ''}">${label}</a>`;
-  };
-
-  const bodyByTab: Record<ServerLegalTab, string> = {
-    tariffs: `
-      <h1>Тарифы и стоимость услуг Monq</h1>
-      <p class="meta">Актуально на 14 декабря 2026 г. · Валюта: российский рубль (₽) · ${PLATEGA_TEST_CODE}</p>
-      <p>Цены фиксированы. Автоматических списаний с карты и скрытых подписок нет — оплата подтверждается пользователем вручную.</p>
-
-      <div class="row">
-        <div>
-          <strong>Пробный доступ</strong>
-          <div class="muted">7 дней с момента первого входа: прослушивание треков, поиск, плейлисты и персональная Волна.</div>
-        </div>
-        <div class="price green">0 ₽</div>
-      </div>
-
-      <div class="row">
-        <div>
-          <strong>Подписка Monq Plus · 30 дней</strong>
-          <div class="muted">Безлимитный доступ к стримингу, комнаты совместного прослушивания «Слушать вдвоём», синхронизация медиатеки между устройствами.</div>
-        </div>
-        <div class="price">${MONQ_PLUS_PRICE_RUB} ₽<span class="subprice">разовый платёж</span></div>
-      </div>
-
-      <h2>Способы оплаты</h2>
-      <ul>
-        <li>СБП (НСПК) по QR-коду или прямой ссылке из приложения банка.</li>
-        <li>Криптоплатежи (USDT / TON).</li>
-        <li>Доступ активируется автоматически сразу после подтверждения оплаты платёжным провайдером.</li>
-      </ul>
-      <p class="muted">Поддержка: <a href="https://t.me/MonqHelper">${MONQ_SUPPORT_CONTACT}</a> · Код проверки: ${PLATEGA_TEST_CODE}</p>
-    `,
-    terms: `
-      <h1>Пользовательское соглашение Monq</h1>
-      <p class="meta">Редакция от 14 декабря 2026 г. · ${PUBLIC_APP_URL} · Бот: @MonqMusic_bot</p>
-
-      <h2>1. Общие положения</h2>
-      <p>Настоящее Пользовательское соглашение (далее — «Соглашение») регулирует порядок использования цифрового музыкального сервиса Monq, доступного по адресу ${PUBLIC_APP_URL} и через Telegram-бота @MonqMusic_bot (далее — «Сервис»). Начиная использование Сервиса или оформляя оплату, Пользователь принимает условия настоящего Соглашения.</p>
-
-      <h2>2. Описание услуг и тарифы</h2>
-      <p>Сервис предоставляет Пользователю доступ к воспроизведению аудиопотоков, поиску композиций, формированию персональных и публичных плейлистов, а также комнатам совместного прослушивания. Новым Пользователям предоставляется бесплатный ознакомительный период 7 дней.</p>
-      <p>Стоимость платного доступа «Monq Plus» составляет <strong>${MONQ_PLUS_PRICE_RUB} ₽</strong> за 30 календарных дней.</p>
-
-      <h2>3. Порядок оплаты</h2>
-      <p>Оплата цифровых услуг осуществляется в российских рублях через СБП НСПК или криптоплатежи. Сервис не производит автоматических рекуррентных списаний без подтверждения Пользователя. Цифровой доступ активируется автоматически после подтверждения транзакции платёжным провайдером.</p>
-
-      <h2>4. Порядок возврата средств</h2>
-      <p>Подписка Monq Plus является цифровой услугой, доступ предоставляется мгновенно после оплаты. При технической ошибке списания или непредоставлении доступа Пользователь вправе обратиться за возвратом средств в течение 14 календарных дней через тикет-систему в разделе <a href="/support">Поддержка</a> или в Telegram <a href="https://t.me/MonqHelper">${MONQ_SUPPORT_CONTACT}</a> с указанием даты и идентификатора платежа.</p>
-
-      <h2>5. Права, обязанности и контакты</h2>
-      <p>Пользователь обязуется использовать Сервис в личных некоммерческих целях и не предпринимать попыток несанкционированного вмешательства в работу Сервиса. Контакт поддержки: <a href="https://t.me/MonqHelper">${MONQ_SUPPORT_CONTACT}</a>. Код проверки: ${PLATEGA_TEST_CODE}.</p>
-    `,
-    privacy: `
-      <h1>Политика конфиденциальности Monq</h1>
-      <p class="meta">Редакция от 14 декабря 2026 г. · ${PUBLIC_APP_URL} · Бот: @MonqMusic_bot</p>
-
-      <h2>1. Общие положения</h2>
-      <p>Настоящая Политика конфиденциальности определяет порядок обработки и защиты информации о пользователях сервиса Monq (${PUBLIC_APP_URL}, @MonqMusic_bot) в соответствии с Федеральным законом РФ № 152-ФЗ «О персональных данных».</p>
-
-      <h2>2. Состав обрабатываемых данных</h2>
-      <p>При использовании Сервиса могут обрабатываться: идентификатор пользователя Telegram (ID), отображаемое имя, @username и ссылка на аватар; списки избранных треков, плейлисты и пользовательские настройки; контактные данные, переданные при обращении в тикет-систему поддержки; технические сведения (IP-адрес, тип браузера, cookies/localStorage), а также идентификатор, сумма и статус платёжных транзакций.</p>
-      <p>Реквизиты банковских карт, данные СБП и криптокошельков обрабатываются непосредственно на защищённой стороне платёжного провайдера и не передаются и не хранятся на серверах Monq.</p>
-
-      <h2>3. Цели обработки данных</h2>
-      <p>Данные используются исключительно для авторизации пользователя, синхронизации медиатеки и настроек между устройствами, активации оплаченного доступа Monq Plus, обработки обращений в службу поддержки и предотвращения мошеннических действий.</p>
-
-      <h2>4. Хранение и передача третьим лицам</h2>
-      <p>Сервис применяет технические меры защиты соединений (HTTPS/TLS) и доступа к данным. Персональные данные не продаются и не передаются третьим лицам, за исключением случаев, необходимых для проведения оплаты через платёжный шлюз (в рамках выбранного способа оплаты) или предусмотренных законодательством РФ.</p>
-
-      <h2>5. Права пользователя и контакты оператора</h2>
-      <p>Пользователь вправе запросить уточнение или удаление своих данных, а также отозвать согласие на обработку, направив обращение через тикет-систему в разделе <a href="/support">Поддержка</a> или в Telegram <a href="https://t.me/MonqHelper">${MONQ_SUPPORT_CONTACT}</a>. Кодовое слово проверки: ${PLATEGA_TEST_CODE}.</p>
-    `,
-    support: `
-      <h1>Служба поддержки Monq</h1>
-      <p class="meta">Ответ в течение 24 часов · Telegram: <a href="https://t.me/MonqHelper">${MONQ_SUPPORT_CONTACT}</a> · ${PLATEGA_TEST_CODE}</p>
-      <p>По вопросам работы сервиса, оплаты Monq Plus или возврата напишите напрямую в Telegram <a href="https://t.me/MonqHelper">${MONQ_SUPPORT_CONTACT}</a> или отправьте тикет через форму ниже.</p>
-
-      <form id="support-form" class="form">
-        <label>Email или @username для ответа
-          <input type="text" name="contact" required minlength="3" placeholder="@username или name@example.com" />
-        </label>
-        <label>Тема обращения
-          <select name="subject">
-            <option value="Вопрос по оплате / подписке">Вопрос по оплате / подписке</option>
-            <option value="Возврат платежа">Возврат платежа</option>
-            <option value="Техническая проблема">Техническая проблема</option>
-            <option value="Удаление данных / жалоба">Удаление данных / жалоба</option>
-          </select>
-        </label>
-        <label>Сообщение
-          <textarea name="message" rows="4" required minlength="5" placeholder="Опишите проблему, укажите дату и сумму платежа..."></textarea>
-        </label>
-        <button type="submit">Отправить обращение</button>
-        <p id="support-status" class="muted"></p>
-      </form>
-      <script>
-        (function(){
-          var form = document.getElementById('support-form');
-          var statusEl = document.getElementById('support-status');
-          if(!form) return;
-          form.addEventListener('submit', function(e){
-            e.preventDefault();
-            var data = {
-              uid: 'web_support',
-              contact: form.contact.value.trim(),
-              subject: form.subject.value,
-              message: form.message.value.trim()
-            };
-            statusEl.textContent = 'Отправка...';
-            fetch('/api/support/tickets', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(data)
-            }).then(function(r){ return r.json(); }).then(function(res){
-              if(res && res.ok && res.ticket){
-                statusEl.textContent = 'Тикет #' + res.ticket.id + ' принят! Ответим на указанный контакт.';
-                form.message.value = '';
-              } else {
-                statusEl.textContent = (res && res.error) ? res.error : 'Не удалось отправить обращение.';
-              }
-            }).catch(function(){
-              statusEl.textContent = 'Ошибка сети. Напишите в Telegram ${MONQ_SUPPORT_CONTACT}.';
-            });
-          });
-        })();
-      </script>
-    `,
-  };
-
-  return `<!doctype html>
-<html lang="ru">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>${titles[tab]}</title>
-  <style>
-    *, *::before, *::after { box-sizing: border-box; }
-    html, body {
-      margin: 0;
-      padding: 0;
-      background: #0a0a0a;
-      color: #e4e4e7;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-      font-size: 15px;
-      line-height: 1.65;
-      overflow-x: hidden;
-      -webkit-text-size-adjust: 100%;
-    }
-    .wrap {
-      width: 100%;
-      max-width: 720px;
-      margin: 0 auto;
-      padding: 20px 16px 56px;
-      overflow-wrap: anywhere;
-      word-break: break-word;
-    }
-    .topbar {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px 16px;
-      padding-bottom: 14px;
-      border-bottom: 1px solid rgba(255,255,255,0.12);
-    }
-    .brand {
-      color: #ffffff;
-      font-weight: 700;
-      font-size: 16px;
-      text-decoration: none;
-    }
-    .back {
-      color: #a1a1aa;
-      font-size: 13px;
-      text-decoration: none;
-    }
-    .back:hover { color: #ffffff; }
-    .nav {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px 18px;
-      padding: 12px 0;
-      border-bottom: 1px solid rgba(255,255,255,0.12);
-      margin-bottom: 24px;
-    }
-    .nav-link {
-      color: #a1a1aa;
-      text-decoration: none;
-      font-size: 14px;
-      padding-bottom: 3px;
-      border-bottom: 2px solid transparent;
-    }
-    .nav-link.active {
-      color: #ffffff;
-      font-weight: 600;
-      border-bottom-color: #ffffff;
-    }
-    h1 {
-      margin: 0 0 8px;
-      font-size: 22px;
-      line-height: 1.3;
-      color: #ffffff;
-    }
-    h2 {
-      margin: 24px 0 8px;
-      font-size: 16px;
-      line-height: 1.4;
-      color: #ffffff;
-    }
-    p { margin: 0 0 12px; }
-    ul { margin: 0 0 16px; padding-left: 18px; }
-    li { margin-bottom: 6px; }
-    a { color: #7dd3fc; }
-    .meta { font-size: 13px; color: #a1a1aa; margin-bottom: 18px; }
-    .muted { font-size: 13px; color: #a1a1aa; }
-    .row {
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-start;
-      gap: 14px;
-      padding: 16px 0;
-      border-bottom: 1px solid rgba(255,255,255,0.12);
-    }
-    .price {
-      font-size: 18px;
-      font-weight: 700;
-      color: #ffffff;
-      white-space: nowrap;
-      text-align: right;
-    }
-    .price.green { color: #34d399; }
-    .subprice {
-      display: block;
-      font-size: 12px;
-      font-weight: 400;
-      color: #a1a1aa;
-    }
-    .form {
-      display: grid;
-      gap: 14px;
-      margin-top: 16px;
-    }
-    label {
-      display: grid;
-      gap: 6px;
-      font-size: 13px;
-      color: #d4d4d8;
-    }
-    input, select, textarea {
-      width: 100%;
-      padding: 10px 12px;
-      background: #141414;
-      color: #ffffff;
-      border: 1px solid rgba(255,255,255,0.2);
-      border-radius: 0;
-      font: inherit;
-      font-size: 14px;
-    }
-    button {
-      justify-self: start;
-      padding: 11px 20px;
-      background: #ffffff;
-      color: #09090b;
-      border: none;
-      border-radius: 0;
-      font: inherit;
-      font-size: 14px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-  </style>
-</head>
-<body>
-  <main class="wrap">
-    <div class="topbar">
-      <a class="brand" href="/">Monq</a>
-      <a class="back" href="/">← Открыть плеер</a>
-    </div>
-    <nav class="nav" aria-label="Документы">
-      ${navLink('tariffs', 'Тарифы')}
-      ${navLink('terms', 'Соглашение')}
-      ${navLink('privacy', 'Конфиденциальность')}
-      ${navLink('support', 'Поддержка')}
-    </nav>
-    ${bodyByTab[tab]}
-  </main>
-</body>
-</html>`;
-}
-
-app.get(['/privacy', '/terms', '/tariffs', '/support'], (req, res) => {
-  const cleanTab = req.path.replace(/^\/+|\/+$/g, '').toLowerCase() as ServerLegalTab;
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-  res.status(200).type('html').send(renderLegalHtmlPage(cleanTab));
 });
 
 async function startServer() {

@@ -12,7 +12,7 @@
         "displayName": { "type": "string", "maxLength": 80 },
         "avatarUrl": { "type": "string", "maxLength": 100000 },
         "subscriptionActive": { "type": "boolean" },
-        "subscriptionPlanRub": { "type": "number" },
+        "subscriptionPlanStars": { "type": "number" },
         "paidPlusUntil": { "type": "number" },
         "lifetimePlus": { "type": "boolean" },
         "customWallpaperUrl": { "type": "string", "maxLength": 100000 },
@@ -29,7 +29,7 @@
         "telegramHandle",
         "displayName",
         "subscriptionActive",
-        "subscriptionPlanRub",
+        "subscriptionPlanStars",
         "customWallpaperUrl",
         "wallpaperBlur",
         "wallpaperDim",
@@ -157,13 +157,13 @@
     },
     "Subscription": {
       "title": "Subscription",
-      "description": "Fixed 199 RUB (30 days) Monq Plus subscription record paid via Platega (SBP/Crypto).",
+      "description": "Fixed 199 Telegram Stars (30 days) Monq Plus subscription record.",
       "type": "object",
       "properties": {
         "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "telegramHandle": { "type": "string", "maxLength": 64, "pattern": "^@[a-zA-Z0-9_]{3,32}$" },
-        "amountRub": { "type": "number" },
-        "currency": { "type": "string", "enum": ["RUB"] },
+        "amountStars": { "type": "number" },
+        "currency": { "type": "string", "enum": ["XTR"] },
         "txHash": { "type": "string", "maxLength": 128 },
         "status": { "type": "string", "enum": ["active"] },
         "purchasedAt": { "type": "string", "format": "date-time" }
@@ -171,7 +171,7 @@
       "required": [
         "userId",
         "telegramHandle",
-        "amountRub",
+        "amountStars",
         "currency",
         "txHash",
         "status",
@@ -269,7 +269,7 @@
     },
     "/subscriptions/{userId}": {
       "schema": { "$ref": "#/entities/Subscription" },
-      "description": "Fixed 199 RUB subscription ledger."
+      "description": "Fixed 199 Telegram Stars subscription ledger."
     },
     "/track_comments/{commentId}": {
       "schema": { "$ref": "#/entities/TrackComment" },

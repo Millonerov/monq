@@ -12,7 +12,7 @@ export interface UserProfile {
   subscriptionActive: boolean;
   lifetimePlus?: boolean;
   paidPlusUntil?: number;
-  subscriptionPlanRub?: 199;
+  subscriptionPlanStars?: 199;
   customWallpaperUrl: string;
   wallpaperBlur: number;
   wallpaperDim: number;
@@ -73,8 +73,8 @@ export interface TrackLike {
 export interface SubscriptionRecord {
   userId: string;
   telegramHandle: string;
-  amountRub: 199;
-  currency: 'RUB';
+  amountStars: 199;
+  currency: 'XTR';
   txHash: string;
   status: 'active';
   purchasedAt?: unknown;
