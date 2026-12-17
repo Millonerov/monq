@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type React from 'react';
+import Hls from 'hls.js';
 import {
   User as FirebaseUser,
   onAuthStateChanged,
@@ -219,6 +220,8 @@ function MonqWorkspace() {
   // Dual-Deck Audio Player & Native Crossfade State
   const deck0Ref = useRef<HTMLAudioElement | null>(null);
   const deck1Ref = useRef<HTMLAudioElement | null>(null);
+  const hlsDecksRef = useRef<[Hls | null, Hls | null]>([null, null]);
+  const deckLogicalUrlRef = useRef<[string, string]>(['', '']);
   const activeDeckRef = useRef<0 | 1>(0);
   const crossfadeRafRef = useRef<number>(0);
   const isAutoCrossfadingRef = useRef(false);
@@ -292,9 +295,26 @@ function MonqWorkspace() {
   };
 
   const warmedUrlsAtRef = useRef<Map<string, number>>(new Map());
-  const preloadedBlobMapRef = useRef<Map<string, { blobUrl: string; at: number }>>(new Map());
-  const preloadingBlobInFlightRef = useRef<Set<string>>(new Set());
   const keepAliveCtxRef = useRef<AudioContext | null>(null);
+
+  const destroyDeckHls = (deckIdx: 0 | 1) => {
+    const inst = hlsDecksRef.current[deckIdx];
+    if (inst) {
+      try {
+        inst.destroy();
+      } catch {
+        // Ignore cleanup errors
+      }
+      hlsDecksRef.current[deckIdx] = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      destroyDeckHls(0);
+      destroyDeckHls(1);
+    };
+  }, []);
 
   const ensureKeepAliveAudio = () => {
     if (typeof window === 'undefined') return;
@@ -335,10 +355,6 @@ function MonqWorkspace() {
 
   const getPlayableAudioUrl = (rawAudioUrl?: string): string => {
     if (!rawAudioUrl) return '';
-    const cachedBlob = preloadedBlobMapRef.current.get(rawAudioUrl);
-    if (cachedBlob?.blobUrl) {
-      return cachedBlob.blobUrl;
-    }
     if (supportsNativeHls) {
       const m = rawAudioUrl.match(/^\/api\/stream-sc\/(\d{3,20})$/);
       if (m?.[1]) {
@@ -359,17 +375,19 @@ function MonqWorkspace() {
     return base.href;
   };
 
-  const isSameTrackPlaybackUrl = (activeSrc: string, rawAudioUrl?: string): boolean => {
-    if (!activeSrc || !rawAudioUrl) return false;
+  const isDeckAssignedToTrack = (deckIdx: 0 | 1, rawAudioUrl?: string): boolean => {
+    if (!rawAudioUrl) return false;
+    const assigned = deckLogicalUrlRef.current[deckIdx];
     const resolved = getPlayableAudioUrl(rawAudioUrl);
+    if (assigned && (assigned === resolved || assigned === rawAudioUrl)) return true;
+    const deck = getDeckAudio(deckIdx);
+    const activeSrc = deck?.src || '';
+    if (!activeSrc) return false;
     if (activeSrc === resolved) return true;
-    const cachedBlob = preloadedBlobMapRef.current.get(rawAudioUrl)?.blobUrl;
-    if (cachedBlob && activeSrc === cachedBlob) return true;
     try {
       const directHref = new URL(rawAudioUrl, window.location.origin).href;
       if (activeSrc === directHref) return true;
-      const directFallbackHref = getDirectFallbackUrl(rawAudioUrl);
-      if (activeSrc === directFallbackHref) return true;
+      if (activeSrc === getDirectFallbackUrl(rawAudioUrl)) return true;
       const scMatch = rawAudioUrl.match(/^\/api\/stream-sc\/(\d{3,20})$/);
       if (scMatch?.[1]) {
         const hlsHref = new URL(`/api/stream-sc-hls/${scMatch[1]}.m3u8`, window.location.origin).href;
@@ -381,65 +399,173 @@ function MonqWorkspace() {
     return false;
   };
 
-  const prefetchNextTrackAudio = (audioUrl?: string, signal?: AbortSignal) => {
-    if (!audioUrl || !audioUrl.startsWith('/api/stream-')) return;
-    if (supportsNativeHls) {
-      const m = audioUrl.match(/^\/api\/stream-sc\/(\d{3,20})$/);
-      if (m?.[1]) {
-        // Warm iOS HLS playlist + initial segments in both VPS RAM & browser HTTP cache
-        fetch(`/api/stream-sc-hls/${m[1]}.m3u8`, { signal, priority: 'low' } as RequestInit)
-          .then(() => {
-            fetch(`/api/sc-hls-seg/${m[1]}/0`, { signal, priority: 'low' } as RequestInit).catch(() => {});
-            fetch(`/api/sc-hls-seg/${m[1]}/1`, { signal, priority: 'low' } as RequestInit).catch(() => {});
-            fetch(`/api/sc-hls-seg/${m[1]}/2`, { signal, priority: 'low' } as RequestInit).catch(() => {});
-          })
-          .catch(() => {});
-        return;
+  const isSameTrackPlaybackUrl = (activeSrc: string, rawAudioUrl?: string): boolean => {
+    if (!activeSrc || !rawAudioUrl) return false;
+    const resolved = getPlayableAudioUrl(rawAudioUrl);
+    if (activeSrc === resolved) return true;
+    try {
+      const directHref = new URL(rawAudioUrl, window.location.origin).href;
+      if (activeSrc === directHref) return true;
+      if (activeSrc === getDirectFallbackUrl(rawAudioUrl)) return true;
+      const scMatch = rawAudioUrl.match(/^\/api\/stream-sc\/(\d{3,20})$/);
+      if (scMatch?.[1]) {
+        const hlsHref = new URL(`/api/stream-sc-hls/${scMatch[1]}.m3u8`, window.location.origin).href;
+        if (activeSrc === hlsHref) return true;
       }
+    } catch {
+      // ignore invalid url
     }
-    if (
-      preloadedBlobMapRef.current.has(audioUrl) ||
-      preloadingBlobInFlightRef.current.has(audioUrl)
-    ) {
+    return false;
+  };
+
+  const attachDeckSource = (
+    deckIdx: 0 | 1,
+    rawAudioUrl?: string,
+    options?: {
+      autoPlay?: boolean;
+      forceDirect?: boolean;
+      resumePos?: number;
+      trackTitle?: string;
+    }
+  ) => {
+    const deck = getDeckAudio(deckIdx);
+    if (!deck || !rawAudioUrl) return;
+
+    const scMatch = rawAudioUrl.match(/^\/api\/stream-sc\/(\d{3,20})$/);
+    const directUrl = options?.forceDirect
+      ? getDirectFallbackUrl(rawAudioUrl)
+      : new URL(rawAudioUrl, window.location.origin).href;
+    const targetLogicalUrl = options?.forceDirect
+      ? directUrl
+      : getPlayableAudioUrl(rawAudioUrl);
+
+    if (!options?.forceDirect && deckLogicalUrlRef.current[deckIdx] === targetLogicalUrl) {
+      if (options?.autoPlay) {
+        deck.play().catch((err: unknown) => {
+          const name = (err as { name?: string })?.name;
+          if (name === 'NotAllowedError' && options?.trackTitle) {
+            setIsPlaying(false);
+            showToast(`Нажмите Play, чтобы включить «${options.trackTitle}»`);
+          }
+        });
+      }
       return;
     }
-    preloadingBlobInFlightRef.current.add(audioUrl);
-    fetch(audioUrl, { signal, priority: 'low' } as RequestInit)
-      .then(async (resp) => {
-        if (!resp.ok) return null;
-        const ct = resp.headers.get('content-type') || '';
-        if (ct.includes('mpegurl') || ct.includes('json') || ct.includes('text/')) return null;
-        const blob = await resp.blob();
-        if (!blob || blob.size < 8192 || blob.size > 24 * 1024 * 1024) return null;
-        return blob;
-      })
-      .then((blob) => {
-        if (!blob) return;
-        const blobUrl = URL.createObjectURL(blob);
-        const cache = preloadedBlobMapRef.current;
-        cache.delete(audioUrl);
-        cache.set(audioUrl, { blobUrl, at: Date.now() });
-        while (cache.size > 6) {
-          const oldestKey = cache.keys().next().value;
-          if (!oldestKey) break;
-          const evicted = cache.get(oldestKey);
-          cache.delete(oldestKey);
-          const inUse =
-            evicted?.blobUrl &&
-            (deck0Ref.current?.src === evicted.blobUrl || deck1Ref.current?.src === evicted.blobUrl);
-          if (evicted?.blobUrl && !inUse) {
+
+    destroyDeckHls(deckIdx);
+    deckLogicalUrlRef.current[deckIdx] = targetLogicalUrl;
+
+    const attachDirect = (urlToLoad: string) => {
+      destroyDeckHls(deckIdx);
+      deckLogicalUrlRef.current[deckIdx] = urlToLoad;
+      const resumePos = options?.resumePos ?? 0;
+      if (resumePos > 1.5) {
+        const onLoaded = () => {
+          if (Number.isFinite(deck.duration) && resumePos < deck.duration - 2) {
             try {
-              URL.revokeObjectURL(evicted.blobUrl);
+              deck.currentTime = resumePos;
             } catch {
-              // Ignore
+              // ignore
             }
           }
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        preloadingBlobInFlightRef.current.delete(audioUrl);
+          if (options?.autoPlay && isPlayingRef.current) {
+            deck.play().catch(() => {});
+          }
+        };
+        deck.addEventListener('loadedmetadata', onLoaded, { once: true });
+      }
+      deck.src = urlToLoad;
+      deck.preload = 'auto';
+      if (options?.autoPlay) {
+        deck.play().catch((err: unknown) => {
+          const name = (err as { name?: string })?.name;
+          if (name === 'AbortError') return;
+          if (name === 'NotAllowedError') {
+            setIsPlaying(false);
+            if (options?.trackTitle) {
+              showToast(`Нажмите Play, чтобы включить «${options.trackTitle}»`);
+            }
+          }
+        });
+      }
+    };
+
+    if (scMatch?.[1] && !supportsNativeHls && !options?.forceDirect && Hls.isSupported()) {
+      const scId = scMatch[1];
+      const manifestUrl = new URL(`/api/stream-sc-hls/${scId}.m3u8?strict=1`, window.location.origin).href;
+      const hls = new Hls({
+        enableWorker: true,
+        maxBufferLength: 28,
+        maxMaxBufferLength: 55,
+        backBufferLength: 20,
+        manifestLoadingTimeOut: 6500,
+        manifestLoadingMaxRetry: 1,
+        fragLoadingTimeOut: 8000,
+        fragLoadingMaxRetry: 4,
+        fragLoadingRetryDelay: 350,
       });
+      hlsDecksRef.current[deckIdx] = hls;
+      let mediaRecoveryTried = false;
+
+      hls.on(Hls.Events.MEDIA_ATTACHED, () => {
+        if (hlsDecksRef.current[deckIdx] !== hls) return;
+        hls.loadSource(manifestUrl);
+      });
+
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (hlsDecksRef.current[deckIdx] !== hls) return;
+        if (options?.resumePos && options.resumePos > 1.5) {
+          try {
+            deck.currentTime = options.resumePos;
+          } catch {
+            // ignore
+          }
+        }
+        if (options?.autoPlay && isPlayingRef.current && hasListeningAccessRef.current) {
+          deck.play().catch((err: unknown) => {
+            const name = (err as { name?: string })?.name;
+            if (name === 'AbortError') return;
+            if (name === 'NotAllowedError') {
+              setIsPlaying(false);
+              if (options?.trackTitle) {
+                showToast(`Нажмите Play, чтобы включить «${options.trackTitle}»`);
+              }
+            }
+          });
+        }
+      });
+
+      hls.on(Hls.Events.ERROR, (_evt, data) => {
+        if (hlsDecksRef.current[deckIdx] !== hls || !data.fatal) return;
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !mediaRecoveryTried) {
+          mediaRecoveryTried = true;
+          hls.recoverMediaError();
+          return;
+        }
+        // Progressive-only tracks (HTTP 415) or unrecoverable HLS errors fall back cleanly to direct HTTP 206
+        attachDirect(getDirectFallbackUrl(rawAudioUrl));
+      });
+
+      hls.attachMedia(deck);
+      return;
+    }
+
+    attachDirect(targetLogicalUrl);
+  };
+
+  const prefetchNextTrackAudio = (audioUrl?: string, signal?: AbortSignal) => {
+    if (!audioUrl || !audioUrl.startsWith('/api/stream-')) return;
+    const m = audioUrl.match(/^\/api\/stream-sc\/(\d{3,20})$/);
+    if (m?.[1]) {
+      // Warm ONLY HLS manifest + first 2 tiny segments (~120KB) without downloading whole tracks into Blob RAM
+      fetch(`/api/stream-sc-hls/${m[1]}.m3u8?strict=1`, { signal, priority: 'low' } as RequestInit)
+        .then((resp) => {
+          if (!resp.ok) return;
+          fetch(`/api/sc-hls-seg/${m[1]}/0`, { signal, priority: 'low' } as RequestInit).catch(() => {});
+          fetch(`/api/sc-hls-seg/${m[1]}/1`, { signal, priority: 'low' } as RequestInit).catch(() => {});
+        })
+        .catch(() => {});
+    }
   };
 
   const warmAudioUrl = (audioUrl?: string, signal?: AbortSignal) => {
@@ -1591,11 +1717,14 @@ function MonqWorkspace() {
       });
     };
 
-    if (!isSameTrackPlaybackUrl(activeAudio.src, currentTrack.audioUrl)) {
-      activeAudio.src = resolvedUrl;
-      activeAudio.preload = 'auto';
+    if (!isDeckAssignedToTrack(activeIdx, currentTrack.audioUrl)) {
       setCurrentTime(0);
       setDuration(currentTrack.durationSec || 28);
+      attachDeckSource(activeIdx, currentTrack.audioUrl, {
+        autoPlay: true,
+        trackTitle: currentTrack.title,
+      });
+      return;
     }
 
     safePlayAudio(activeAudio, currentTrack.title);
@@ -1609,23 +1738,16 @@ function MonqWorkspace() {
     }
 
     const switchToFallbackStream = (activeAudio: HTMLAudioElement, track: Track) => {
+      const activeIdx = activeDeckRef.current;
       const fallbackUrl = getDirectFallbackUrl(track.audioUrl);
-      if (!fallbackUrl || activeAudio.src === fallbackUrl) return false;
+      if (!fallbackUrl || deckLogicalUrlRef.current[activeIdx] === fallbackUrl) return false;
       const resumePos = Number.isFinite(activeAudio.currentTime) ? activeAudio.currentTime : 0;
-      const onLoaded = () => {
-        if (resumePos > 1.5 && Number.isFinite(activeAudio.duration) && resumePos < activeAudio.duration - 2) {
-          try {
-            activeAudio.currentTime = resumePos;
-          } catch {
-            // ignore seek failure
-          }
-        }
-        activeAudio.play().catch(() => {});
-      };
-      activeAudio.addEventListener('loadedmetadata', onLoaded, { once: true });
-      activeAudio.src = fallbackUrl;
-      activeAudio.preload = 'auto';
-      activeAudio.play().catch(() => {});
+      attachDeckSource(activeIdx, track.audioUrl, {
+        autoPlay: true,
+        forceDirect: true,
+        resumePos,
+        trackTitle: track.title,
+      });
       return true;
     };
 
@@ -1677,12 +1799,11 @@ function MonqWorkspace() {
 
     if (!isPlaying && currentTrack.audioUrl) {
       warmAudioUrl(currentTrack.audioUrl);
-      const activeAudio = getActiveAudio();
-      const curResolved = getPlayableAudioUrl(currentTrack.audioUrl);
-      if (activeAudio && activeAudio.src !== curResolved) {
+      const activeIdx = activeDeckRef.current;
+      const activeAudio = getDeckAudio(activeIdx);
+      if (activeAudio && !isDeckAssignedToTrack(activeIdx, currentTrack.audioUrl)) {
         activeAudio.pause();
-        activeAudio.src = curResolved;
-        activeAudio.preload = 'auto';
+        attachDeckSource(activeIdx, currentTrack.audioUrl, { autoPlay: false });
       }
     }
 
@@ -1710,11 +1831,10 @@ function MonqWorkspace() {
       ) {
         const standbyIdx: 0 | 1 = activeDeckRef.current === 0 ? 1 : 0;
         const standbyAudio = getDeckAudio(standbyIdx);
-        if (standbyAudio && standbyAudio.src !== resolvedNextUrl) {
+        if (standbyAudio && !isDeckAssignedToTrack(standbyIdx, nextWarmAudioUrl)) {
           standbyAudio.pause();
           standbyAudio.volume = 0;
-          standbyAudio.src = resolvedNextUrl;
-          standbyAudio.preload = 'auto';
+          attachDeckSource(standbyIdx, nextWarmAudioUrl, { autoPlay: false });
         }
         standbyPreloadedRef.current = { deckIdx: standbyIdx, url: resolvedNextUrl };
       }
@@ -1806,7 +1926,7 @@ function MonqWorkspace() {
       Boolean(incoming) &&
       standbyPreloadedRef.current?.deckIdx === newIdx &&
       standbyPreloadedRef.current?.url === resolvedUrl &&
-      incoming!.src === resolvedUrl;
+      isDeckAssignedToTrack(newIdx, nextTrack.audioUrl);
 
     ensureKeepAliveAudio();
     // Update OS Lock Screen / MediaSession synchronously before switching src
@@ -1821,7 +1941,7 @@ function MonqWorkspace() {
       isPlaying &&
       hasListeningAccess &&
       !outgoing.paused &&
-      outgoing.src
+      (outgoing.src || deckLogicalUrlRef.current[oldIdx])
     ) {
       if (crossfadeRafRef.current) {
         cancelAnimationFrame(crossfadeRafRef.current);
@@ -1829,10 +1949,14 @@ function MonqWorkspace() {
       }
 
       if (!isStandbyReady) {
-        incoming.src = resolvedUrl;
-        incoming.preload = 'auto';
+        attachDeckSource(newIdx, nextTrack.audioUrl, {
+          autoPlay: true,
+          trackTitle: nextTrack.title,
+        });
+      } else {
+        incoming.currentTime = 0;
+        incoming.play().catch(() => {});
       }
-      incoming.currentTime = 0;
       standbyPreloadedRef.current = null;
 
       setDeckFadeGains(oldIdx === 0 ? 1 : 0, oldIdx === 1 ? 1 : 0);
@@ -1847,8 +1971,6 @@ function MonqWorkspace() {
       );
       pushHistoryAndSetTrack(nextTrack);
       setIsPlaying(true);
-
-      incoming.play().catch(() => {});
 
       const startedAt = performance.now();
       const durationMs = Math.max(350, fadeDurationSec * 1000);
@@ -1925,18 +2047,20 @@ function MonqWorkspace() {
       setDeckFadeGains(oldIdx === 0 ? 1 : 0, oldIdx === 1 ? 1 : 0);
 
       if (outgoing && hasListeningAccessRef.current) {
-        if (outgoing.src !== resolvedUrl) {
-          outgoing.src = resolvedUrl;
-          outgoing.preload = 'auto';
+        crossfadePreloadedRef.current = { deckIdx: oldIdx, url: resolvedUrl };
+        if (!isDeckAssignedToTrack(oldIdx, nextTrack.audioUrl)) {
+          attachDeckSource(oldIdx, nextTrack.audioUrl, {
+            autoPlay: true,
+            trackTitle: nextTrack.title,
+          });
         } else {
           outgoing.currentTime = 0;
+          outgoing.play().catch((err: unknown) => {
+            if ((err as { name?: string })?.name === 'NotAllowedError' && !options?.keepSameDeck) {
+              setIsPlaying(false);
+            }
+          });
         }
-        crossfadePreloadedRef.current = { deckIdx: oldIdx, url: resolvedUrl };
-        outgoing.play().catch((err: unknown) => {
-          if ((err as { name?: string })?.name === 'NotAllowedError' && !options?.keepSameDeck) {
-            setIsPlaying(false);
-          }
-        });
       }
     }
 
@@ -1970,19 +2094,23 @@ function MonqWorkspace() {
     if (!currentTrack) return;
     ensureKeepAliveAudio();
     audioErrorStreakRef.current = 0;
-    const activeAudio = getActiveAudio();
+    const activeIdx = activeDeckRef.current;
+    const activeAudio = getDeckAudio(activeIdx);
     if (activeAudio) {
       const resolvedUrl = getPlayableAudioUrl(currentTrack.audioUrl);
-      if (!isSameTrackPlaybackUrl(activeAudio.src, currentTrack.audioUrl)) {
-        activeAudio.src = resolvedUrl;
-        activeAudio.preload = 'auto';
-      }
       crossfadePreloadedRef.current = {
-        deckIdx: activeDeckRef.current,
-        url: activeAudio.src || resolvedUrl,
+        deckIdx: activeIdx,
+        url: resolvedUrl,
       };
-      setDeckFadeGains(activeDeckRef.current === 0 ? 1 : 0, activeDeckRef.current === 1 ? 1 : 0);
-      activeAudio.play().catch(() => {});
+      setDeckFadeGains(activeIdx === 0 ? 1 : 0, activeIdx === 1 ? 1 : 0);
+      if (!isDeckAssignedToTrack(activeIdx, currentTrack.audioUrl)) {
+        attachDeckSource(activeIdx, currentTrack.audioUrl, {
+          autoPlay: true,
+          trackTitle: currentTrack.title,
+        });
+      } else {
+        activeAudio.play().catch(() => {});
+      }
     }
     setIsPlaying(true);
   };
@@ -2324,13 +2452,12 @@ function MonqWorkspace() {
       } else if (!isPlayingRef.current) {
         setCurrentTrack(merged[0]);
         setDuration(merged[0].durationSec || 180);
-        const activeAudio = getActiveAudio();
+        const activeIdx = activeDeckRef.current;
+        const activeAudio = getDeckAudio(activeIdx);
         if (activeAudio && merged[0].audioUrl) {
-          const resolvedUrl = getPlayableAudioUrl(merged[0].audioUrl);
-          if (activeAudio.src !== resolvedUrl) {
+          if (!isDeckAssignedToTrack(activeIdx, merged[0].audioUrl)) {
             activeAudio.pause();
-            activeAudio.src = resolvedUrl;
-            activeAudio.preload = 'auto';
+            attachDeckSource(activeIdx, merged[0].audioUrl, { autoPlay: false });
           }
         }
       }
@@ -2593,26 +2720,18 @@ function MonqWorkspace() {
     const deck = getDeckAudio(deckIdx);
     if (deckIdx !== activeDeckRef.current || !isPlayingRef.current || !cur) return;
 
-    // First try fallback stream on the exact same track (e.g. .m3u8/blob -> direct /api/stream-sc/:id?r=1)
+    // First try fallback stream on the exact same track (e.g. .m3u8 -> direct /api/stream-sc/:id?r=1)
     if (deck && errorFallbackTrackIdRef.current !== cur.id && cur.audioUrl) {
       const fallbackUrl = getDirectFallbackUrl(cur.audioUrl);
-      if (fallbackUrl && deck.src !== fallbackUrl) {
+      if (fallbackUrl && deckLogicalUrlRef.current[deckIdx] !== fallbackUrl) {
         errorFallbackTrackIdRef.current = cur.id;
         const resumePos = Number.isFinite(deck.currentTime) ? deck.currentTime : 0;
-        const onLoaded = () => {
-          if (resumePos > 1.5 && Number.isFinite(deck.duration) && resumePos < deck.duration - 2) {
-            try {
-              deck.currentTime = resumePos;
-            } catch {
-              // ignore
-            }
-          }
-          deck.play().catch(() => {});
-        };
-        deck.addEventListener('loadedmetadata', onLoaded, { once: true });
-        deck.src = fallbackUrl;
-        deck.preload = 'auto';
-        deck.play().catch(() => {});
+        attachDeckSource(deckIdx, cur.audioUrl, {
+          autoPlay: true,
+          forceDirect: true,
+          resumePos,
+          trackTitle: cur.title,
+        });
         return;
       }
     }
@@ -2653,19 +2772,23 @@ function MonqWorkspace() {
       const cur = currentTrackRef.current;
       if (!guardListeningAccess() || !cur) return;
       ensureKeepAliveAudio();
-      const activeAudio = getActiveAudio();
+      const activeIdx = activeDeckRef.current;
+      const activeAudio = getDeckAudio(activeIdx);
       if (activeAudio) {
         const resolvedUrl = getPlayableAudioUrl(cur.audioUrl);
-        if (!isSameTrackPlaybackUrl(activeAudio.src, cur.audioUrl)) {
-          activeAudio.src = resolvedUrl;
-          activeAudio.preload = 'auto';
-        }
         crossfadePreloadedRef.current = {
-          deckIdx: activeDeckRef.current,
-          url: activeAudio.src || resolvedUrl,
+          deckIdx: activeIdx,
+          url: resolvedUrl,
         };
-        setDeckFadeGains(activeDeckRef.current === 0 ? 1 : 0, activeDeckRef.current === 1 ? 1 : 0);
-        activeAudio.play().catch(() => {});
+        setDeckFadeGains(activeIdx === 0 ? 1 : 0, activeIdx === 1 ? 1 : 0);
+        if (!isDeckAssignedToTrack(activeIdx, cur.audioUrl)) {
+          attachDeckSource(activeIdx, cur.audioUrl, {
+            autoPlay: true,
+            trackTitle: cur.title,
+          });
+        } else {
+          activeAudio.play().catch(() => {});
+        }
       }
       setIsPlaying(true);
     },
@@ -4456,7 +4579,7 @@ function MonqWorkspace() {
                   )}
                 </section>
               </motion.div>
-            ) : (
+            ) : activeSection === 'settings' ? (
               /* SETTINGS & CUSTOMIZATION + TELEGRAM + ОПЛАТА В РУБЛЯХ */
               <motion.div
                 key="settings-view"
@@ -4967,7 +5090,7 @@ function MonqWorkspace() {
                   </div>
                 </div>
               </motion.div>
-            )}
+            ) : null}
           </AnimatePresence>
         </main>
 

@@ -3204,7 +3204,7 @@ function createScHlsJob(
     job.finished = true;
     notifyListeners();
 
-    if (hasMap && job.failedSegments.size > 0) {
+    if (hasMap && (!job.partBuffers[0] || job.failedSegments.size > 2)) {
       return null;
     }
 
@@ -3613,7 +3613,7 @@ app.get('/api/stream-sc/:scId', async (req, res) => {
       res.status(200).json({ ok: true, cached: true });
       return;
     }
-    void warmScTrackId(scId);
+    void warmScTrackId(scId, true);
     res.status(202).json({ ok: true, warming: true });
     return;
   }
@@ -3743,13 +3743,33 @@ app.get('/api/stream-sc-hls/:scId.m3u8', async (req, res) => {
     return;
   }
 
+  const strictManifest = req.query?.strict === '1';
+
   try {
+    const existingMeta = scHlsMetaCache.get(scId);
+    if (strictManifest && existingMeta && Date.now() - existingMeta.cachedAt < 10 * 60 * 1000) {
+      res.status(200);
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+      res.setHeader('Cache-Control', 'public, max-age=180');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.send(existingMeta.rewrittenM3u8);
+      return;
+    }
+
     const desc = await resolveScPlaybackDescriptor(scId, false);
     if (desc.kind === 'cached' || desc.kind === 'progressive') {
+      if (strictManifest) {
+        res.status(415).json({ fallbackUrl: `/api/stream-sc/${scId}` });
+        return;
+      }
       res.redirect(307, `/api/stream-sc/${scId}`);
       return;
     }
     if (desc.kind === 'redirect') {
+      if (strictManifest) {
+        res.status(415).json({ fallbackUrl: desc.redirectUrl });
+        return;
+      }
       res.redirect(307, desc.redirectUrl);
       return;
     }
@@ -3763,13 +3783,12 @@ app.get('/api/stream-sc-hls/:scId.m3u8', async (req, res) => {
         ? desc.meta
         : scHlsMetaCache.get(scId);
     if (!meta) {
+      if (strictManifest) {
+        res.status(415).json({ fallbackUrl: `/api/stream-sc/${scId}` });
+        return;
+      }
       res.redirect(307, `/api/stream-sc/${scId}`);
       return;
-    }
-
-    // Pre-fetch ALL segments in background into VPS RAM so 19s+ segments never stall on mobile CDN
-    if (!getBoundedAudioCache(scAudioBufferCache, scId, 20 * 60 * 1000) && !scInFlightJobs.has(scId)) {
-      createScHlsJob(scId, meta.segmentUrls, meta.hasMap, meta.mime);
     }
 
     res.status(200);
