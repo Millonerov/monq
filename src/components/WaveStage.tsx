@@ -373,7 +373,10 @@ export function WaveStage({
   const VolumeIcon = volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
 
   return (
-    <div className="relative flex-1 min-h-0 overflow-y-auto lg:overflow-hidden no-scrollbar bg-transparent flex flex-col lg:flex-row justify-between px-4 sm:px-8 pb-6 lg:pb-5 pt-14 sm:pt-16 lg:pt-20 gap-6">
+    <div
+      className="relative flex-1 min-h-0 overflow-y-auto lg:overflow-hidden no-scrollbar bg-transparent flex flex-col lg:flex-row justify-between px-4 sm:px-8 pb-4 lg:pb-5 lg:pt-20 gap-6"
+      style={{ paddingTop: 'calc(var(--monq-top-inset, 0px) + 60px)' }}
+    >
       {/* FEED / DROPLET COLUMN (Order 2 below fold on mobile unless droplet open; Order 1 left on desktop) */}
       <div
         className={`relative z-10 w-full lg:w-[44%] xl:w-[42%] flex flex-col gap-3 min-h-0 ${
@@ -685,7 +688,7 @@ export function WaveStage({
 
       {/* MOBILE HERO (< lg): Ultra-Clean Airy Centered Stage (zero clutter) */}
       <div
-        className={`lg:hidden relative z-10 w-full flex flex-col justify-between min-h-[calc(100dvh-76px)] py-4 shrink-0 ${
+        className={`lg:hidden relative z-10 w-full flex flex-col justify-between min-h-full py-2 shrink-0 ${
           openDroplet !== null ? 'order-2' : 'order-1'
         }`}
       >
@@ -852,8 +855,8 @@ export function WaveStage({
                     src={currentTrack.coverUrl}
                     alt=""
                     aria-hidden="true"
-                    animate={{ scale: [1.14, 1.24, 1.14], opacity: [0.36, 0.52, 0.36] }}
-                    transition={{ duration: 4.5, repeat: Infinity, ease: 'easeInOut' }}
+                    animate={{ scale: [1.18, 1.32, 1.18], opacity: [0.46, 0.68, 0.46] }}
+                    transition={{ duration: 4.2, repeat: Infinity, ease: 'easeInOut' }}
                     className="pointer-events-none absolute inset-0 w-full h-full object-cover rounded-full blur-2xl saturate-150"
                   />
                   <div className="relative w-52 h-52 sm:w-56 sm:h-56 rounded-3xl overflow-hidden border border-white/15 bg-black">

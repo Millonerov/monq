@@ -42,6 +42,7 @@ interface GramModalProps {
   isTrialExpired?: boolean;
   accentPreset: AccentPreset;
   isAuthenticated: boolean;
+  plategaLiveConfigured?: boolean;
   userUid?: string;
   telegramHandle?: string;
   telegramId?: string;
@@ -62,6 +63,7 @@ export function GramModal({
   isTrialExpired = false,
   accentPreset,
   isAuthenticated,
+  plategaLiveConfigured = false,
   userUid,
   telegramHandle,
   telegramId,
@@ -176,7 +178,7 @@ export function GramModal({
   const accent = ACCENT_THEMES[accentPreset];
 
   const handleCreatePlategaPayment = async () => {
-    if (!isAuthenticated || !userUid) {
+    if (plategaLiveConfigured && (!isAuthenticated || !userUid)) {
       onRequireAuth();
       return;
     }
@@ -185,6 +187,7 @@ export function GramModal({
       return;
     }
 
+    const effectiveUid = userUid || 'web_preview_guest';
     setError('');
     setCheckHint('');
     setCreatingInvoice(true);
@@ -193,10 +196,10 @@ export function GramModal({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          uid: userUid,
+          uid: effectiveUid,
           telegramHandle: telegramHandle || '@monq_user',
           ...(telegramId ? { telegramId } : {}),
-          ...(referredByUid && referredByUid !== userUid ? { referredByUid } : {}),
+          ...(referredByUid && referredByUid !== effectiveUid ? { referredByUid } : {}),
           method: paymentMethod,
         }),
       });
@@ -359,14 +362,6 @@ export function GramModal({
                 </p>
               )}
             </div>
-          ) : !isAuthenticated ? (
-            <button
-              type="button"
-              onClick={onRequireAuth}
-              className={`w-full min-h-[48px] py-3 px-4 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 ${accent.button}`}
-            >
-              Подключить профиль и оплатить {MONQ_PLUS_PRICE_RUB} ₽
-            </button>
           ) : !invoice ? (
             <div className="space-y-4">
               {/* Method selector */}
@@ -425,12 +420,15 @@ export function GramModal({
                 <span>
                   {creatingInvoice
                     ? 'Создаём счёт...'
-                    : `Оплатить ${MONQ_PLUS_PRICE_RUB} ₽`}
+                    : `Купить · Оплатить ${MONQ_PLUS_PRICE_RUB} ₽`}
                 </span>
               </button>
             </div>
           ) : invoice.mode === 'test' ? (
-            <div className="space-y-3.5 p-4 rounded-xl bg-white/[0.04] border border-sky-400/30">
+            <div className="space-y-3.5 p-4 rounded-xl bg-white/[0.04] border border-amber-400/30">
+              <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-400/25 text-xs text-amber-200 leading-relaxed">
+                Оплата временно недоступна — платёжная система Platega находится на этапе подключения. Ниже доступен тестовый шлюз (Platega Test API) для проверки сценария покупки.
+              </div>
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-300">
                   <FlaskConical className="w-4 h-4 shrink-0" />
@@ -441,7 +439,7 @@ export function GramModal({
                 </span>
               </div>
               <p className="text-[11px] text-zinc-400 leading-relaxed">
-                Счёт <span className="text-zinc-200 font-mono">{invoice.invoiceId}</span> готов. Подтвердите тестовую оплату прямо здесь или откройте страницу шлюза Platega Test.
+                Счёт <span className="text-zinc-200 font-mono">{invoice.invoiceId}</span> сформирован. Подтвердите тестовую оплату прямо здесь или откройте страницу Platega Test.
               </p>
 
               <button

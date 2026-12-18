@@ -240,7 +240,7 @@ export function LegalModal({
                         className="w-full min-h-[42px] px-3 py-2 rounded-lg bg-white text-zinc-950 hover:bg-zinc-200 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
                       >
                         <Sparkles className="w-3.5 h-3.5" />
-                        <span>Оформить Monq Plus — 199 ₽</span>
+                        <span>Купить Monq Plus · 199 ₽</span>
                       </button>
                     )}
                   </div>

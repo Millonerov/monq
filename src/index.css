@@ -6,6 +6,14 @@
     --font-display: 'Climate Crisis', sans-serif;
     --font-sans: 'Climate Crisis', sans-serif;
     --font-mono: 'Climate Crisis', sans-serif;
+    --monq-top-inset: calc(
+      var(--tg-safe-area-inset-top, env(safe-area-inset-top, 0px)) +
+      var(--tg-content-safe-area-inset-top, 0px)
+    );
+    --monq-bottom-inset: calc(
+      var(--tg-safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)) +
+      var(--tg-content-safe-area-inset-bottom, 0px)
+    );
   }
 
   html,

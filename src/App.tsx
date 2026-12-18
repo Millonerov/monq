@@ -31,7 +31,6 @@ import {
   ListMusic,
   Loader2,
   Lock,
-  Menu,
   Palette,
   Pause,
   Pencil,
@@ -126,6 +125,10 @@ declare global {
       WebApp?: {
         ready?: () => void;
         expand?: () => void;
+        isFullscreen?: boolean;
+        requestFullscreen?: () => void;
+        safeAreaInset?: { top?: number; bottom?: number; left?: number; right?: number };
+        contentSafeAreaInset?: { top?: number; bottom?: number; left?: number; right?: number };
         initData?: string;
         initDataUnsafe?: {
           user?: TelegramWebAppUser;
@@ -177,7 +180,7 @@ function MonqWorkspace() {
   const [openDroplet, setOpenDroplet] = useState<'duo' | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [plategaLiveConfigured, setPlategaLiveConfigured] = useState(false);
   const mobileSearchInputRef = useRef<HTMLInputElement | null>(null);
   const desktopSearchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -285,7 +288,6 @@ function MonqWorkspace() {
   const wavePrewarmTriggeredRef = useRef('');
 
   const focusSearchForLikes = () => {
-    setMobileMenuOpen(false);
     if (typeof window !== 'undefined' && window.innerWidth < 640) {
       setMobileSearchOpen(true);
       window.setTimeout(() => mobileSearchInputRef.current?.focus(), 60);
@@ -317,30 +319,7 @@ function MonqWorkspace() {
   }, []);
 
   const ensureKeepAliveAudio = () => {
-    if (typeof window === 'undefined') return;
-    try {
-      const Ctx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!Ctx) return;
-      if (!keepAliveCtxRef.current) {
-        const ctx = new Ctx();
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.value = 1;
-        gain.gain.value = 0.00001;
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start();
-        keepAliveCtxRef.current = ctx;
-      }
-      if (keepAliveCtxRef.current.state === 'suspended') {
-        void keepAliveCtxRef.current.resume().catch(() => {});
-      }
-    } catch {
-      // Non-fatal on restricted browsers
-    }
+    // Intentionally a no-op: running an OscillatorNode alongside <audio> disrupts iOS Safari / Telegram WebView audio sessions.
   };
 
   const suspendKeepAliveAudio = () => {
@@ -675,6 +654,7 @@ function MonqWorkspace() {
 
   useEffect(() => {
     let tgInitialized = false;
+    let tgSafeAreaCleanup: (() => void) | null = null;
     const initTgApp = () => {
       if (tgInitialized) return true;
       const tgApp = window.Telegram?.WebApp;
@@ -682,6 +662,39 @@ function MonqWorkspace() {
       tgInitialized = true;
       tgApp.ready?.();
       tgApp.expand?.();
+
+      const syncTgSafeAreas = () => {
+        const saTop = Math.max(0, Number(tgApp.safeAreaInset?.top || 0));
+        const csaTop = Math.max(0, Number(tgApp.contentSafeAreaInset?.top || 0));
+        const saBottom = Math.max(0, Number(tgApp.safeAreaInset?.bottom || 0));
+        const csaBottom = Math.max(0, Number(tgApp.contentSafeAreaInset?.bottom || 0));
+        const summedTop = saTop + csaTop;
+        const effectiveTop =
+          summedTop > 0 ? summedTop : tgApp.isFullscreen ? 84 : 0;
+        const effectiveBottom = saBottom + csaBottom;
+        const rootStyle = document.documentElement.style;
+        if (effectiveTop > 0) {
+          rootStyle.setProperty('--monq-top-inset', `${effectiveTop}px`);
+        } else {
+          rootStyle.removeProperty('--monq-top-inset');
+        }
+        if (effectiveBottom > 0) {
+          rootStyle.setProperty('--monq-bottom-inset', `${effectiveBottom}px`);
+        } else {
+          rootStyle.removeProperty('--monq-bottom-inset');
+        }
+      };
+
+      syncTgSafeAreas();
+      tgApp.onEvent?.('safeAreaChanged', syncTgSafeAreas);
+      tgApp.onEvent?.('contentSafeAreaChanged', syncTgSafeAreas);
+      tgApp.onEvent?.('fullscreenChanged', syncTgSafeAreas);
+      tgSafeAreaCleanup = () => {
+        tgApp.offEvent?.('safeAreaChanged', syncTgSafeAreas);
+        tgApp.offEvent?.('contentSafeAreaChanged', syncTgSafeAreas);
+        tgApp.offEvent?.('fullscreenChanged', syncTgSafeAreas);
+      };
+
       if (tgApp.initDataUnsafe?.user) {
         setDetectedTgUser(tgApp.initDataUnsafe.user);
       }
@@ -787,13 +800,20 @@ function MonqWorkspace() {
     fetch('/api/telegram/config')
       .then((r) =>
         r.ok
-          ? parseJsonSafe<{ botUsername?: string; supportsInline?: boolean }>(r)
+          ? parseJsonSafe<{
+              botUsername?: string;
+              supportsInline?: boolean;
+              plategaLiveConfigured?: boolean;
+            }>(r)
           : null
       )
       .then((parsed) => {
         const cfg = parsed?.ok ? parsed.data : null;
         if (cfg?.botUsername) setBotUsername(cfg.botUsername);
         if (cfg?.supportsInline) setSupportsInline(true);
+        if (typeof cfg?.plategaLiveConfigured === 'boolean') {
+          setPlategaLiveConfigured(cfg.plategaLiveConfigured);
+        }
       })
       .catch(() => {});
 
@@ -836,6 +856,7 @@ function MonqWorkspace() {
       if (tgWaitTimer !== null) {
         window.clearInterval(tgWaitTimer);
       }
+      tgSafeAreaCleanup?.();
     };
   }, []);
 
@@ -1752,6 +1773,7 @@ function MonqWorkspace() {
     };
 
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       const activeAudio = getActiveAudio();
       const cur = currentTrackRef.current;
       if (!activeAudio || !cur || !isPlayingRef.current || !hasListeningAccessRef.current) return;
@@ -1770,17 +1792,22 @@ function MonqWorkspace() {
         return;
       }
 
+      if (activeAudio.readyState >= 3 && !activeAudio.paused) {
+        return;
+      }
+
       st.stuckMs += 1200;
-      if (st.stuckMs >= 4800 && st.stuckMs < 6200) {
+      if (st.stuckMs >= 6000 && st.stuckMs < 7500) {
+        hlsDecksRef.current[activeDeckRef.current]?.startLoad();
         if (activeAudio.paused) {
           activeAudio.play().catch(() => {});
         }
         warmAudioUrl(cur.audioUrl);
-      } else if (st.stuckMs >= 8400 && !st.fallbackAttempted) {
+      } else if (st.stuckMs >= 14400 && !st.fallbackAttempted) {
         st.fallbackAttempted = true;
         errorFallbackTrackIdRef.current = cur.id;
         switchToFallbackStream(activeAudio, cur);
-      } else if (st.stuckMs >= 15600) {
+      } else if (st.stuckMs >= 21600) {
         st.stuckMs = 0;
         handleDeckError(activeDeckRef.current);
       }
@@ -3553,7 +3580,6 @@ function MonqWorkspace() {
   ];
 
   const handleNavClick = (id: NavSection) => {
-    setMobileMenuOpen(false);
     setSearchQuery('');
     setSelectedPlaylist(null);
     setActiveSection(id);
@@ -3682,17 +3708,12 @@ function MonqWorkspace() {
             : 'relative z-30 shrink-0'
         }
       >
-        <div className="pointer-events-auto px-2.5 sm:px-8 pt-3 sm:pt-3.5 pb-2 flex items-center justify-between gap-1.5 sm:gap-4 max-w-full overflow-x-hidden">
-          {/* Left: Hamburger + Monq Logo (no glow) + Compact Avatar (no glow) */}
-          <div className="flex items-center gap-1.5 sm:gap-3 shrink-0 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen(true)}
-              aria-label="Открыть меню"
-              className="lg:hidden w-9 h-9 flex items-center justify-center rounded-xl text-zinc-200 hover:bg-white/10 shrink-0"
-            >
-              <Menu className="w-5 h-5" />
-            </button>
+        <div
+          className="pointer-events-auto px-3 sm:px-8 pb-2 flex items-center justify-between gap-2 sm:gap-4 max-w-full overflow-x-hidden"
+          style={{ paddingTop: 'calc(var(--monq-top-inset, 0px) + 12px)' }}
+        >
+          {/* Left: Monq Logo + Compact Avatar */}
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0 min-w-0">
 
             <button
               type="button"
@@ -3917,115 +3938,6 @@ function MonqWorkspace() {
           </div>
         )}
       </header>
-
-      {/* Mobile Drawer Menu */}
-      <AnimatePresence>
-        {mobileMenuOpen && (
-          <div className="lg:hidden fixed inset-0 z-50 flex">
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              onClick={() => setMobileMenuOpen(false)}
-              className="fixed inset-0 bg-black/70 backdrop-blur-sm"
-            />
-            <motion.aside
-              initial={{ x: '-100%' }}
-              animate={{ x: 0 }}
-              exit={{ x: '-100%' }}
-              transition={{ type: 'spring', damping: 28, stiffness: 280 }}
-              className="relative z-10 w-72 h-full bg-black border-r border-white/10 p-5 flex flex-col justify-between"
-            >
-              <div className="space-y-4">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 text-white">
-                    <img
-                      src="/assets/aistudio/Monq_Blue_Avatar_920ef078.jpg"
-                      alt="Monq"
-                      className="w-7 h-7 rounded-full object-cover shrink-0"
-                    />
-                    <span className="font-display font-bold text-lg">Monq</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setMobileMenuOpen(false)}
-                    className="p-1.5 text-zinc-400 hover:text-white"
-                  >
-                    <X className="w-5 h-5" />
-                  </button>
-                </div>
-
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    setMobileMenuOpen(false);
-                    setMobileSearchOpen(true);
-                  }}
-                  className="space-y-2"
-                >
-                  <div className="relative">
-                    <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      type="text"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Поиск"
-                      className="w-full rounded-full bg-white/[0.06] border border-white/10 pl-9 pr-4 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
-                    />
-                  </div>
-                  {searchQuery.trim().length > 0 && (
-                    <button
-                      type="submit"
-                      className="w-full py-1.5 px-3 rounded-full bg-white text-zinc-950 text-[11px] font-medium hover:bg-zinc-200 transition-colors"
-                    >
-                      Показать результаты
-                    </button>
-                  )}
-                </form>
-
-                <nav className="space-y-1">
-                  {navItems.map((item) => {
-                    const Icon = item.icon;
-                    const isActive =
-                      activeSection === item.id &&
-                      !searchResults &&
-                      !selectedPlaylist;
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => handleNavClick(item.id)}
-                        className={`w-full flex items-center gap-3 text-left px-3 py-2.5 text-sm font-medium transition-colors ${
-                          isActive ? 'text-white' : 'text-zinc-400 hover:text-zinc-100'
-                        }`}
-                      >
-                        <Icon className="w-4 h-4 text-zinc-500 shrink-0" />
-                        <span>{item.label}</span>
-                      </button>
-                    );
-                  })}
-                </nav>
-              </div>
-
-              <div className="space-y-2.5">
-                <HomeShortcutButton variant="drawer" onActionToast={showToast} />
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileMenuOpen(false);
-                    setTelegramModalOpen(true);
-                  }}
-                  className="w-full py-2.5 px-4 rounded-xl bg-white/[0.06] text-xs font-medium text-zinc-200 text-center"
-                >
-                  {isTelegramPermanentlyLinked && profile
-                    ? `Telegram · ${profile.telegramHandle}`
-                    : 'Синхронизация с Telegram'}
-                </button>
-              </div>
-            </motion.aside>
-          </div>
-        )}
-      </AnimatePresence>
 
       {/* Main Stage Below the Curved Arc */}
       <div className="relative z-10 flex-1 min-h-0 flex flex-col overflow-hidden">
@@ -5117,6 +5029,34 @@ function MonqWorkspace() {
             />
           </div>
         )}
+
+        {/* Mobile Bottom 4-Icon Navigation Bar */}
+        <nav
+          aria-label="Навигация"
+          className="lg:hidden relative z-30 shrink-0 grid grid-cols-4 items-center px-4 pt-2"
+          style={{ paddingBottom: 'calc(var(--monq-bottom-inset, 0px) + 10px)' }}
+        >
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const isActive =
+              activeSection === item.id &&
+              !searchResults &&
+              !selectedPlaylist;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => handleNavClick(item.id)}
+                aria-label={item.label}
+                className={`flex items-center justify-center h-10 bg-transparent border-0 rounded-none transition-colors ${
+                  isActive ? 'text-white' : 'text-zinc-500 hover:text-zinc-300'
+                }`}
+              >
+                <Icon className="w-[22px] h-[22px]" strokeWidth={isActive ? 2.2 : 1.75} />
+              </button>
+            );
+          })}
+        </nav>
         </div>
       </div>
 
@@ -5146,6 +5086,7 @@ function MonqWorkspace() {
         isTrialExpired={isTrialExpired}
         accentPreset={activeAccent}
         isAuthenticated={Boolean(activeUid || detectedTgUser)}
+        plategaLiveConfigured={plategaLiveConfigured}
         userUid={activeUid || (detectedTgUser ? `tg_${detectedTgUser.id}` : undefined)}
         telegramHandle={
           profile?.telegramHandle ||
@@ -5281,7 +5222,7 @@ function MonqWorkspace() {
             initial={{ opacity: 0, y: 12 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 12 }}
-            className="fixed bottom-4 right-4 z-50 max-w-sm px-4 py-2.5 rounded-xl bg-black/95 border border-white/15 backdrop-blur-xl text-xs font-medium text-zinc-100 shadow-2xl"
+            className="fixed bottom-16 lg:bottom-4 right-4 z-50 max-w-sm px-4 py-2.5 rounded-xl bg-black/95 border border-white/15 backdrop-blur-xl text-xs font-medium text-zinc-100 shadow-2xl"
           >
             {toast}
           </motion.div>

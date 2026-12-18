@@ -3258,25 +3258,28 @@ function setBoundedHlsSegCache(key: string, buf: Buffer, mime: string) {
 
 async function resolveScPlaybackDescriptor(
   scId: string,
-  startJob = true
+  startJob = true,
+  forceHlsMeta = false
 ): Promise<ScPlaybackDescriptor> {
-  const cachedBuf = getBoundedAudioCache(scAudioBufferCache, scId, 20 * 60 * 1000);
-  if (cachedBuf) {
-    return { kind: 'cached', buf: cachedBuf.buf, mime: cachedBuf.mime };
-  }
+  if (!forceHlsMeta) {
+    const cachedBuf = getBoundedAudioCache(scAudioBufferCache, scId, 20 * 60 * 1000);
+    if (cachedBuf) {
+      return { kind: 'cached', buf: cachedBuf.buf, mime: cachedBuf.mime };
+    }
 
-  const existingJob = scInFlightJobs.get(scId);
-  if (existingJob) {
-    return { kind: 'hls_job', job: existingJob };
-  }
+    const existingJob = scInFlightJobs.get(scId);
+    if (existingJob) {
+      return { kind: 'hls_job', job: existingJob };
+    }
 
-  const cachedRedir = scAltRedirectCache.get(scId);
-  if (cachedRedir && Date.now() - cachedRedir.cachedAt < 20 * 60 * 1000) {
-    return { kind: 'redirect', redirectUrl: cachedRedir.url };
+    const cachedRedir = scAltRedirectCache.get(scId);
+    if (cachedRedir && Date.now() - cachedRedir.cachedAt < 20 * 60 * 1000) {
+      return { kind: 'redirect', redirectUrl: cachedRedir.url };
+    }
   }
 
   const cachedHls = scHlsMetaCache.get(scId);
-  if (cachedHls && Date.now() - cachedHls.cachedAt < 10 * 60 * 1000) {
+  if (cachedHls && Date.now() - cachedHls.cachedAt < 4 * 60 * 1000) {
     if (!startJob) {
       return { kind: 'hls_meta', meta: cachedHls };
     }
@@ -3284,9 +3287,11 @@ async function resolveScPlaybackDescriptor(
     return { kind: 'hls_job', job };
   }
 
-  const cachedProg = scProgressiveUrlCache.get(scId);
-  if (cachedProg && Date.now() - cachedProg.cachedAt < 10 * 60 * 1000) {
-    return { kind: 'progressive', cdnUrl: cachedProg.cdnUrl };
+  if (!forceHlsMeta) {
+    const cachedProg = scProgressiveUrlCache.get(scId);
+    if (cachedProg && Date.now() - cachedProg.cachedAt < 10 * 60 * 1000) {
+      return { kind: 'progressive', cdnUrl: cachedProg.cdnUrl };
+    }
   }
 
   let cid = await ensureSoundCloudClientId();
@@ -3342,7 +3347,9 @@ async function resolveScPlaybackDescriptor(
     ? `&track_authorization=${encodeURIComponent(trackItem.track_authorization)}`
     : '';
 
-  const progressive = plainTranscodings.find((t) => t.format?.protocol === 'progressive');
+  const progressive = !forceHlsMeta
+    ? plainTranscodings.find((t) => t.format?.protocol === 'progressive')
+    : undefined;
   if (progressive?.url) {
     const infoResp = await fetch(
       `${progressive.url}${progressive.url.includes('?') ? '&' : '?'}client_id=${encodeURIComponent(cid)}${authParam}`,
@@ -3747,7 +3754,7 @@ app.get('/api/stream-sc-hls/:scId.m3u8', async (req, res) => {
 
   try {
     const existingMeta = scHlsMetaCache.get(scId);
-    if (strictManifest && existingMeta && Date.now() - existingMeta.cachedAt < 10 * 60 * 1000) {
+    if (strictManifest && existingMeta && Date.now() - existingMeta.cachedAt < 4 * 60 * 1000) {
       res.status(200);
       res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
       res.setHeader('Cache-Control', 'public, max-age=180');
@@ -3813,8 +3820,8 @@ app.get('/api/sc-hls-seg/:scId/:segIdx', async (req, res) => {
 
   try {
     let meta = scHlsMetaCache.get(scId);
-    if (!meta || Date.now() - meta.cachedAt >= 8 * 60 * 1000) {
-      await resolveScPlaybackDescriptor(scId, false);
+    if (!meta || Date.now() - meta.cachedAt >= 4 * 60 * 1000) {
+      await resolveScPlaybackDescriptor(scId, false, true);
       meta = scHlsMetaCache.get(scId);
     }
     if (!meta || !meta.segmentUrls[segIdx]) {
@@ -3881,7 +3888,7 @@ app.get('/api/sc-hls-seg/:scId/:segIdx', async (req, res) => {
     if (!buf) {
       // Refresh HLS manifest once in case SoundCloud CDN signed segment URLs expired
       scHlsMetaCache.delete(scId);
-      await resolveScPlaybackDescriptor(scId, false);
+      await resolveScPlaybackDescriptor(scId, false, true);
       const freshMeta = scHlsMetaCache.get(scId);
       if (freshMeta?.segmentUrls[segIdx]) {
         buf = await fetchAndCacheScHlsSegment(scId, segIdx, freshMeta.segmentUrls[segIdx], segMime, 2);
@@ -5575,6 +5582,7 @@ app.get('/api/telegram/config', async (_req, res) => {
     subscriptionPriceRub: MONQ_PLUS_PRICE_RUB,
     subscriptionPriceStars: MONQ_PLUS_PRICE_STARS,
     plategaTestMode: PLATEGA_TEST_MODE,
+    plategaLiveConfigured: Boolean(!PLATEGA_TEST_MODE && PLATEGA_MERCHANT_ID && PLATEGA_SECRET),
     legalUrls: {
       offer: '/offer',
       privacy: '/privacy',
@@ -6731,7 +6739,14 @@ app.get('/support', (_req, res) => {
         <div class="tariff-card">
           <div style="font-size:13px;color:#38bdf8">Тариф «Monq Plus»</div>
           <div class="tariff-price">${MONQ_PLUS_PRICE_RUB} ₽ / 30 дней</div>
-          <p style="margin-bottom:0">Безлимитный доступ к музыке, синхронизация плейлистов и избранного между устройствами, комнаты «Слушать вдвоём». Разовая ручная оплата через Platega (СБП НСПК или карта РФ), без скрытых автосписаний.</p>
+          <p>Безлимитный доступ к музыке, синхронизация плейлистов и избранного между устройствами, комнаты «Слушать вдвоём». Разовая ручная оплата через Platega (СБП НСПК или карта РФ), без скрытых автосписаний.</p>
+          <button id="buy-plus-btn" type="button" class="btn btn-primary" style="width:100%;margin-top:6px;">Купить · ${MONQ_PLUS_PRICE_RUB} ₽</button>
+          <div id="buy-plus-stub" style="display:none;margin-top:10px;padding:10px 12px;border-radius:10px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.3);color:#fcd34d;font-size:12px;line-height:1.5;">
+            Оплата пока недоступна — платёжная система находится на этапе подключения.
+            <div style="margin-top:6px;">
+              <a href="/?plus=1" style="color:#38bdf8;text-decoration:underline;">Перейти к оформлению (Platega Test API) →</a>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -6773,6 +6788,18 @@ app.get('/support', (_req, res) => {
 
       <script>
         (function() {
+          var buyBtn = document.getElementById('buy-plus-btn');
+          var buyStub = document.getElementById('buy-plus-stub');
+          var plategaLive = ${JSON.stringify(Boolean(!PLATEGA_TEST_MODE && PLATEGA_MERCHANT_ID && PLATEGA_SECRET))};
+          if (buyBtn) {
+            buyBtn.addEventListener('click', function() {
+              if (plategaLive) {
+                window.location.href = '/?plus=1';
+              } else if (buyStub) {
+                buyStub.style.display = 'block';
+              }
+            });
+          }
           var form = document.getElementById('ticket-form');
           var btn = document.getElementById('t-submit');
           var resEl = document.getElementById('t-result');

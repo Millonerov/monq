@@ -203,13 +203,18 @@ export function FluidWaveAura({ isPlaying, trackKey, coverUrl, pointerPos }: Flu
   useEffect(() => {
     let cancelled = false;
     hueIndexRef.current += 1;
-    const baseHue = (198 + hueIndexRef.current * 137.508 + (hashString(trackKey) % 45)) % 360;
-    const accentHue = (baseHue + 28 + (hashString(trackKey + '_2') % 30)) % 360;
+    const isInitialState = trackKey === 'monq_init' && !coverUrl;
+    const baseHue = isInitialState
+      ? 198
+      : (198 + hueIndexRef.current * 137.508 + (hashString(trackKey) % 45)) % 360;
+    const accentHue = isInitialState
+      ? 212
+      : (baseHue + 28 + (hashString(trackKey + '_2') % 30)) % 360;
     const fallbackPalette: TrackPalette = {
-      deep: hslToRgb(baseHue, 68, 16),
-      mid: hslToRgb(baseHue, 80, 44),
-      bright: hslToRgb(accentHue, 86, 62),
-      rim: hslToRgb((baseHue + 12) % 360, 90, 74),
+      deep: hslToRgb(baseHue, 70, 18),
+      mid: hslToRgb(baseHue, 82, 46),
+      bright: hslToRgb(accentHue, 88, 64),
+      rim: hslToRgb((baseHue + 10) % 360, 92, 74),
     };
     targetPaletteRef.current = fallbackPalette;
 
@@ -253,7 +258,7 @@ export function FluidWaveAura({ isPlaying, trackKey, coverUrl, pointerPos }: Flu
 
       const { isPlaying: playing, pointerPos: ptr } = stateRef.current;
       const rect = canvas.getBoundingClientRect();
-      const isDesktopView = rect.width >= 900;
+      const isDesktopView = rect.width >= 1024;
       const dpr = isDesktopView ? Math.min(window.devicePixelRatio || 1, 1.5) : 1;
       const w = Math.max(320, Math.floor(rect.width * dpr));
       const h = Math.max(240, Math.floor(rect.height * dpr));
@@ -272,99 +277,180 @@ export function FluidWaveAura({ isPlaying, trackKey, coverUrl, pointerPos }: Flu
       lerpColor(currPal.bright, tgtPal.bright, 0.05);
       lerpColor(currPal.rim, tgtPal.rim, 0.05);
 
-      const idleFocalX = isDesktopView ? 0.72 : 0.5;
-      const idleFocalY = isDesktopView ? 0.48 : 0.34;
-      const targetCursorX = ptr.active ? ptr.x : idleFocalX + Math.cos(time * 0.6) * 0.025;
-      const targetCursorY = ptr.active ? ptr.y : idleFocalY + Math.sin(time * 0.8) * 0.025;
-      cursorRef.current.x += (targetCursorX - cursorRef.current.x) * 0.1;
-      cursorRef.current.y += (targetCursorY - cursorRef.current.y) * 0.1;
-
-      const targetExp = playing ? 1 : isDesktopView ? 0 : 0.42;
-      const expSpeed = playing ? 0.045 : 0.06;
+      const targetExp = playing ? 1 : 0;
+      const expSpeed = playing ? 0.045 : 0.055;
       expansionRef.current += (targetExp - expansionRef.current) * expSpeed;
       const rawExp = prefersReducedMotion ? targetExp : expansionRef.current;
       const exp = rawExp * rawExp * (3 - 2 * rawExp);
-
       const minDim = Math.min(w, h);
-      const orbX = cursorRef.current.x * w;
-      const orbY = cursorRef.current.y * h;
-      const orbBaseR = minDim * 0.085;
 
-      // Track-originated focal point (right stage on desktop, centered above-mid on mobile)
-      const trackOriginX = w * idleFocalX;
-      const trackOriginY = h * (isDesktopView ? 0.46 : 0.36);
-      const glowCX = orbX + (trackOriginX - orbX) * exp;
-      const glowCY = orbY + (trackOriginY - orbY) * exp;
+      if (!isDesktopView) {
+        // MOBILE CHOREOGRAPHY (no cursor):
+        // Idle -> soft breathing semicircle rising from the bottom edge.
+        // Playing -> light smoothly glides upward behind the centered album cover and blooms.
+        const idle = 1 - exp;
+        const breathe = 1 + Math.sin(time * 1.1) * 0.035;
 
-      // 1) Wide radial ambient glow emanating from the playing track (smoothly covers behind header to y=0)
-      if (exp > 0.02) {
-        const outerR = Math.max(w, h) * (0.48 + exp * 0.44);
-        const trackBloom = ctx.createRadialGradient(
-          glowCX,
-          glowCY,
-          outerR * 0.03,
-          glowCX,
-          glowCY,
-          outerR
-        );
-        trackBloom.addColorStop(0, rgbStr(currPal.bright, 0.36 * exp));
-        trackBloom.addColorStop(0.32, rgbStr(currPal.mid, 0.28 * exp));
-        trackBloom.addColorStop(0.68, rgbStr(currPal.deep, 0.16 * exp));
-        trackBloom.addColorStop(1, 'rgba(0, 0, 0, 0)');
-        ctx.fillStyle = trackBloom;
+        if (idle > 0.01) {
+          const semiCX = w * 0.5;
+          const semiCY = h * 1.01;
+          const semiR = Math.max(w * 0.78, h * 0.37) * breathe * (1 - exp * 0.12);
+
+          const bottomDome = ctx.createRadialGradient(
+            semiCX,
+            semiCY,
+            semiR * 0.04,
+            semiCX,
+            semiCY,
+            semiR
+          );
+          bottomDome.addColorStop(0, rgbStr(currPal.rim, 0.34 * idle));
+          bottomDome.addColorStop(0.32, rgbStr(currPal.bright, 0.24 * idle));
+          bottomDome.addColorStop(0.62, rgbStr(currPal.mid, 0.15 * idle));
+          bottomDome.addColorStop(0.84, rgbStr(currPal.deep, 0.06 * idle));
+          bottomDome.addColorStop(1, 'rgba(0, 0, 0, 0)');
+          ctx.fillStyle = bottomDome;
+          ctx.fillRect(0, 0, w, h);
+
+          // Soft upper crest of the bottom semicircle
+          const semiCrest = ctx.createRadialGradient(
+            semiCX + Math.sin(time * 0.65) * w * 0.025,
+            h * 0.99,
+            semiR * 0.18,
+            semiCX,
+            h * 0.99,
+            semiR * 0.94
+          );
+          semiCrest.addColorStop(0, rgbStr(currPal.bright, 0.16 * idle));
+          semiCrest.addColorStop(0.55, rgbStr(currPal.mid, 0.12 * idle));
+          semiCrest.addColorStop(0.76, rgbStr(currPal.rim, 0.14 * idle));
+          semiCrest.addColorStop(1, 'rgba(0, 0, 0, 0)');
+          ctx.fillStyle = semiCrest;
+          ctx.fillRect(0, 0, w, h);
+        }
+
+        if (exp > 0.01) {
+          // Smooth glide from bottom semicircle center (0.96*h) up behind the album cover (0.35*h)
+          const coverCX = w * 0.5;
+          const coverCY = h * (0.96 - 0.61 * exp);
+
+          const ambientR = Math.max(w, h) * (0.36 + exp * 0.52);
+          const coverAmbient = ctx.createRadialGradient(
+            coverCX,
+            coverCY,
+            ambientR * 0.04,
+            coverCX,
+            coverCY,
+            ambientR
+          );
+          coverAmbient.addColorStop(0, rgbStr(currPal.bright, 0.42 * exp));
+          coverAmbient.addColorStop(0.32, rgbStr(currPal.mid, 0.3 * exp));
+          coverAmbient.addColorStop(0.68, rgbStr(currPal.deep, 0.16 * exp));
+          coverAmbient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+          ctx.fillStyle = coverAmbient;
+          ctx.fillRect(0, 0, w, h);
+
+          // Volumetric pulsing halo directly behind the playing cover
+          const pulseScale = 1 + Math.sin(time * 1.35) * 0.05;
+          const coverHalo = ctx.createRadialGradient(
+            coverCX + Math.sin(time * 0.7) * w * 0.02,
+            coverCY + Math.cos(time * 0.85) * h * 0.018,
+            minDim * 0.06,
+            coverCX,
+            coverCY,
+            minDim * (0.58 * exp * pulseScale)
+          );
+          coverHalo.addColorStop(0, rgbStr(currPal.rim, 0.44 * exp));
+          coverHalo.addColorStop(0.42, rgbStr(currPal.bright, 0.24 * exp));
+          coverHalo.addColorStop(0.76, rgbStr(currPal.mid, 0.1 * exp));
+          coverHalo.addColorStop(1, 'rgba(0, 0, 0, 0)');
+          ctx.fillStyle = coverHalo;
+          ctx.fillRect(0, 0, w, h);
+        }
+      } else {
+        // DESKTOP CHOREOGRAPHY (cursor-reactive orb -> right-stage cover bloom)
+        const idleFocalX = 0.72;
+        const idleFocalY = 0.48;
+        const targetCursorX = ptr.active ? ptr.x : idleFocalX + Math.cos(time * 0.6) * 0.025;
+        const targetCursorY = ptr.active ? ptr.y : idleFocalY + Math.sin(time * 0.8) * 0.025;
+        cursorRef.current.x += (targetCursorX - cursorRef.current.x) * 0.1;
+        cursorRef.current.y += (targetCursorY - cursorRef.current.y) * 0.1;
+
+        const orbX = cursorRef.current.x * w;
+        const orbY = cursorRef.current.y * h;
+        const orbBaseR = minDim * 0.085;
+
+        const trackOriginX = w * 0.72;
+        const trackOriginY = h * 0.46;
+        const glowCX = orbX + (trackOriginX - orbX) * exp;
+        const glowCY = orbY + (trackOriginY - orbY) * exp;
+
+        if (exp > 0.02) {
+          const outerR = Math.max(w, h) * (0.48 + exp * 0.44);
+          const trackBloom = ctx.createRadialGradient(
+            glowCX,
+            glowCY,
+            outerR * 0.03,
+            glowCX,
+            glowCY,
+            outerR
+          );
+          trackBloom.addColorStop(0, rgbStr(currPal.bright, 0.36 * exp));
+          trackBloom.addColorStop(0.32, rgbStr(currPal.mid, 0.28 * exp));
+          trackBloom.addColorStop(0.68, rgbStr(currPal.deep, 0.16 * exp));
+          trackBloom.addColorStop(1, 'rgba(0, 0, 0, 0)');
+          ctx.fillStyle = trackBloom;
+          ctx.fillRect(0, 0, w, h);
+
+          const pulseScale = 1 + Math.sin(time * 1.35) * 0.045;
+          const innerBloom = ctx.createRadialGradient(
+            glowCX + Math.sin(time * 0.7) * w * 0.018,
+            glowCY + Math.cos(time * 0.8) * h * 0.018,
+            minDim * 0.05,
+            glowCX,
+            glowCY,
+            Math.max(w, h) * (0.42 * exp * pulseScale)
+          );
+          innerBloom.addColorStop(0, rgbStr(currPal.rim, 0.3 * exp));
+          innerBloom.addColorStop(0.45, rgbStr(currPal.bright, 0.16 * exp));
+          innerBloom.addColorStop(1, 'rgba(0, 0, 0, 0)');
+          ctx.fillStyle = innerBloom;
+          ctx.fillRect(0, 0, w, h);
+        }
+
+        const n = 14;
+        const points: Array<{ x: number; y: number }> = [];
+        const radiusX = orbBaseR + (minDim * 0.34 - orbBaseR) * exp;
+        const radiusY = orbBaseR + (minDim * 0.32 - orbBaseR) * exp;
+
+        for (let i = 0; i < n; i += 1) {
+          const angle = (i / n) * Math.PI * 2;
+          const wave =
+            1 +
+            Math.sin(angle * 3 + time * 1.45) * (0.07 + exp * 0.08) +
+            Math.cos(angle * 2 - time * 1.1) * (0.05 + exp * 0.07);
+          points.push({
+            x: glowCX + Math.cos(angle) * radiusX * wave,
+            y: glowCY + Math.sin(angle) * radiusY * wave,
+          });
+        }
+
+        const auraRadius = Math.max(radiusX, radiusY) * 1.45;
+        const softAura = ctx.createRadialGradient(glowCX, glowCY, orbBaseR * 0.15, glowCX, glowCY, auraRadius);
+        softAura.addColorStop(0, rgbStr(currPal.mid, playing ? 0.34 : 0.22));
+        softAura.addColorStop(0.55, rgbStr(currPal.deep, playing ? 0.16 : 0.1));
+        softAura.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = softAura;
         ctx.fillRect(0, 0, w, h);
 
-        // Soft volumetric pulsing halo emitted outward from the track
-        const pulseScale = 1 + Math.sin(time * 1.35) * 0.045;
-        const innerBloom = ctx.createRadialGradient(
-          glowCX + Math.sin(time * 0.7) * w * 0.018,
-          glowCY + Math.cos(time * 0.8) * h * 0.018,
-          minDim * 0.05,
-          glowCX,
-          glowCY,
-          Math.max(w, h) * (0.42 * exp * pulseScale)
-        );
-        innerBloom.addColorStop(0, rgbStr(currPal.rim, 0.3 * exp));
-        innerBloom.addColorStop(0.45, rgbStr(currPal.bright, 0.16 * exp));
-        innerBloom.addColorStop(1, 'rgba(0, 0, 0, 0)');
-        ctx.fillStyle = innerBloom;
-        ctx.fillRect(0, 0, w, h);
-      }
-
-      // 2) Soft radial aura core (GPU-friendly without per-frame canvas blur filter)
-      const n = 14;
-      const points: Array<{ x: number; y: number }> = [];
-      const radiusX = orbBaseR + (minDim * 0.34 - orbBaseR) * exp;
-      const radiusY = orbBaseR + (minDim * 0.32 - orbBaseR) * exp;
-
-      for (let i = 0; i < n; i += 1) {
-        const angle = (i / n) * Math.PI * 2;
-        const wave =
-          1 +
-          Math.sin(angle * 3 + time * 1.45) * (0.07 + exp * 0.08) +
-          Math.cos(angle * 2 - time * 1.1) * (0.05 + exp * 0.07);
-        points.push({
-          x: glowCX + Math.cos(angle) * radiusX * wave,
-          y: glowCY + Math.sin(angle) * radiusY * wave,
-        });
-      }
-
-      const auraRadius = Math.max(radiusX, radiusY) * 1.45;
-      const softAura = ctx.createRadialGradient(glowCX, glowCY, orbBaseR * 0.15, glowCX, glowCY, auraRadius);
-      softAura.addColorStop(0, rgbStr(currPal.mid, playing ? 0.34 : 0.22));
-      softAura.addColorStop(0.55, rgbStr(currPal.deep, playing ? 0.16 : 0.1));
-      softAura.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = softAura;
-      ctx.fillRect(0, 0, w, h);
-
-      // Gentle luminous core mist when idle so page isn't totally lifeless yet zero clutter
-      if (exp < 0.95) {
-        ctx.save();
-        drawSmoothClosedCurve(ctx, points);
-        ctx.lineWidth = 1.6 * dpr;
-        ctx.strokeStyle = rgbStr(currPal.rim, (1 - exp) * 0.26);
-        ctx.stroke();
-        ctx.restore();
+        if (exp < 0.95) {
+          ctx.save();
+          drawSmoothClosedCurve(ctx, points);
+          ctx.lineWidth = 1.6 * dpr;
+          ctx.strokeStyle = rgbStr(currPal.rim, (1 - exp) * 0.26);
+          ctx.stroke();
+          ctx.restore();
+        }
       }
 
       if (!prefersReducedMotion) {
